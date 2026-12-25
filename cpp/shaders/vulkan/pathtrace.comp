@@ -455,10 +455,11 @@ struct RayHit {
     bool back;
 };
 
-float shadow_transmittance(vec3 origin, vec3 dir, float max_t, int target_tri, inout uint shadow_counter) {
+float shadow_transmittance(vec3 origin, vec3 dir, float max_t, int origin_tri, int origin_plane, int target_tri,
+                           inout uint shadow_counter) {
     shadow_counter += 1u;
-    float eps = bolt_ray_eps();
-    if (max_t <= 3.0 * eps) return 1.0;
+    float eps = max(1e-5, 1e-5 * info.aabb_min_radius.w);
+    if (max_t <= 2.0 * eps) return 1.0;
 
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, scene_tlas, gl_RayFlagsNoneEXT, 0xFF, origin, eps, dir, max_t - eps);
@@ -470,10 +471,13 @@ float shadow_transmittance(vec3 origin, vec3 dir, float max_t, int target_tri, i
         uint cell = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
         uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
         int gtri = cell_tri_offset[cell] + int(prim);
-        if (target_tri >= 0 && gtri == target_tri) {
+        if (gtri == origin_tri || gtri == target_tri) {
             continue;
         }
         GpuTriangleMeta tm = tris[gtri];
+        if (origin_plane >= 0 && tm.ids1.y == origin_plane) {
+            continue;
+        }
         GpuMaterial mat = mats[tm.ids0.x];
         if (mat.tex1.y == BOLT_ALPHA_OPAQUE) {
             T = 0.0;
@@ -787,6 +791,7 @@ vec3 trace_path(GpuCamera cam, uint px, uint py, uint64_t path_key, inout uint p
         PtLaw law = make_law(base_rgb, metallic, base_rough, coat_f, coat_r, is_rough, f_diff, f_gloss, wo);
         vec3 ray_orig = pos + ray_eps * facing;
         int orig_tri = int(rh.tri_id);
+        int orig_plane = tm.ids1.y;
 
         vec3 direct = vec3(0.0);
 
@@ -820,7 +825,7 @@ vec3 trace_path(GpuCamera cam, uint px, uint py, uint64_t path_key, inout uint p
                     if (bolt_max3(ld.value) > 0.0) {
                         n_wi = ld.direction;
                         n_val = ld.value;
-                        n_max_t = ld.distance;
+                        n_max_t = length(point_lamps[k].pos_pad.xyz - ray_orig);
                         n_valid = true;
                     }
                 } else if (k < c_spot_end) {
@@ -828,7 +833,7 @@ vec3 trace_path(GpuCamera cam, uint px, uint py, uint64_t path_key, inout uint p
                     if (bolt_max3(ld.value) > 0.0) {
                         n_wi = ld.direction;
                         n_val = ld.value;
-                        n_max_t = ld.distance;
+                        n_max_t = length(spot_lamps[k - c_point_end].pos_cos_inner.xyz - ray_orig);
                         n_valid = true;
                     }
                 } else if (k < c_ddir_end) {
@@ -852,10 +857,11 @@ vec3 trace_path(GpuCamera cam, uint px, uint py, uint64_t path_key, inout uint p
                         n_valid = true;
                     }
                 } else if (k < c_env_end) {
-                    float u_tech = bolt_key_number(bolt_key_event(he, 11UL), PURPOSE_LOBE);
+                    uint64_t env_he = bolt_key_event(he, 11UL);
+                    float u_tech = bolt_key_number(env_he, PURPOSE_LOBE);
                     uint sel = min(uint(u_tech * float(n_env_tech)), n_env_tech - 1u);
-                    vec2 u_d = vec2(bolt_key_number(he, PURPOSE_DIRECTION_U),
-                                    bolt_key_number(he, PURPOSE_DIRECTION_V));
+                    vec2 u_d = vec2(bolt_key_number(env_he, PURPOSE_DIRECTION_U),
+                                    bolt_key_number(env_he, PURPOSE_DIRECTION_V));
                     vec3 wi;
                     if (sky_nee && sel >= n_soft) {
                         wi = sky_draw(u_d);
@@ -915,7 +921,7 @@ vec3 trace_path(GpuCamera cam, uint px, uint py, uint64_t path_key, inout uint p
                                     n_wi = lp_dir;
                                     n_val = le;
                                     n_pdf_nee = pick_prob / omega;
-                                    n_max_t = length(lp_pt - pos);
+                                    n_max_t = length(lp_pt - ray_orig);
                                     n_target_tri = lt_idx;
                                     n_valid = true;
                                 }
@@ -929,7 +935,7 @@ vec3 trace_path(GpuCamera cam, uint px, uint py, uint64_t path_key, inout uint p
                 if (!(ci > 0.0) || !(dot(n_wi, facing) > 0.0)) continue;
                 BoltLawResponse r = pt_law_eval(law, n_wi);
                 if (bolt_max3(r.f) <= 0.0) continue;
-                float tr = shadow_transmittance(ray_orig, n_wi, n_max_t, n_target_tri, sh_cnt);
+                float tr = shadow_transmittance(ray_orig, n_wi, n_max_t, orig_tri, orig_plane, n_target_tri, sh_cnt);
                 if (tr <= 0.0) continue;
                 if (n_pdf_nee > 0.0) {
                     float w_nee = r.pdf > 0.0 ? n_pdf_nee / (n_pdf_nee + r.pdf) : 1.0;

@@ -327,13 +327,21 @@ namespace bolt::vk {
 
             for (size_t bi = 0; bi < group.size(); ++bi) {
                 // Reset per-batch GPU counters and synchronise accum/stats with previous batch.
+                if (bi > 0) {
+                    cmd_mem_barrier(cmd,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                        VK_ACCESS_TRANSFER_READ_BIT,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT);
+                }
                 vkCmdFillBuffer(cmd, stats_buf_.handle, 0, 4u * sizeof(uint32_t), 0);
                 cmd_mem_barrier(cmd,
                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                                    VK_ACCESS_TRANSFER_WRITE_BIT);
+                                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
                 const uint32_t scope =
                     profiler_.begin(cmd, "pt_batch", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -343,7 +351,7 @@ namespace bolt::vk {
                 profiler_.end(cmd, scope, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
                 cmd_mem_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
                 VkBufferCopy copy{0, static_cast<VkDeviceSize>(bi * 4u * sizeof(uint32_t)), 4u * sizeof(uint32_t)};
                 vkCmdCopyBuffer(cmd, stats_buf_.handle, stats_staging_.handle, 1, &copy);
             }
