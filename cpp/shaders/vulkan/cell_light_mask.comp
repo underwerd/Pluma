@@ -1,0 +1,388 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+
+// Per-cell conservative area-light visibility bitmask + rayQuery cross-check kernels.
+//   mode 0: exact analytical per-cell area-light bitmask (uvec2 per cell packed into out_data[2*c..2*c+1]):
+//           bit i = 0 ONLY when light i is provably invisible from every point in cell c (zero sampling):
+//             (a) light-plane half-space cull over cell convex-region AABB corners (non-two-sided lights);
+//             (b) receiver triangle-normal cull: every non-two-sided triangle t of cell c has all 3 light
+//                 vertices on its non-positive geometric-normal side.
+//   mode 1: spot shadow-map classification cross-check against exact rayQuery shadow_transmittance on
+//           camera visibility buffer hits (writes 4 uints per (pixel, spot) to out_data).
+//   mode 2: per-pixel area-light geometric-eligibility mask and rayQuery-visible area-light mask on
+//           camera visibility buffer hits (writes 4 uints per pixel to out_data: geom_lo/hi, vis_lo/hi).
+
+#define BOLT_ROUGH_TABLE_AT(i) (0.0)
+#include "material_eval.glsl"
+#include "lamp_shadow_cull.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene_tlas;
+layout(std430, set = 0, binding = 1) readonly buffer TriMetaBuf { GpuTriangleMeta tris[]; };
+layout(std430, set = 0, binding = 2) readonly buffer AreaLightBuf { GpuAreaLight area_lights[]; };
+layout(std430, set = 0, binding = 3) readonly buffer MatBuf { GpuMaterial mats[]; };
+layout(std430, set = 0, binding = 4) readonly buffer TexDescBuf { GpuTextureDesc texs[]; };
+layout(std430, set = 0, binding = 5) readonly buffer TexelBuf { uint texels[]; };
+layout(std430, set = 0, binding = 6) readonly buffer CellTriOffsetBuf { int cell_tri_offset[]; };
+layout(std430, set = 0, binding = 7) readonly buffer SpotLampBuf { GpuSpotLamp spot_lamps[]; };
+layout(set = 0, binding = 8) uniform sampler2DArray spot_shadow_all;
+layout(set = 0, binding = 9) uniform sampler2DArray spot_shadow_opaque;
+layout(std430, set = 0, binding = 10) readonly buffer CellBoundsBuf { vec4 cell_bounds[]; };
+layout(std430, set = 0, binding = 11) readonly buffer CellTriListBuf { uint cell_tri_list[]; };
+layout(std430, set = 0, binding = 12) readonly buffer CellTriRangeBuf { uint cell_tri_ranges[]; };
+layout(std430, set = 0, binding = 13) readonly buffer SpotShadowDescBuf { GpuSpotShadowDesc spot_descs[]; };
+layout(rgba32ui, set = 0, binding = 14) uniform readonly uimage2D vis_img;
+layout(std430, set = 0, binding = 15) buffer OutDataBuf { uint out_data[]; };
+
+layout(push_constant) uniform CellLightPush {
+    uint mode;
+    uint cell_count;
+    uint area_light_count;
+    uint spot_count;
+    uint width;
+    uint height;
+    uint flags;
+    uint pad0;
+    float plane_eps;
+    float depth_bias;
+    float scene_radius;
+    uint pad1;
+    vec4 cam_eye;
+} pc;
+
+vec4 sample_opacity_texture(int tex_idx, vec2 uv) {
+    if (tex_idx < 0 || uint(tex_idx) >= uint(texs.length())) {
+        return vec4(1.0);
+    }
+    GpuTextureDesc desc = texs[tex_idx];
+    if (desc.dim.x <= 0 || desc.dim.y <= 0) {
+        return vec4(1.0);
+    }
+    BoltTextureTaps taps = bolt_texture_taps(desc, uv);
+    uint w00 = BOLT_TEXEL_WORD_AT(desc, texels, taps.i00);
+    uint w10 = BOLT_TEXEL_WORD_AT(desc, texels, taps.i10);
+    uint w01 = BOLT_TEXEL_WORD_AT(desc, texels, taps.i01);
+    uint w11 = BOLT_TEXEL_WORD_AT(desc, texels, taps.i11);
+    return bolt_combine_taps(desc, false, taps, w00, w10, w01, w11);
+}
+
+vec2 tri_uv_at_cull(GpuTriangleMeta tm, vec3 b) {
+    vec2 uv0 = vec2(tm.p0_u0.w, tm.p1_v0.w);
+    vec2 uv1 = vec2(tm.p2_u1.w, tm.geo_n_v1.w);
+    vec2 uv2 = vec2(tm.n0_u2.w, tm.n1_v2.w);
+    return b.x * uv0 + b.y * uv1 + b.z * uv2;
+}
+
+float tri_coverage_cull(GpuMaterial mat, vec2 uv) {
+    if (mat.tex1.y == BOLT_ALPHA_OPAQUE) {
+        return 1.0;
+    }
+    float ta = mat.tex0.z >= 0 ? sample_opacity_texture(mat.tex0.z, uv).a : 1.0;
+    return bolt_coverage(mat, ta);
+}
+
+float shadow_transmittance_cull(vec3 origin, vec3 dir, float max_t, int origin_tri, int origin_plane,
+                                int target_tri) {
+    float eps = max(1e-5, 1e-5 * pc.scene_radius);
+    if (max_t <= 2.0 * eps) return 1.0;
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, scene_tlas, gl_RayFlagsNoneEXT, 0xFFu, origin, eps, dir, max_t - eps);
+    float T = 1.0;
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            int cell = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            int prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            if (cell < 0 || cell >= cell_tri_offset.length() || prim < 0) {
+                continue;
+            }
+            int gtri = cell_tri_offset[cell] + prim;
+            if (gtri < 0 || gtri >= tris.length()) {
+                continue;
+            }
+            if (gtri == origin_tri || gtri == target_tri) {
+                continue;
+            }
+            GpuTriangleMeta tm = tris[gtri];
+            if (origin_plane >= 0 && tm.ids1.y == origin_plane) {
+                continue;
+            }
+            if (tm.ids0.x < 0 || tm.ids0.x >= mats.length()) {
+                return 0.0;
+            }
+            GpuMaterial mat = mats[tm.ids0.x];
+            if (mat.tex1.y == BOLT_ALPHA_OPAQUE) {
+                return 0.0;
+            }
+            vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+            float cov = tri_coverage_cull(mat, tri_uv_at_cull(tm, b));
+            T *= (1.0 - cov);
+            if (T <= 1e-4) {
+                return 0.0;
+            }
+        }
+    }
+    return T;
+}
+
+void set_bit64(uint bit, inout uint lo, inout uint hi) {
+    if (bit < 32u) {
+        lo |= (1u << bit);
+    } else {
+        hi |= (1u << (bit - 32u));
+    }
+}
+
+void run_mode0_cell_mask() {
+    uint n_lights = min(pc.area_light_count, 64u);
+    if (n_lights == 0u) {
+        return;
+    }
+    uint pair_id = gl_GlobalInvocationID.x;
+    uint total_pairs = pc.cell_count * n_lights;
+    if (pair_id >= total_pairs) {
+        return;
+    }
+    uint c = pair_id / n_lights;
+    uint i = pair_id % n_lights;
+
+    bool keep = true;
+    GpuAreaLight al = area_lights[i];
+    int lt_idx = al.ids.x;
+    if (lt_idx >= 0 && lt_idx < tris.length()) {
+        GpuTriangleMeta ltm = tris[lt_idx];
+        vec3 lp0 = ltm.p0_u0.xyz;
+        vec3 lp1 = ltm.p1_v0.xyz;
+        vec3 lp2 = ltm.p2_u1.xyz;
+        vec3 lnr = cross(lp1 - lp0, lp2 - lp0);
+        float ln2 = dot(lnr, lnr);
+        if (ln2 > 1e-24) {
+            vec3 ln = lnr * inversesqrt(ln2);
+            bool two_sided_l = (ltm.ids0.z & TRI_FLAG_TWO_SIDED) != 0;
+
+            // (a) Exact light-plane half-space cull over convex-region AABB corners.
+            bool plane_cull = false;
+            vec4 blo = cell_bounds[2u * c];
+            if (!two_sided_l && blo.w > 0.5) {
+                vec3 lo = blo.xyz;
+                vec3 hi = cell_bounds[2u * c + 1u].xyz;
+                float max_d = -1e30;
+                for (int m = 0; m < 8; ++m) {
+                    vec3 v = vec3((m & 1) != 0 ? hi.x : lo.x,
+                                  (m & 2) != 0 ? hi.y : lo.y,
+                                  (m & 4) != 0 ? hi.z : lo.z);
+                    max_d = max(max_d, dot(ln, v - lp0));
+                }
+                if (max_d <= pc.plane_eps) {
+                    plane_cull = true;
+                }
+            }
+
+            // (b) Exact per-cell triangle-normal cull over non-two-sided triangles of cell c.
+            bool tri_cull = false;
+            if (!plane_cull) {
+                uint begin = cell_tri_ranges[c];
+                uint end = cell_tri_ranges[c + 1u];
+                if (end > begin) {
+                    tri_cull = true;
+                    for (uint k = begin; k < end; ++k) {
+                        uint ti = cell_tri_list[k];
+                        if (ti >= uint(tris.length())) {
+                            tri_cull = false;
+                            break;
+                        }
+                        GpuTriangleMeta tm = tris[ti];
+                        if ((tm.ids0.z & TRI_FLAG_TWO_SIDED) != 0) {
+                            tri_cull = false;
+                            break;
+                        }
+                        vec3 n = tm.geo_n_v1.xyz;
+                        if (dot(n, n) < 1e-12) {
+                            tri_cull = false;
+                            break;
+                        }
+                        vec3 tp0 = tm.p0_u0.xyz;
+                        float md = max(dot(n, lp0 - tp0), max(dot(n, lp1 - tp0), dot(n, lp2 - tp0)));
+                        if (md > pc.plane_eps) {
+                            tri_cull = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            keep = !(plane_cull || tri_cull);
+        }
+    }
+
+    if (keep) {
+        if (i < 32u) {
+            atomicOr(out_data[2u * c], (1u << i));
+        } else {
+            atomicOr(out_data[2u * c + 1u], (1u << (i - 32u)));
+        }
+    }
+}
+
+void run_mode1_spot_check(uint idx) {
+    uint total = pc.width * pc.height;
+    uint s_count = max(pc.spot_count, 1u);
+    uint px = idx % max(pc.width, 1u);
+    uint py = idx / max(pc.width, 1u);
+
+    uvec4 vis = uvec4(BOLT_INVALID_ID, BOLT_INVALID_ID, 0u, 0u);
+    if (idx < total && px < pc.width && py < pc.height) {
+        vis = imageLoad(vis_img, ivec2(px, py));
+    }
+
+    for (uint s = 0u; s < s_count; ++s) {
+        uint out_base = 4u * (idx * s_count + s);
+        if (s >= pc.spot_count || vis.y == BOLT_INVALID_ID || vis.y >= uint(tris.length())) {
+            out_data[out_base] = uint(BOLT_SHADOW_UNCERTAIN);
+            out_data[out_base + 1u] = 0u;
+            out_data[out_base + 2u] = floatBitsToUint(-1.0);
+            out_data[out_base + 3u] = BOLT_INVALID_ID;
+            continue;
+        }
+
+        uint tri_id = vis.y;
+        GpuTriangleMeta tm = tris[tri_id];
+        float bu = uintBitsToFloat(vis.z);
+        float bv = uintBitsToFloat(vis.w);
+        vec3 b = vec3(1.0 - bu - bv, bu, bv);
+        vec3 pos = b.x * tm.p0_u0.xyz + b.y * tm.p1_v0.xyz + b.z * tm.p2_u1.xyz;
+        vec3 geo_n = tm.geo_n_v1.xyz;
+        vec3 cam_ray = normalize(pos - pc.cam_eye.xyz);
+        vec3 facing = dot(cam_ray, geo_n) > 0.0 ? -geo_n : geo_n;
+
+        GpuSpotShadowDesc desc = spot_descs[s];
+        int cls = bolt_spot_shadow_classify(desc, spot_shadow_all, spot_shadow_opaque, pos, facing, pc.depth_bias);
+
+        float t_exact = 1.0;
+        bool is_active = false;
+        if (s < uint(spot_lamps.length())) {
+            GpuSpotLamp lamp = spot_lamps[s];
+            BoltLampDraw ld = bolt_eval_spot_lamp(lamp, pos);
+            is_active = (dot(facing, ld.direction) > 0.0) && (bolt_max3(ld.value) > 0.0);
+            float n_eps = max(1e-5, 1e-4 * pc.scene_radius);
+            vec3 ray_orig = pos + n_eps * facing;
+            t_exact = shadow_transmittance_cull(ray_orig, ld.direction, ld.distance, int(tri_id), tm.ids1.y, -1);
+        }
+
+        out_data[out_base] = uint(cls);
+        out_data[out_base + 1u] = is_active ? 1u : 0u;
+        out_data[out_base + 2u] = floatBitsToUint(t_exact);
+        out_data[out_base + 3u] = uint(tm.ids0.y);
+    }
+}
+
+void run_mode2_area_check(uint idx) {
+    uint out_base = 4u * idx;
+    if (idx >= pc.width * pc.height) {
+        out_data[out_base] = 0u;
+        out_data[out_base + 1u] = 0u;
+        out_data[out_base + 2u] = 0u;
+        out_data[out_base + 3u] = 0u;
+        return;
+    }
+    uint px = idx % max(pc.width, 1u);
+    uint py = idx / max(pc.width, 1u);
+    uvec4 vis = imageLoad(vis_img, ivec2(px, py));
+
+    uint g_lo = 0u, g_hi = 0u, v_lo = 0u, v_hi = 0u;
+    if (vis.y != BOLT_INVALID_ID && vis.y < uint(tris.length())) {
+        uint tri_id = vis.y;
+        GpuTriangleMeta tm = tris[tri_id];
+        float bu = uintBitsToFloat(vis.z);
+        float bv = uintBitsToFloat(vis.w);
+        vec3 b = vec3(1.0 - bu - bv, bu, bv);
+        vec3 pos = b.x * tm.p0_u0.xyz + b.y * tm.p1_v0.xyz + b.z * tm.p2_u1.xyz;
+        vec3 geo_n = tm.geo_n_v1.xyz;
+        vec3 cam_ray = normalize(pos - pc.cam_eye.xyz);
+        vec3 facing = dot(cam_ray, geo_n) > 0.0 ? -geo_n : geo_n;
+        float n_eps = max(1e-5, 1e-4 * pc.scene_radius);
+        vec3 ray_orig = pos + n_eps * facing;
+        int origin_tri = int(tri_id);
+        int origin_plane = tm.ids1.y;
+
+        uint n_lights = min(pc.area_light_count, 64u);
+        for (uint i = 0u; i < n_lights; ++i) {
+            GpuAreaLight al = area_lights[i];
+            int lt_idx = al.ids.x;
+            if (lt_idx < 0 || lt_idx >= tris.length()) {
+                continue;
+            }
+            GpuTriangleMeta ltm = tris[lt_idx];
+            vec3 p0 = ltm.p0_u0.xyz;
+            vec3 p1 = ltm.p1_v0.xyz;
+            vec3 p2 = ltm.p2_u1.xyz;
+            bool two_sided_l = (ltm.ids0.z & TRI_FLAG_TWO_SIDED) != 0;
+            float side_h = dot(cross(p1 - p0, p2 - p0), pos - p0);
+            bool geom_ok = (dot(p0 - pos, facing) > 0.0 || dot(p1 - pos, facing) > 0.0 ||
+                            dot(p2 - pos, facing) > 0.0) &&
+                           (side_h > 0.0 || two_sided_l);
+            if (!geom_ok) {
+                continue;
+            }
+            set_bit64(i, g_lo, g_hi);
+
+            // Dense interior samples on the light triangle (7 points covering centroid, interior grid, corners).
+            vec3 qs[7];
+            qs[0] = (1.0 / 3.0) * (p0 + p1 + p2);
+            qs[1] = 0.6 * p0 + 0.2 * p1 + 0.2 * p2;
+            qs[2] = 0.2 * p0 + 0.6 * p1 + 0.2 * p2;
+            qs[3] = 0.2 * p0 + 0.2 * p1 + 0.6 * p2;
+            qs[4] = 0.12 * p0 + 0.44 * p1 + 0.44 * p2;
+            qs[5] = 0.44 * p0 + 0.12 * p1 + 0.44 * p2;
+            qs[6] = 0.44 * p0 + 0.44 * p1 + 0.12 * p2;
+
+            bool seen = false;
+            for (int k = 0; k < 7; ++k) {
+                vec3 q = qs[k];
+                vec3 to_q = q - ray_orig;
+                float dist = length(to_q);
+                if (!(dist > 1e-6)) {
+                    continue;
+                }
+                vec3 wi = to_q / dist;
+                if (!(dot(facing, wi) > 0.0)) {
+                    continue;
+                }
+                float tr = shadow_transmittance_cull(ray_orig, wi, dist, origin_tri, origin_plane, lt_idx);
+                if (tr > 0.0) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) {
+                set_bit64(i, v_lo, v_hi);
+            }
+        }
+    }
+
+    out_data[out_base] = g_lo;
+    out_data[out_base + 1u] = g_hi;
+    out_data[out_base + 2u] = v_lo;
+    out_data[out_base + 3u] = v_hi;
+}
+
+void main() {
+    if (pc.mode == 0u) {
+        run_mode0_cell_mask();
+        return;
+    }
+    uint idx = gl_GlobalInvocationID.x;
+    if (pc.mode == 1u) {
+        if (idx < pc.width * pc.height) {
+            run_mode1_spot_check(idx);
+        }
+        return;
+    }
+    if (pc.mode == 2u) {
+        run_mode2_area_check(idx);
+        return;
+    }
+}
