@@ -22,6 +22,7 @@ enable_testing()
 # double-precision programs and run under ctest).
 option(BOLT_RESEARCH_FP64 "Also build the double-precision programs, the property programs and the checks (research)" OFF)
 option(BOLT_RASTER_CONSTRUCTION "Project construction queries in bundles where supported" OFF)
+option(BOLT_WITH_VULKAN "Also build the Vulkan 1.3 GPU baseline and verification programs (fp32)" OFF)
 # Only the construction sites select a geometry implementation. The reader is independent.
 set_property(SOURCE src/backend/empty/table.cpp src/backend/frame/frame.cpp
                     src/backend/lamp/lamp_side.cpp src/frontend/formula/formula_tau.cpp
@@ -66,3 +67,7 @@ foreach(area
         include(src/${area}/CMakeLists.txt)
     endif()
 endforeach()
+
+if(BOLT_WITH_VULKAN)
+    include(src/vulkan/CMakeLists.txt)
+endif()

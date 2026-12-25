@@ -1,0 +1,17 @@
+#version 460
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InA { float a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer InB { float b[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutC { float c[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx < pc.count) {
+        c[idx] = a[idx] * 2.0 + b[idx];
+    }
+}
