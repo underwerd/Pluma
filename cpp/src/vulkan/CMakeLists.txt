@@ -108,13 +108,13 @@ if(EXISTS "${BOLT_ROOT}/src/vulkan/read_gpu.cpp" AND TARGET bolt_vulkan_scene AN
    AND TARGET bolt_vulkan_solve)
     add_library(bolt_vulkan_read STATIC "${BOLT_ROOT}/src/vulkan/read_gpu.cpp")
     bolt_vk_configure(bolt_vulkan_read)
-    target_link_libraries(bolt_vulkan_read PUBLIC bolt_vulkan_raster bolt_vulkan_solve bolt_backend_read_fp32
-                          bolt_backend_frame_fp32)
+    target_link_libraries(bolt_vulkan_read PUBLIC bolt_vulkan_scene bolt_vulkan_raster bolt_vulkan_solve
+                          bolt_backend_read_fp32 bolt_backend_frame_fp32)
     if(EXISTS "${BOLT_ROOT}/apps/vulkan/vk_read_scene.cpp")
         add_executable(vk_read_scene "${BOLT_ROOT}/apps/vulkan/vk_read_scene.cpp")
         bolt_vk_configure(vk_read_scene)
-        target_link_libraries(vk_read_scene PRIVATE bolt_vulkan_read bolt_frontend_formula_fp32
-                              bolt_frontend_triangles_fp32 bolt_frontend_empty_fp32 bolt_frontend_handmade_fp32
-                              bolt_io_fp32)
+        target_link_libraries(vk_read_scene PRIVATE bolt_vulkan_read bolt_backend_pencil_fp32 bolt_backend_lamp_fp32
+                              bolt_frontend_formula_fp32 bolt_frontend_triangles_fp32 bolt_frontend_empty_fp32
+                              bolt_frontend_handmade_fp32 bolt_io_fp32)
     endif()
 endif()

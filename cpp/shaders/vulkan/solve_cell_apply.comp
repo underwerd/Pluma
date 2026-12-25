@@ -1,0 +1,45 @@
+#version 460
+// Per-cell sliced operator application: one thread per CSR row r < total_rows.
+// Every row_target[r] is disjoint across all cells, so accumulating into next_u
+// (pre-initialized to b on the device) needs no atomics and has zero write conflicts.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer NextU {
+    vec4 v[];
+} next_u;
+layout(std430, set = 0, binding = 1) readonly buffer XBuf {
+    vec4 v[];
+} x_buf;
+layout(std430, set = 0, binding = 2) readonly buffer RowTarget {
+    uint v[];
+} row_target;
+layout(std430, set = 0, binding = 3) readonly buffer RowPtr {
+    uint v[];
+} row_ptr;
+layout(std430, set = 0, binding = 4) readonly buffer ColIdx {
+    uint v[];
+} col_idx;
+layout(std430, set = 0, binding = 5) readonly buffer ValRgb {
+    vec4 v[];
+} val_rgb;
+
+layout(push_constant) uniform Push {
+    uint total_rows;
+} pc;
+
+void main() {
+    uint r = gl_GlobalInvocationID.x;
+    if (r >= pc.total_rows) {
+        return;
+    }
+    vec4 acc = vec4(0.0);
+    uint begin = row_ptr.v[r];
+    uint end = row_ptr.v[r + 1u];
+    for (uint k = begin; k < end; ++k) {
+        vec4 xv = x_buf.v[col_idx.v[k]];
+        acc += vec4(val_rgb.v[k].xyz, 0.0) * vec4(xv.xyz, 0.0);
+    }
+    uint target = row_target.v[r];
+    vec4 out_v = next_u.v[target] + acc;
+    next_u.v[target] = vec4(out_v.xyz, 0.0);
+}

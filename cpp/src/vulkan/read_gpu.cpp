@@ -1,0 +1,854 @@
+// GPU Flight readout: uploads per-cell complementary field patches (from Pluma's
+// front::Complement + UnifiedCell::abilities.surface_cubature) and dispatches the
+// flight_read.comp compute shader (Direct NEE via rayQuery + Sharp Reflection/Refraction
+// Walk + Complementary Indirect Field Lookup).
+#include "bolt/vulkan/read_gpu.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "bolt/backend/read/front/scattered.hpp"
+#include "bolt/core/real.hpp"
+#include "bolt/geometry/box_tree.hpp"
+#include "bolt/material/clearcoat.hpp"
+#include "bolt/material/dielectric.hpp"
+#include "bolt/material/gltf.hpp"
+#include "bolt/scene/base_colour.hpp"
+#include "bolt/unified/abilities.hpp"
+
+namespace bolt::vk {
+
+    namespace {
+
+        struct Vec3f {
+            float x = 0.0f, y = 0.0f, z = 0.0f;
+        };
+
+        inline Vec3f operator+(Vec3f a, Vec3f b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+        inline Vec3f operator-(Vec3f a, Vec3f b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+        inline Vec3f operator*(float s, Vec3f v) { return {s * v.x, s * v.y, s * v.z}; }
+        inline float dot3(Vec3f a, Vec3f b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+        inline Vec3f cross3(Vec3f a, Vec3f b) {
+            return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+        }
+        inline float len2(Vec3f v) { return dot3(v, v); }
+        inline Vec3f normalize3(Vec3f v) {
+            const float l2 = len2(v);
+            if (!(l2 > 0.0f)) {
+                return {0.0f, 1.0f, 0.0f};
+            }
+            const float inv = 1.0f / std::sqrt(l2);
+            return {v.x * inv, v.y * inv, v.z * inv};
+        }
+
+        // Squared distance from point p to triangle (a, b, c) (Ericson, Real-Time Collision Detection).
+        float point_triangle_dist2(Vec3f p, Vec3f a, Vec3f b, Vec3f c) {
+            const Vec3f ab = b - a;
+            const Vec3f ac = c - a;
+            const Vec3f ap = p - a;
+            const float d1 = dot3(ab, ap);
+            const float d2 = dot3(ac, ap);
+            if (d1 <= 0.0f && d2 <= 0.0f) return len2(p - a);
+
+            const Vec3f bp = p - b;
+            const float d3 = dot3(ab, bp);
+            const float d4 = dot3(ac, bp);
+            if (d3 >= 0.0f && d4 <= d3) return len2(p - b);
+
+            const float vc = d1 * d4 - d3 * d2;
+            if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+                const float v = d1 / (d1 - d3);
+                return len2(p - (a + v * ab));
+            }
+
+            const Vec3f cp = p - c;
+            const float d5 = dot3(ab, cp);
+            const float d6 = dot3(ac, cp);
+            if (d6 >= 0.0f && d5 <= d6) return len2(p - c);
+
+            const float vb = d5 * d2 - d1 * d6;
+            if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+                const float w = d2 / (d2 - d6);
+                return len2(p - (a + w * ac));
+            }
+
+            const float va = d3 * d6 - d5 * d4;
+            if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+                const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+                return len2(p - (b + w * (c - b)));
+            }
+
+            const float denom = 1.0f / (va + vb + vc);
+            const float v = vb * denom;
+            const float w = vc * denom;
+            const Vec3f q = a + v * ab + w * ac;
+            return len2(p - q);
+        }
+
+        void make_ortho_basis(Vec3f n, Vec3f& u, Vec3f& v) {
+            const Vec3f a = std::fabs(n.x) < 0.9f ? Vec3f{1.0f, 0.0f, 0.0f} : Vec3f{0.0f, 1.0f, 0.0f};
+            u = normalize3(cross3(a, n));
+            v = cross3(n, u);
+        }
+
+        // Host mirror of flight_read.comp's surface_dh_albedo at cos_o = 1.0 (normal probe incidence),
+        // used to convert Scattered reflected complementary radiance L_C into effective incident
+        // complementary irradiance E_C = (PI / dh_alb) * L_C so per-pixel texture detail is preserved.
+        Vec3f host_dh_albedo_normal(const Scene& scene, int orig_tri, Vec3 bary, const Material& mat) {
+            const Colour base_c = base_colour(scene, orig_tri, bary);
+            Vec3f base_alb{static_cast<float>(base_c.x), static_cast<float>(base_c.y), static_cast<float>(base_c.z)};
+            const bool is_rough = mat.gltf && !is_smooth_dielectric(mat);
+            if (is_rough) {
+                Material m_local = mat;
+                m_local.rho = base_c;
+                const Colour ra = rough_albedo(m_local, Real(1.0));
+                base_alb = {static_cast<float>(ra.x), static_cast<float>(ra.y), static_cast<float>(ra.z)};
+            }
+            if (mat.coat.present()) {
+                const float cf = static_cast<float>(mat.coat.factor);
+                const float ec = static_cast<float>(coat_lobe_albedo(mat.coat.roughness, Real(1.0)));
+                const float k = cf * ec;
+                base_alb = {(1.0f - k) * base_alb.x + k, (1.0f - k) * base_alb.y + k, (1.0f - k) * base_alb.z + k};
+            }
+            return base_alb;
+        }
+
+        // Probe Pluma's exact front::Scattered complementary radiance at world point (pos, gn) in cell ci.
+        bool probe_cell_scattered(const UnifiedCell& cell, int ci, const front::Scattered& scattered, Vec3f pos,
+                                  Vec3f gn, float scene_radius, uint64_t key, Colour& out_radiance) {
+            if (!cell.rays.present()) return false;
+            const Vec3 lp = cell.placement.to_local(Vec3{pos.x, pos.y, pos.z});
+            const Vec3 ln = normalize(cell.placement.to_local_direction(Vec3{gn.x, gn.y, gn.z}));
+            const Real probe_eps = std::max<Real>(1e-4, 2e-4 * static_cast<Real>(scene_radius));
+
+            struct ProbeQuestion {
+                int chart = -1;
+                Vec3 point{}, away{};
+                Colour carried{};
+                std::vector<WideTerm> law;
+            };
+            class ProbeReceiver final : public bolt::Receiver {
+            public:
+                ProbeReceiver(std::vector<front::Weight>& w, ProbeQuestion& q) : w_(w), q_(q) {}
+                void add(const Unknown& unknown, Colour weight) override {
+                    w_.push_back(front::Weight::of(unknown, weight));
+                }
+                bool project(int chart, Vec3 x, Vec3 away, Colour carried, std::span<const WideTerm> law) override {
+                    q_.chart = chart;
+                    q_.point = x;
+                    q_.away = away;
+                    q_.carried = carried;
+                    q_.law.assign(law.begin(), law.end());
+                    return false;
+                }
+            private:
+                std::vector<front::Weight>& w_;
+                ProbeQuestion& q_;
+            };
+
+            // Check if lp lies on a convex boundary face of the cell whose outward normal aligns with gn.
+            int boundary_face = -1;
+            Vec2 boundary_st{};
+            Real best_plane = std::max<Real>(2e-3, 1e-3 * static_cast<Real>(scene_radius));
+            for (int f = 0; f < static_cast<int>(cell.geometry.faces.size()); ++f) {
+                const FaceGeometry& fg = cell.geometry.faces[static_cast<size_t>(f)];
+                const Vec3 fn = fg.normal();
+                if (dot(ln, fn) < Real(0.85)) continue;
+                const Real d = std::fabs(dot(lp - fg.origin, fn));
+                if (d < best_plane) {
+                    best_plane = d;
+                    boundary_face = f;
+                    boundary_st = fg.coords(lp);
+                }
+            }
+
+            auto try_probe = [&](bool use_enter, int face_idx, Vec2 st, Colour& rad) -> bool {
+                Line line{};
+                line.carries = Line::Carries::RADIANCE;
+                line.weight = {1, 1, 1};
+                line.rows = true;
+                line.direction = -1.0 * ln;
+                line.key = key;
+                if (use_enter && face_idx >= 0) {
+                    line.start = Line::Start::ENTER;
+                    line.face = face_idx;
+                    line.st = st;
+                } else {
+                    line.start = Line::Start::INSIDE;
+                    line.origin = lp + probe_eps * ln;
+                }
+                std::vector<front::Weight> weights;
+                ProbeQuestion q;
+                ProbeReceiver notes(weights, q);
+                const Answer a = cell.rays.answer(line, notes);
+                if (a.kind != Answer::Kind::EVENT) return false;
+                ReadStats st_dummy;
+                if (q.chart >= 0 && scattered.takes_questions(ci)) {
+                    const front::Scattered::Question sq{ci, q.chart, q.point, q.away, q.carried, q.law};
+                    if (scattered.answer(sq, &rad, st_dummy)) {
+                        return true;
+                    }
+                }
+                if (!weights.empty()) {
+                    if (scattered.read(ci, weights, a.point, a.flight_directional_row, &rad, st_dummy)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            if (boundary_face >= 0) {
+                if (try_probe(true, boundary_face, boundary_st, out_radiance)) return true;
+            }
+            if (try_probe(false, -1, {}, out_radiance)) return true;
+            if (boundary_face < 0) {
+                // Fallback: try any face facing along gn in case lp is slightly on/outside boundary.
+                for (int f = 0; f < static_cast<int>(cell.geometry.faces.size()); ++f) {
+                    const FaceGeometry& fg = cell.geometry.faces[static_cast<size_t>(f)];
+                    if (dot(ln, fg.normal()) > Real(0.5)) {
+                        if (try_probe(true, f, fg.coords(lp), out_radiance)) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        struct alignas(16) FlightPushConstants {
+            GpuCamera cam;
+            uint32_t g;
+            uint32_t reps;
+            uint32_t max_sharp_bounces;
+            uint32_t flags;  // bit 0: use_complement, bit 1: enable_spatial_calibration
+            uint32_t stream_lo;
+            uint32_t stream_hi;
+            uint32_t pad0;
+            uint32_t pad1;
+        };
+        static_assert(sizeof(FlightPushConstants) == 112, "FlightPushConstants must fit within 128B and match GLSL");
+
+        struct RawSample {
+            Vec3f pos;
+            Vec3f irr;
+            float area;
+        };
+
+    }  // namespace
+
+    GpuFlightField upload_flight_field(const VkContext& ctx, const Scene& scene, const Carrier& carrier,
+                                       const AssembledScene& /*assembled*/, const FieldSolution& solution,
+                                       const front::Complement* complement, const GpuScene& gpu_scene) {
+        GpuFlightField out{};
+
+        const uint32_t num_cells =
+            std::max<uint32_t>(static_cast<uint32_t>(carrier.count()), gpu_scene.info.cell_count);
+        const uint32_t num_tris = gpu_scene.info.triangle_count;
+        const float scene_radius = gpu_scene.info.scene_radius > 0.0f ? gpu_scene.info.scene_radius : 1.0f;
+        // SurfaceDatum points lie directly on their owning triangles; keep tolerance tight so thin slabs
+        // (e.g. 4 cm walls) never cross-match opposite faces.
+        const float match_tol2 = (5.0e-4f * scene_radius) * (5.0e-4f * scene_radius);
+
+        std::vector<GpuCellFieldRange> cell_ranges(std::max<uint32_t>(num_cells, 1u), GpuCellFieldRange{0, 0, 0, 0});
+        std::vector<GpuPatchField> patches;
+        std::vector<std::array<float, 4>> tri_field(std::max<uint32_t>(num_tris, 1u), {0.0f, 0.0f, 0.0f, 0.0f});
+
+        std::vector<Vec3f> tri_irr_sum(num_tris);
+        std::vector<float> tri_area_sum(num_tris, 0.0f);
+
+        // Pre-index host triangles per cell for fast datum -> triangle association.
+        std::vector<std::vector<uint32_t>> tris_by_cell(std::max<uint32_t>(num_cells, 1u));
+        for (uint32_t t = 0; t < num_tris && t < gpu_scene.host_tri_meta.size(); ++t) {
+            const int32_t c = gpu_scene.host_tri_meta[t].cell;
+            if (c >= 0 && static_cast<uint32_t>(c) < tris_by_cell.size()) {
+                tris_by_cell[static_cast<uint32_t>(c)].push_back(t);
+            }
+        }
+
+        const std::vector<Colour> empty_mean;
+        const std::vector<char> empty_open;
+        std::unique_ptr<front::Scattered> scattered_eval;
+        if (complement != nullptr) {
+            scattered_eval = std::make_unique<front::Scattered>(carrier, *complement);
+        }
+
+        for (int ci = 0; ci < carrier.count(); ++ci) {
+            const auto c = static_cast<uint32_t>(ci);
+            const UnifiedCell& cell = carrier.cell(ci);
+            const Abilities& ab = cell.abilities;
+
+            const std::vector<Colour>* arriving = nullptr;
+            const std::vector<Colour>* slopes = nullptr;
+            const std::vector<char>* open = &empty_open;
+            bool has_complement = false;
+
+            if (complement != nullptr && c < complement->cells.size() && complement->cells[c].given &&
+                !complement->cells[c].arriving.empty()) {
+                arriving = &complement->cells[c].arriving;
+                slopes = &complement->cells[c].slopes;
+                open = &complement->cells[c].open;
+                has_complement = true;
+            } else if (c < solution.products.size()) {
+                const auto& prods = solution.products[c];
+                auto it_a = prods.find("scattered_arrival");
+                auto it_s = prods.find("scattered_slopes");
+                if (it_a != prods.end() && !it_a->second.empty() && it_s != prods.end() &&
+                    it_s->second.size() == 2 * it_a->second.size()) {
+                    arriving = &it_a->second;
+                    slopes = &it_s->second;
+                    has_complement = true;
+                } else {
+                    it_a = prods.find("arrival_field");
+                    it_s = prods.find("slopes");
+                    if (it_a != prods.end() && !it_a->second.empty() && it_s != prods.end() &&
+                        it_s->second.size() == 2 * it_a->second.size()) {
+                        arriving = &it_a->second;
+                        slopes = &it_s->second;
+                        has_complement = true;
+                    }
+                }
+            }
+
+            const uint32_t patch_begin = static_cast<uint32_t>(patches.size());
+            if (!has_complement || !ab.has(Ability::SURFACE_CUBATURE) || !ab.surface_cubature ||
+                arriving == nullptr || slopes == nullptr) {
+                cell_ranges[c] = {patch_begin, 0u, 0u, 0u};
+                continue;
+            }
+
+            std::vector<SurfaceChart> charts = ab.surface_cubature(*arriving, *slopes, empty_mean, *open);
+            const auto& cell_tris = c < tris_by_cell.size() ? tris_by_cell[c] : std::vector<uint32_t>{};
+            const float match_tol = std::sqrt(match_tol2);
+
+            // Build a cell-local BoxTree over triangle AABBs for O(log M) datum -> triangle lookup.
+            std::vector<Box3> tri_boxes;
+            tri_boxes.reserve(cell_tris.size());
+            for (uint32_t t : cell_tris) {
+                const GpuTriangleMeta& tm = gpu_scene.host_tri_meta[t];
+                Box3 b;
+                b.lo = {std::min({tm.p0[0], tm.p1[0], tm.p2[0]}), std::min({tm.p0[1], tm.p1[1], tm.p2[1]}),
+                        std::min({tm.p0[2], tm.p1[2], tm.p2[2]})};
+                b.hi = {std::max({tm.p0[0], tm.p1[0], tm.p2[0]}), std::max({tm.p0[1], tm.p1[1], tm.p2[1]}),
+                        std::max({tm.p0[2], tm.p1[2], tm.p2[2]})};
+                tri_boxes.push_back(b);
+            }
+            const BoxTree tri_tree(std::move(tri_boxes));
+
+            // Group cubature samples by (chart.id, support_key) into compact GPU patches.
+            struct PatchAccum {
+                Vec3f pos_sum{};
+                Vec3f irr_sum{};
+                Vec3f nrm_sum{};
+                float area_sum = 0.0f;
+                std::vector<RawSample> samples;
+            };
+            std::map<std::pair<int, int>, PatchAccum> grouped;
+
+            for (const SurfaceChart& ch : charts) {
+                for (const SurfaceDatum& pt : ch.points) {
+                    const float a = static_cast<float>(pt.area);
+                    if (!(a > 0.0f)) continue;
+                    // SurfaceDatum positions are in the cell's local frame; transform to world space.
+                    const Vec3 wp = cell.placement.to_world(pt.position);
+                    const Vec3f pos{static_cast<float>(wp.x), static_cast<float>(wp.y),
+                                    static_cast<float>(wp.z)};
+                    const Vec3f irr{std::max(0.0f, static_cast<float>(pt.irradiance.x)),
+                                    std::max(0.0f, static_cast<float>(pt.irradiance.y)),
+                                    std::max(0.0f, static_cast<float>(pt.irradiance.z))};
+                    if (!std::isfinite(irr.x + irr.y + irr.z)) continue;
+
+                    // Find owning triangle in this cell via BoxTree within match_tol.
+                    uint32_t best_tri = UINT32_MAX;
+                    float best_d2 = match_tol2;
+                    auto box_hits = [&](const Box3& b) {
+                        return pos.x >= b.lo.x - match_tol && pos.x <= b.hi.x + match_tol &&
+                               pos.y >= b.lo.y - match_tol && pos.y <= b.hi.y + match_tol &&
+                               pos.z >= b.lo.z - match_tol && pos.z <= b.hi.z + match_tol;
+                    };
+                    tri_tree.any(box_hits, [&](int local_idx) {
+                        const uint32_t t = cell_tris[static_cast<size_t>(local_idx)];
+                        const GpuTriangleMeta& tm = gpu_scene.host_tri_meta[t];
+                        const Vec3f p0{tm.p0[0], tm.p0[1], tm.p0[2]};
+                        const Vec3f p1{tm.p1[0], tm.p1[1], tm.p1[2]};
+                        const Vec3f p2{tm.p2[0], tm.p2[1], tm.p2[2]};
+                        const float d2 = point_triangle_dist2(pos, p0, p1, p2);
+                        if (d2 < best_d2) {
+                            best_d2 = d2;
+                            best_tri = t;
+                        }
+                        return best_d2 <= 1.0e-12f;
+                    });
+
+                    auto& acc = grouped[{ch.id, pt.support_key}];
+                    acc.pos_sum = acc.pos_sum + a * pos;
+                    acc.irr_sum = acc.irr_sum + a * irr;
+                    acc.area_sum += a;
+                    acc.samples.push_back({pos, irr, a});
+
+                    if (best_tri != UINT32_MAX && best_d2 <= match_tol2) {
+                        const GpuTriangleMeta& tm = gpu_scene.host_tri_meta[best_tri];
+                        const Vec3f gn{tm.geo_n[0], tm.geo_n[1], tm.geo_n[2]};
+                        acc.nrm_sum = acc.nrm_sum + a * gn;
+                        tri_irr_sum[best_tri] = tri_irr_sum[best_tri] + a * irr;
+                        tri_area_sum[best_tri] += a;
+                    }
+                }
+            }
+
+            constexpr float kPi = 3.14159265358979323846f;
+            for (const auto& [key, acc] : grouped) {
+                if (!(acc.area_sum > 0.0f)) continue;
+                const float inv_a = 1.0f / acc.area_sum;
+                const Vec3f centroid = inv_a * acc.pos_sum;
+                const Vec3f mean_irr = inv_a * acc.irr_sum;
+                const float radius = std::max(std::sqrt(acc.area_sum / kPi), 1.0e-4f * scene_radius);
+
+                Vec3f nrm = len2(acc.nrm_sum) > 1.0e-12f ? normalize3(acc.nrm_sum) : Vec3f{0.0f, 1.0f, 0.0f};
+                Vec3f u_axis{}, v_axis{};
+                make_ortho_basis(nrm, u_axis, v_axis);
+
+                // Fit bounded linear slopes over the patch's cubature points.
+                Vec3f slope_u{}, slope_v{};
+                if (acc.samples.size() >= 3) {
+                    float suu = 0.0f, svv = 0.0f;
+                    Vec3f r_u{}, r_v{};
+                    for (const RawSample& s : acc.samples) {
+                        const Vec3f d = s.pos - centroid;
+                        const float du = dot3(d, u_axis);
+                        const float dv = dot3(d, v_axis);
+                        const Vec3f di = s.irr - mean_irr;
+                        suu += s.area * du * du;
+                        svv += s.area * dv * dv;
+                        r_u = r_u + (s.area * du) * di;
+                        r_v = r_v + (s.area * dv) * di;
+                    }
+                    const float min_var = 1.0e-6f * acc.area_sum * radius * radius;
+                    if (suu > min_var) slope_u = (1.0f / suu) * r_u;
+                    if (svv > min_var) slope_v = (1.0f / svv) * r_v;
+
+                    // Clamp slope contribution at patch radius to <= 50% of mean_irr to prevent overshoot.
+                    auto clamp_slope = [&](float& sl, float mean_val) {
+                        const float lim = 0.5f * mean_val / radius;
+                        sl = std::clamp(sl, -lim, lim);
+                    };
+                    clamp_slope(slope_u.x, mean_irr.x);
+                    clamp_slope(slope_u.y, mean_irr.y);
+                    clamp_slope(slope_u.z, mean_irr.z);
+                    clamp_slope(slope_v.x, mean_irr.x);
+                    clamp_slope(slope_v.y, mean_irr.y);
+                    clamp_slope(slope_v.z, mean_irr.z);
+                }
+
+                GpuPatchField pf{};
+                pf.centroid[0] = centroid.x;
+                pf.centroid[1] = centroid.y;
+                pf.centroid[2] = centroid.z;
+                pf.radius = radius;
+                pf.normal[0] = nrm.x;
+                pf.normal[1] = nrm.y;
+                pf.normal[2] = nrm.z;
+                pf.area = acc.area_sum;
+                pf.u_axis[0] = u_axis.x;
+                pf.u_axis[1] = u_axis.y;
+                pf.u_axis[2] = u_axis.z;
+                pf.v_axis[0] = v_axis.x;
+                pf.v_axis[1] = v_axis.y;
+                pf.v_axis[2] = v_axis.z;
+                pf.irradiance[0] = mean_irr.x;
+                pf.irradiance[1] = mean_irr.y;
+                pf.irradiance[2] = mean_irr.z;
+                pf.slope_u[0] = slope_u.x;
+                pf.slope_u[1] = slope_u.y;
+                pf.slope_u[2] = slope_u.z;
+                pf.slope_v[0] = slope_v.x;
+                pf.slope_v[1] = slope_v.y;
+                pf.slope_v[2] = slope_v.z;
+                patches.push_back(pf);
+            }
+
+            // Pass 2: Directional, smooth-normal, textured, normal-mapped, and rough surfaces (!p.uniform)
+            // are skipped by uniform surface_cubature(). Sample Pluma's exact front::Scattered
+            // (DirectionalProjection + complement arriving/leaving) across uncovered cell triangles
+            // so walls, floors, furniture, and curved spheres receive exact complementary indirect light.
+            if (scattered_eval != nullptr && complement != nullptr && c < complement->cells.size() &&
+                complement->cells[c].given && cell.rays.present()) {
+                std::vector<uint32_t> uncovered;
+                uncovered.reserve(cell_tris.size());
+                Vec3f u_lo{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(),
+                           std::numeric_limits<float>::infinity()};
+                Vec3f u_hi{-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+                           -std::numeric_limits<float>::infinity()};
+                for (uint32_t t : cell_tris) {
+                    if (tri_area_sum[t] > 0.0f) continue;
+                    const GpuTriangleMeta& tm = gpu_scene.host_tri_meta[t];
+                    const Material& mat = scene.materials[static_cast<size_t>(tm.material)];
+                    if (mat.mirror || is_smooth_dielectric(mat)) continue;
+                    uncovered.push_back(t);
+                    const Vec3f tc{(tm.p0[0] + tm.p1[0] + tm.p2[0]) / 3.0f,
+                                   (tm.p0[1] + tm.p1[1] + tm.p2[1]) / 3.0f,
+                                   (tm.p0[2] + tm.p1[2] + tm.p2[2]) / 3.0f};
+                    u_lo.x = std::min(u_lo.x, tc.x);
+                    u_lo.y = std::min(u_lo.y, tc.y);
+                    u_lo.z = std::min(u_lo.z, tc.z);
+                    u_hi.x = std::max(u_hi.x, tc.x);
+                    u_hi.y = std::max(u_hi.y, tc.y);
+                    u_hi.z = std::max(u_hi.z, tc.z);
+                }
+
+                if (!uncovered.empty()) {
+                    const float cell_ext =
+                        std::max({u_hi.x - u_lo.x, u_hi.y - u_lo.y, u_hi.z - u_lo.z, 0.05f});
+                    const float voxel_step = std::clamp(0.18f * cell_ext, 0.06f, 0.35f);
+                    const float inv_voxel = 1.0f / voxel_step;
+
+                    auto emit_dir_patch = [&](Vec3f pos, Vec3f gn, float area, uint32_t rep_tri, Vec3 bary,
+                                              const std::vector<uint32_t>* cluster_tris) {
+                        const GpuTriangleMeta& tm = gpu_scene.host_tri_meta[rep_tri];
+                        const Material& mat = scene.materials[static_cast<size_t>(tm.material)];
+                        Colour rad{};
+                        const uint64_t key =
+                            0x9e3779b97f4a7c15ull ^ (static_cast<uint64_t>(c) << 32) ^ static_cast<uint64_t>(patches.size());
+                        if (!probe_cell_scattered(cell, ci, *scattered_eval, pos, gn, scene_radius, key, rad)) {
+                            return;
+                        }
+                        if (!std::isfinite(rad.x + rad.y + rad.z)) return;
+                        const Vec3f dh = host_dh_albedo_normal(scene, tm.orig_tri_idx, bary, mat);
+                        Vec3f eff_irr{};
+                        eff_irr.x = dh.x > 1e-3f ? kPi * std::max(0.0f, static_cast<float>(rad.x)) / dh.x : 0.0f;
+                        eff_irr.y = dh.y > 1e-3f ? kPi * std::max(0.0f, static_cast<float>(rad.y)) / dh.y : 0.0f;
+                        eff_irr.z = dh.z > 1e-3f ? kPi * std::max(0.0f, static_cast<float>(rad.z)) / dh.z : 0.0f;
+                        if (!std::isfinite(eff_irr.x + eff_irr.y + eff_irr.z)) return;
+
+                        Vec3f u_axis{}, v_axis{};
+                        make_ortho_basis(gn, u_axis, v_axis);
+                        const float radius = std::max(std::sqrt(std::max(area, 1e-6f) / kPi), 0.02f * cell_ext);
+
+                        GpuPatchField pf{};
+                        pf.centroid[0] = pos.x;
+                        pf.centroid[1] = pos.y;
+                        pf.centroid[2] = pos.z;
+                        pf.radius = radius;
+                        pf.normal[0] = gn.x;
+                        pf.normal[1] = gn.y;
+                        pf.normal[2] = gn.z;
+                        pf.area = area;
+                        pf.u_axis[0] = u_axis.x;
+                        pf.u_axis[1] = u_axis.y;
+                        pf.u_axis[2] = u_axis.z;
+                        pf.v_axis[0] = v_axis.x;
+                        pf.v_axis[1] = v_axis.y;
+                        pf.v_axis[2] = v_axis.z;
+                        pf.irradiance[0] = eff_irr.x;
+                        pf.irradiance[1] = eff_irr.y;
+                        pf.irradiance[2] = eff_irr.z;
+                        patches.push_back(pf);
+
+                        if (cluster_tris != nullptr) {
+                            for (uint32_t ct : *cluster_tris) {
+                                const float ta = std::max(gpu_scene.host_tri_meta[ct].area, 1e-7f);
+                                tri_irr_sum[ct] = tri_irr_sum[ct] + ta * eff_irr;
+                                tri_area_sum[ct] += ta;
+                            }
+                        } else {
+                            tri_irr_sum[rep_tri] = tri_irr_sum[rep_tri] + area * eff_irr;
+                            tri_area_sum[rep_tri] += area;
+                        }
+                    };
+
+                    struct SmallCluster {
+                        Vec3f pos_sum{};
+                        Vec3f nrm_sum{};
+                        float area_sum = 0.0f;
+                        uint32_t best_tri = UINT32_MAX;
+                        float best_area = -1.0f;
+                        std::vector<uint32_t> tris;
+                    };
+                    using ClusterKey = std::tuple<int, int, int, int, int, int>;
+                    std::map<ClusterKey, SmallCluster> small_clusters;
+
+                    for (uint32_t t : uncovered) {
+                        const GpuTriangleMeta& tm = gpu_scene.host_tri_meta[t];
+                        const Vec3f p0{tm.p0[0], tm.p0[1], tm.p0[2]};
+                        const Vec3f p1{tm.p1[0], tm.p1[1], tm.p1[2]};
+                        const Vec3f p2{tm.p2[0], tm.p2[1], tm.p2[2]};
+                        const Vec3f gn{tm.geo_n[0], tm.geo_n[1], tm.geo_n[2]};
+                        const float area = tm.area;
+
+                        if (area > 0.04f) {
+                            // Subdivide large planar surfaces (walls, floor, bench, crates) into a
+                            // compact S x S barycentric grid of spatial patches (~32-50 patches per wall).
+                            const int S = std::clamp(static_cast<int>(std::ceil(std::sqrt(area / 0.45f))), 2, 5);
+                            const float inv_s = 1.0f / static_cast<float>(S);
+                            const float sub_area = area / static_cast<float>(S * S);
+                            for (int i = 0; i < S; ++i) {
+                                for (int j = 0; i + j < S; ++j) {
+                                    // Lower sub-triangle centroid.
+                                    {
+                                        const float b1 = (static_cast<float>(i) + 1.0f / 3.0f) * inv_s;
+                                        const float b2 = (static_cast<float>(j) + 1.0f / 3.0f) * inv_s;
+                                        const float b0 = 1.0f - b1 - b2;
+                                        const Vec3f sp = b0 * p0 + b1 * p1 + b2 * p2;
+                                        emit_dir_patch(sp, gn, sub_area, t, Vec3{b0, b1, b2}, nullptr);
+                                    }
+                                    // Upper sub-triangle centroid.
+                                    if (i + j + 1 < S) {
+                                        const float b1 = (static_cast<float>(i) + 2.0f / 3.0f) * inv_s;
+                                        const float b2 = (static_cast<float>(j) + 2.0f / 3.0f) * inv_s;
+                                        const float b0 = 1.0f - b1 - b2;
+                                        const Vec3f sp = b0 * p0 + b1 * p1 + b2 * p2;
+                                        emit_dir_patch(sp, gn, sub_area, t, Vec3{b0, b1, b2}, nullptr);
+                                    }
+                                }
+                            }
+                        } else {
+                            // Cluster small mesh triangles (spheres, stools, pots, tools) by spatial voxel + normal.
+                            const Vec3f tc = (1.0f / 3.0f) * (p0 + p1 + p2);
+                            const ClusterKey ck{
+                                static_cast<int>(std::floor((tc.x - u_lo.x) * inv_voxel)),
+                                static_cast<int>(std::floor((tc.y - u_lo.y) * inv_voxel)),
+                                static_cast<int>(std::floor((tc.z - u_lo.z) * inv_voxel)),
+                                static_cast<int>(std::lround(gn.x * 2.0f)),
+                                static_cast<int>(std::lround(gn.y * 2.0f)),
+                                static_cast<int>(std::lround(gn.z * 2.0f)),
+                            };
+                            auto& cl = small_clusters[ck];
+                            const float w = std::max(area, 1e-7f);
+                            cl.pos_sum = cl.pos_sum + w * tc;
+                            cl.nrm_sum = cl.nrm_sum + w * gn;
+                            cl.area_sum += w;
+                            cl.tris.push_back(t);
+                            if (area > cl.best_area) {
+                                cl.best_area = area;
+                                cl.best_tri = t;
+                            }
+                        }
+                    }
+
+                    for (const auto& [ck, cl] : small_clusters) {
+                        if (cl.best_tri == UINT32_MAX || !(cl.area_sum > 0.0f)) continue;
+                        const GpuTriangleMeta& tm = gpu_scene.host_tri_meta[cl.best_tri];
+                        const Vec3f rep_pos{(tm.p0[0] + tm.p1[0] + tm.p2[0]) / 3.0f,
+                                            (tm.p0[1] + tm.p1[1] + tm.p2[1]) / 3.0f,
+                                            (tm.p0[2] + tm.p1[2] + tm.p2[2]) / 3.0f};
+                        const Vec3f rep_gn{tm.geo_n[0], tm.geo_n[1], tm.geo_n[2]};
+                        emit_dir_patch(rep_pos, rep_gn, cl.area_sum, cl.best_tri,
+                                       Vec3{Real(1.0 / 3.0), Real(1.0 / 3.0), Real(1.0 / 3.0)}, &cl.tris);
+                    }
+                }
+            }
+
+            const uint32_t patch_count = static_cast<uint32_t>(patches.size()) - patch_begin;
+            cell_ranges[c] = {patch_begin, patch_count, patch_count > 0 ? 1u : 0u, 0u};
+
+            // Populate per-triangle fallback field irradiance for all triangles in cell c.
+            for (uint32_t t : cell_tris) {
+                if (tri_area_sum[t] > 0.0f) {
+                    const float inv_a = 1.0f / tri_area_sum[t];
+                    tri_field[t] = {tri_irr_sum[t].x * inv_a, tri_irr_sum[t].y * inv_a, tri_irr_sum[t].z * inv_a, 1.0f};
+                } else if (patch_count > 0) {
+                    const GpuTriangleMeta& tm = gpu_scene.host_tri_meta[t];
+                    const Vec3f tc{(tm.p0[0] + tm.p1[0] + tm.p2[0]) / 3.0f, (tm.p0[1] + tm.p1[1] + tm.p2[1]) / 3.0f,
+                                   (tm.p0[2] + tm.p1[2] + tm.p2[2]) / 3.0f};
+                    const Vec3f tn{tm.geo_n[0], tm.geo_n[1], tm.geo_n[2]};
+                    uint32_t best_same = UINT32_MAX;
+                    float best_same_d2 = std::numeric_limits<float>::infinity();
+                    uint32_t best_any = UINT32_MAX;
+                    float best_any_d2 = std::numeric_limits<float>::infinity();
+                    for (uint32_t p = patch_begin; p < patch_begin + patch_count; ++p) {
+                        const GpuPatchField& pf = patches[p];
+                        const Vec3f pc{pf.centroid[0], pf.centroid[1], pf.centroid[2]};
+                        const Vec3f pn{pf.normal[0], pf.normal[1], pf.normal[2]};
+                        const float d2 = len2(tc - pc);
+                        if (d2 < best_any_d2) {
+                            best_any_d2 = d2;
+                            best_any = p;
+                        }
+                        if (dot3(tn, pn) > 0.4f && d2 < best_same_d2) {
+                            best_same_d2 = d2;
+                            best_same = p;
+                        }
+                    }
+                    const uint32_t chosen = best_same != UINT32_MAX ? best_same : best_any;
+                    if (chosen != UINT32_MAX) {
+                        const GpuPatchField& pf = patches[chosen];
+                        tri_field[t] = {pf.irradiance[0], pf.irradiance[1], pf.irradiance[2], 1.0f};
+                    }
+                }
+            }
+        }
+
+        (void)scene;
+        out.total_patches = static_cast<uint32_t>(patches.size());
+        out.cell_ranges = ctx.create_device_buffer(cell_ranges, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        out.patches = ctx.create_device_buffer(patches, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        out.tri_field_irradiance = ctx.create_device_buffer(tri_field, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        out.vram_bytes = out.cell_ranges.size + out.patches.size + out.tri_field_irradiance.size;
+        return out;
+    }
+
+    void destroy_flight_field(const VkContext& ctx, GpuFlightField& field) {
+        ctx.destroy_buffer(field.cell_ranges);
+        ctx.destroy_buffer(field.patches);
+        ctx.destroy_buffer(field.tri_field_irradiance);
+        field.total_patches = 0;
+        field.vram_bytes = 0;
+    }
+
+    GpuReadResult read_flight_gpu(const VkContext& ctx, const GpuScene& scene, const GpuCamera& camera,
+                                  const GpuVisibilityBuffer& vis_buf, const GpuFlightField& field,
+                                  const GpuReadOptions& options) {
+        if (vis_buf.width == 0 || vis_buf.height == 0 || !vis_buf.vis_image) {
+            throw std::runtime_error("read_flight_gpu: invalid visibility buffer");
+        }
+        if (!scene.scene_tlas) {
+            throw std::runtime_error("read_flight_gpu: scene_tlas is not built");
+        }
+
+        const uint32_t W = vis_buf.width;
+        const uint32_t H = vis_buf.height;
+        const VkDeviceSize rgb_bytes = static_cast<VkDeviceSize>(W) * H * 3u * sizeof(float);
+
+        GpuBuffer out_rgb_buf = ctx.create_buffer(
+            rgb_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+        // 2 x uint32_t atomic counters: [0] = shadow_rays, [1] = sharp_segments.
+        std::array<uint32_t, 4> zero_stats = {0u, 0u, 0u, 0u};
+        GpuBuffer stats_buf = ctx.create_device_buffer_from_data(
+            zero_stats.data(), sizeof(zero_stats),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+
+        std::vector<VkDescriptorSetLayoutBinding> bindings;
+        bindings.reserve(20);
+        auto add_binding = [&](uint32_t idx, VkDescriptorType type) {
+            VkDescriptorSetLayoutBinding b{};
+            b.binding = idx;
+            b.descriptorType = type;
+            b.descriptorCount = 1;
+            b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            bindings.push_back(b);
+        };
+        add_binding(0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
+        add_binding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);  // readonly uimage2D vis_img (RGBA32UI)
+        for (uint32_t b = 2; b <= 19; ++b) {
+            add_binding(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        }
+
+        ComputePipeline pipe = ctx.create_compute_pipeline(
+            VkContext::shader_path("flight_read.comp.spv"), bindings, sizeof(FlightPushConstants));
+
+        // Update descriptor set.
+        VkWriteDescriptorSetAccelerationStructureKHR as_info{};
+        as_info.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
+        as_info.accelerationStructureCount = 1;
+        as_info.pAccelerationStructures = &scene.scene_tlas.handle;
+
+        VkDescriptorImageInfo vis_img_info{};
+        vis_img_info.imageView = vis_buf.vis_image.view;
+        vis_img_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+        const std::array<const GpuBuffer*, 18> bufs = {
+            &scene.info_buf,             // 2
+            &scene.tri_meta,             // 3
+            &scene.materials,            // 4
+            &scene.textures,             // 5
+            &scene.texels,               // 6
+            &scene.srgb_lut,             // 7
+            &scene.rough_tables,         // 8
+            &scene.area_lights,          // 9
+            &scene.point_lamps,          // 10
+            &scene.spot_lamps,           // 11
+            &scene.directional_lamps,    // 12
+            &scene.sky_rgb,              // 13
+            &scene.cell_tri_offset,      // 14
+            &field.cell_ranges,          // 15
+            &field.patches,              // 16
+            &field.tri_field_irradiance, // 17
+            &out_rgb_buf,                // 18
+            &stats_buf,                  // 19
+        };
+
+        std::array<VkDescriptorBufferInfo, 18> buf_infos{};
+        std::array<VkWriteDescriptorSet, 20> writes{};
+
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].pNext = &as_info;
+        writes[0].dstSet = pipe.desc_set;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = pipe.desc_set;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[1].pImageInfo = &vis_img_info;
+
+        for (size_t i = 0; i < bufs.size(); ++i) {
+            buf_infos[i].buffer = bufs[i]->handle;
+            buf_infos[i].offset = 0;
+            buf_infos[i].range = VK_WHOLE_SIZE;
+
+            writes[2 + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[2 + i].dstSet = pipe.desc_set;
+            writes[2 + i].dstBinding = static_cast<uint32_t>(2 + i);
+            writes[2 + i].descriptorCount = 1;
+            writes[2 + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[2 + i].pBufferInfo = &buf_infos[i];
+        }
+        vkUpdateDescriptorSets(ctx.device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+
+        FlightPushConstants pc{};
+        pc.cam = camera;
+        pc.cam.width = W;
+        pc.cam.height = H;
+        pc.g = static_cast<uint32_t>(std::max(1, options.g));
+        pc.reps = static_cast<uint32_t>(std::max(1, options.reps));
+        pc.max_sharp_bounces = static_cast<uint32_t>(std::max(0, options.max_sharp_bounces));
+        pc.flags = (options.use_complement ? 1u : 0u) | (options.enable_spatial_calibration ? 2u : 0u);
+        pc.stream_lo = static_cast<uint32_t>(options.stream & 0xFFFFFFFFull);
+        pc.stream_hi = static_cast<uint32_t>((options.stream >> 32) & 0xFFFFFFFFull);
+
+        TimestampProfiler prof = ctx.create_profiler(4);
+        ctx.immediate_submit([&](VkCommandBuffer cmd) {
+            prof.reset(cmd);
+            const uint32_t s_flight = prof.begin(cmd, "flight_read", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &pipe.desc_set, 0,
+                                    nullptr);
+            vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cmd, (W + 7u) / 8u, (H + 7u) / 8u, 1u);
+            prof.end(cmd, s_flight, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        });
+
+        const auto scopes = prof.resolve();
+        GpuReadResult res{};
+        res.width = W;
+        res.height = H;
+        res.flight_gpu_ms = scopes.empty() ? 0.0 : scopes[0].milliseconds;
+        res.total_read_gpu_ms = res.flight_gpu_ms;
+        res.rgb.resize(static_cast<size_t>(W) * H * 3u);
+        ctx.download_buffer(out_rgb_buf, res.rgb.data(), rgb_bytes);
+
+        std::array<uint32_t, 4> stats_out{};
+        ctx.download_buffer(stats_buf, stats_out.data(), sizeof(stats_out));
+        res.shadow_rays_traced = stats_out[0];
+        res.sharp_segments_traced = stats_out[1];
+
+        ctx.destroy_compute_pipeline(pipe);
+        ctx.destroy_buffer(stats_buf);
+        ctx.destroy_buffer(out_rgb_buf);
+        return res;
+    }
+
+}  // namespace bolt::vk

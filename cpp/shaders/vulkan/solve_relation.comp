@@ -1,0 +1,40 @@
+#version 460
+// EntryRelation G (and H rows on private unknowns) target-row CSR: one thread per unknown k < n.
+// Row sum is accumulated in column order (matching CPU apply_relation), then added once into next_u[k].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer NextU {
+    vec4 v[];
+} next_u;
+layout(std430, set = 0, binding = 1) readonly buffer XBuf {
+    vec4 v[];
+} x_buf;
+layout(std430, set = 0, binding = 2) readonly buffer GRowPtr {
+    uint v[];
+} g_row_ptr;
+layout(std430, set = 0, binding = 3) readonly buffer GColIdx {
+    uint v[];
+} g_col_idx;
+layout(std430, set = 0, binding = 4) readonly buffer GValRgb {
+    vec4 v[];
+} g_val_rgb;
+
+layout(push_constant) uniform Push {
+    uint n;
+} pc;
+
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    if (k >= pc.n) {
+        return;
+    }
+    vec4 sum = vec4(0.0);
+    uint begin = g_row_ptr.v[k];
+    uint end = g_row_ptr.v[k + 1u];
+    for (uint j = begin; j < end; ++j) {
+        vec4 xv = x_buf.v[g_col_idx.v[j]];
+        sum += vec4(g_val_rgb.v[j].xyz, 0.0) * vec4(xv.xyz, 0.0);
+    }
+    vec4 out_v = next_u.v[k] + sum;
+    next_u.v[k] = vec4(out_v.xyz, 0.0);
+}

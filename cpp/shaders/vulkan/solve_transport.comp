@@ -1,0 +1,73 @@
+#version 460
+// Transport pass of the GPU-resident field solve (H scalar CSR on entry_count rows).
+//   mode 0 (iterate): x[k] = u[k] + H_row(k) . u for k < n.
+//   mode 1 (publish): xu[k] = H_row(k) . u, in_field[k] = xu[k] + laid_in[k] (+ u[k] on IN if has_relation),
+//                     and u[k] = 0 on IN entries if has_relation (solve.cpp publish contract).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer UBuf {
+    vec4 v[];
+} u_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer XBuf {
+    vec4 v[];
+} x_buf;
+layout(std430, set = 0, binding = 2) writeonly buffer XuBuf {
+    vec4 v[];
+} xu_buf;
+layout(std430, set = 0, binding = 3) writeonly buffer InFieldBuf {
+    vec4 v[];
+} in_field_buf;
+layout(std430, set = 0, binding = 4) readonly buffer LaidInBuf {
+    vec4 v[];
+} laid_in_buf;
+layout(std430, set = 0, binding = 5) readonly buffer HRowPtr {
+    uint v[];
+} h_row_ptr;
+layout(std430, set = 0, binding = 6) readonly buffer HColIdx {
+    uint v[];
+} h_col_idx;
+layout(std430, set = 0, binding = 7) readonly buffer HVals {
+    float v[];
+} h_vals;
+layout(std430, set = 0, binding = 8) readonly buffer IsInEntry {
+    uint v[];
+} is_in_entry;
+
+layout(push_constant) uniform Push {
+    uint n;
+    uint entry_count;
+    uint has_relation;
+    uint mode;
+} pc;
+
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    if (k >= pc.n) {
+        return;
+    }
+    vec4 uk = u_buf.v[k];
+    vec4 hu = vec4(0.0);
+    if (k < pc.entry_count) {
+        uint begin = h_row_ptr.v[k];
+        uint end = h_row_ptr.v[k + 1u];
+        for (uint j = begin; j < end; ++j) {
+            hu += h_vals.v[j] * u_buf.v[h_col_idx.v[j]];
+        }
+    }
+    hu.w = 0.0;
+    if (pc.mode == 0u) {
+        vec4 xk = uk + hu;
+        xk.w = 0.0;
+        x_buf.v[k] = xk;
+    } else {
+        xu_buf.v[k] = hu;
+        uint in_flag = is_in_entry.v[k];
+        bool add_rel = (pc.has_relation != 0u && in_flag != 0u);
+        vec4 in_f = (hu + laid_in_buf.v[k]) + (add_rel ? uk : vec4(0.0));
+        in_f.w = 0.0;
+        in_field_buf.v[k] = in_f;
+        if (add_rel) {
+            u_buf.v[k] = vec4(0.0);
+        }
+    }
+}

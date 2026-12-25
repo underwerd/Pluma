@@ -1,0 +1,146 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// Camera pinhole ray parity check against both Scene-TLAS and Region-TLAS.
+// Scene-TLAS: instanceCustomIndex = cell_id, primitiveID = cell-local triangle index.
+//   global_tri = cell_tri_offset[cell_id] + primitiveID.
+// Region-TLAS: instanceCustomIndex = cell_id, primitiveID = cell-local face-triangle index.
+//   region_faces[region_face_of_tri[cell_region_tri_offset[cell_id] + primitiveID]] gives (cell, face).
+// dims.z bit 0 enables Scene-TLAS gl_RayFlagsNoneEXT candidate-loop verification passes.
+
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct RayCheckHit {
+    ivec4 scene_ids;        // x = cell_id, y = global_tri, z = orig_tri_idx, w = blas_prim_id (-1 on miss)
+    vec4 scene_geo;         // xyz = world hit position (0 on miss), w = hit_t (-1 on miss)
+    ivec4 region_ids;       // x = cell_id, y = face, z = region_faces_idx, w = blas_prim_id (-1 on miss)
+    vec4 region_geo;        // xyz = world hit position (0 on miss), w = region_t (-1 on miss)
+    ivec4 scene_cand_ids;   // gl_RayFlagsNoneEXT + confirm-all Scene-TLAS hit (same layout as scene_ids)
+    vec4 scene_cand_geo;    // xyz = world hit position (0 on miss), w = hit_t (-1 on miss)
+    ivec4 cand_stats;       // x = NoneEXT candidates seen (no confirm), y = NoneEXT candidates confirmed,
+                            // z = 1 if unconfirmed NoneEXT query still auto-committed (expected 0), w = 0
+    ivec4 cand_pad;         // zero padding (128 bytes total)
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene_tlas;
+layout(set = 0, binding = 1) uniform accelerationStructureEXT region_tlas;
+layout(set = 0, binding = 2) readonly buffer CellTriOffsetBuf { int cell_tri_offset[]; };
+layout(set = 0, binding = 3) readonly buffer RegionFaceOfTriBuf { int region_face_of_tri[]; };
+layout(set = 0, binding = 4) readonly buffer CellRegionTriOffsetBuf { int cell_region_tri_offset[]; };
+layout(set = 0, binding = 5) readonly buffer RegionFacesBuf { GpuRegionFace region_faces[]; };
+layout(set = 0, binding = 6) readonly buffer TriMetaBuf { GpuTriangleMeta tri_meta[]; };
+layout(set = 0, binding = 7) writeonly buffer OutHitsBuf { RayCheckHit hits[]; };
+
+layout(push_constant) uniform CameraPush {
+    GpuCamera cam;
+} pc;
+
+void fill_scene_hit(int cell_id, int prim, float t, vec3 origin, vec3 dir, out ivec4 ids, out vec4 geo) {
+    int global_tri = -1;
+    int orig_tri = -1;
+    if (cell_id >= 0 && cell_id < cell_tri_offset.length() && prim >= 0) {
+        global_tri = cell_tri_offset[cell_id] + prim;
+        if (global_tri >= 0 && global_tri < tri_meta.length()) {
+            orig_tri = tri_meta[global_tri].ids1.z;
+        }
+    } else {
+        cell_id = -1;
+    }
+    ids = ivec4(cell_id, global_tri, orig_tri, cell_id >= 0 ? prim : -1);
+    geo = vec4(origin + t * dir, t);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint j = gl_GlobalInvocationID.y;
+    if (i >= pc.cam.dims.x || j >= pc.cam.dims.y) {
+        return;
+    }
+    uint out_idx = j * pc.cam.dims.x + i;
+
+    vec3 origin = pc.cam.eye_tanx.xyz;
+    vec3 dir = bolt_camera_ray_dir(pc.cam, i, j, 0.5, 0.5);
+    float tmin = pc.cam.right_znear.w;
+    float tmax = pc.cam.up_zfar.w;
+
+    RayCheckHit res;
+    res.scene_ids = ivec4(-1);
+    res.scene_geo = vec4(0.0, 0.0, 0.0, -1.0);
+    res.region_ids = ivec4(-1);
+    res.region_geo = vec4(0.0, 0.0, 0.0, -1.0);
+    res.scene_cand_ids = ivec4(-1);
+    res.scene_cand_geo = vec4(0.0, 0.0, 0.0, -1.0);
+    res.cand_stats = ivec4(0);
+    res.cand_pad = ivec4(0);
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, scene_tlas, gl_RayFlagsOpaqueEXT, 0xFFu, origin, tmin, dir, tmax);
+    while (rayQueryProceedEXT(rq)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        int cell_id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        int prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        float t = rayQueryGetIntersectionTEXT(rq, true);
+        fill_scene_hit(cell_id, prim, t, origin, dir, res.scene_ids, res.scene_geo);
+    }
+
+    rayQueryInitializeEXT(rq, region_tlas, gl_RayFlagsOpaqueEXT, 0xFFu, origin, tmin, dir, tmax);
+    while (rayQueryProceedEXT(rq)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        int cell_id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        int prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        float t = rayQueryGetIntersectionTEXT(rq, true);
+        int face_idx = -1;
+        int rcell = cell_id;
+        int rface = -1;
+        if (cell_id >= 0 && prim >= 0) {
+            int local_off = cell_region_tri_offset[cell_id] + prim;
+            face_idx = region_face_of_tri[local_off];
+            if (face_idx >= 0) {
+                GpuRegionFace rf = region_faces[face_idx];
+                rcell = rf.ids.x;
+                rface = rf.ids.y;
+            }
+        }
+        res.region_ids = ivec4(rcell, rface, face_idx, prim);
+        res.region_geo = vec4(origin + t * dir, t);
+    }
+
+    if ((pc.cam.dims.z & 1u) != 0u) {
+        // Pass A: gl_RayFlagsNoneEXT without confirm. Non-opaque Scene-BLAS triangles must
+        // surface as candidate callbacks and must NOT auto-commit.
+        int nc_candidates = 0;
+        rayQueryInitializeEXT(rq, scene_tlas, gl_RayFlagsNoneEXT, 0xFFu, origin, tmin, dir, tmax);
+        while (rayQueryProceedEXT(rq)) {
+            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                nc_candidates++;
+            }
+        }
+        int nc_auto_committed =
+            (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 0 : 1;
+
+        // Pass B: gl_RayFlagsNoneEXT confirming every candidate triangle. Must reproduce
+        // the gl_RayFlagsOpaqueEXT auto-commit result and only commit via candidate callbacks.
+        int cf_confirmed = 0;
+        rayQueryInitializeEXT(rq, scene_tlas, gl_RayFlagsNoneEXT, 0xFFu, origin, tmin, dir, tmax);
+        while (rayQueryProceedEXT(rq)) {
+            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                rayQueryConfirmIntersectionEXT(rq);
+                cf_confirmed++;
+            }
+        }
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+            int cell_id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+            int prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+            float t = rayQueryGetIntersectionTEXT(rq, true);
+            fill_scene_hit(cell_id, prim, t, origin, dir, res.scene_cand_ids, res.scene_cand_geo);
+        }
+
+        res.cand_stats = ivec4(nc_candidates, cf_confirmed, nc_auto_committed, 0);
+    }
+
+    hits[out_idx] = res;
+}

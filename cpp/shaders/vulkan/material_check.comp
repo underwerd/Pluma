@@ -1,0 +1,460 @@
+#version 460
+// Material / RNG parity certification compute kernel for vk_material_check.cpp.
+// Buffers (set = 0):
+//   binding 0: readonly float t[]       -- packed 7056-float 48-node rough GGX tables
+//   binding 1: readonly uint u[] (inp)  -- input words (floats via uintBitsToFloat)
+//   binding 2: uint u[] (outb)          -- output words (floats via floatBitsToUint)
+// Push constants: (uint mode, uint count). Dispatch ceil(count / 64) workgroups.
+#extension GL_GOOGLE_include_directive : require
+
+#include "keyed_rng.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer RoughTables {
+    float t[];
+} rough_tables;
+
+#define BOLT_ROUGH_TABLE_AT(i) rough_tables.t[i]
+#include "material_eval.glsl"
+
+layout(std430, set = 0, binding = 1) readonly buffer Inputs {
+    uint u[];
+} inp;
+
+layout(std430, set = 0, binding = 2) buffer Outputs {
+    uint u[];
+} outb;
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint count;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint MODE_KEYED = 0u;
+const uint MODE_DIELECTRIC = 1u;
+const uint MODE_ROUGH_RESPONSE = 2u;
+const uint MODE_ROUGH_SAMPLE = 3u;
+const uint MODE_CLEARCOAT = 4u;
+const uint MODE_OPACITY = 5u;
+const uint MODE_SPOT_LAMP = 6u;
+const uint MODE_POINT_DIR_LAMP = 7u;
+const uint MODE_LAMBERT_MIRROR = 8u;
+const uint MODE_NORMAL_MAP = 9u;
+const uint MODE_TEXTURE = 10u;
+
+float in_f(uint idx) {
+    return uintBitsToFloat(inp.u[idx]);
+}
+
+vec2 in_f2(uint idx) {
+    return vec2(in_f(idx), in_f(idx + 1u));
+}
+
+vec3 in_f3(uint idx) {
+    return vec3(in_f(idx), in_f(idx + 1u), in_f(idx + 2u));
+}
+
+uint64_t in_u64(uint idx) {
+    return uint64_t(inp.u[idx]) | (uint64_t(inp.u[idx + 1u]) << 32);
+}
+
+void out_u(uint idx, uint v) {
+    outb.u[idx] = v;
+}
+
+void out_f(uint idx, float v) {
+    outb.u[idx] = floatBitsToUint(v);
+}
+
+void out_f3(uint idx, vec3 v) {
+    out_f(idx, v.x);
+    out_f(idx + 1u, v.y);
+    out_f(idx + 2u, v.z);
+}
+
+void out_f4(uint idx, vec4 v) {
+    out_f(idx, v.x);
+    out_f(idx + 1u, v.y);
+    out_f(idx + 2u, v.z);
+    out_f(idx + 3u, v.w);
+}
+
+void out_u64(uint idx, uint64_t v) {
+    outb.u[idx] = uint(v & 0xffffffffUL);
+    outb.u[idx + 1u] = uint(v >> 32);
+}
+
+void out_bool(uint idx, bool v) {
+    out_f(idx, v ? 1.0 : 0.0);
+}
+
+GpuMaterial make_material(vec3 rho, float metallic, float roughness, float coat_factor, float coat_roughness,
+                          int flags) {
+    GpuMaterial m;
+    m.rho_metallic = vec4(rho, metallic);
+    m.emitted_roughness = vec4(0.0, 0.0, 0.0, roughness);
+    m.attenuation_ior = vec4(0.0, 0.0, 0.0, 1.5);
+    m.opacity_coat = vec4(0.5, 1.0, coat_factor, coat_roughness);
+    m.normal_trans = vec4(1.0, 0.0, 0.0, 0.0);
+    m.tex0 = ivec4(-1);
+    m.tex1 = ivec4(0, 0, flags, 0);
+    m.pad = ivec4(0);
+    return m;
+}
+
+uint synth_texel_word(uint k) {
+    uint h = (k * 2654435761u) ^ (k * 40503u + 0x9e3779b9u) ^ 0x5bd1e995u;
+    h ^= h >> 13;
+    uint b0 = (h >> 8) & 255u;
+    uint b1 = (h >> 16) & 255u;
+    uint b2 = (h >> 24) & 255u;
+    uint b3 = (h >> 3) & 255u;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+
+    if (pc.mode == MODE_KEYED) {
+        // In: 8 words per key (four uint64 LE pairs: stream, sample_id, event_id, purpose). Out: 12 words.
+        uint b = idx * 8u;
+        uint64_t s = in_u64(b + 0u);
+        uint64_t sid = in_u64(b + 2u);
+        uint64_t eid = in_u64(b + 4u);
+        uint64_t purpose = in_u64(b + 6u);
+
+        float u = bolt_keyed_uniform(s, sid, eid, purpose);
+        uint64_t kp = bolt_key_path(s, sid);
+        uint64_t ke = bolt_key_event(kp, eid);
+        float u_chain = bolt_key_number(ke, purpose);
+        uint64_t m = bolt_mix64(s ^ sid ^ eid ^ purpose);
+
+        uint o = idx * 12u;
+        out_f(o + 0u, u);
+        out_f(o + 1u, u_chain);
+        out_u64(o + 2u, m);
+        out_u64(o + 4u, kp);
+        out_u64(o + 6u, ke);
+        out_f(o + 8u, bolt_keyed_uniform(s, sid, eid, PURPOSE_LOBE));
+        out_f(o + 9u, bolt_keyed_uniform(s, sid, eid, PURPOSE_FLIGHT));
+        out_f(o + 10u, bolt_keyed_uniform(s, sid, eid, PURPOSE_PENCIL_SHIFT_B));
+        out_f(o + 11u, bolt_keyed_uniform(s, sid, eid, PURPOSE_ROULETTE));
+        return;
+    }
+
+    if (pc.mode == MODE_DIELECTRIC) {
+        // In: d(3), n(3), n_i, n_t, atten(3), dist = 12 words. Out: 26 floats.
+        uint b = idx * 12u;
+        vec3 d = in_f3(b + 0u);
+        vec3 n = in_f3(b + 3u);
+        float n_i = in_f(b + 6u);
+        float n_t = in_f(b + 7u);
+        vec3 atten = in_f3(b + 8u);
+        float dist = in_f(b + 11u);
+
+        float cos_i = -dot(d, n);
+        float eta = n_t / n_i;
+        BoltDielectricInterface iface = bolt_dielectric_interface(d, n, n_i, n_t);
+        vec3 refr5 = vec3(0.0);
+        bool ok5 = bolt_refract_dielectric(d, n, n_i, n_t, refr5);
+        vec3 refr_eta = bolt_refract_dielectric(d, n, eta);
+        GpuMaterial gm = make_material(vec3(0.5), 0.0, 1.0, 0.0, 0.0, 0);
+        gm.attenuation_ior = vec4(atten, n_t);
+
+        uint o = idx * 26u;
+        out_f(o + 0u, bolt_fresnel_dielectric(cos_i, n_i, n_t));
+        out_f(o + 1u, bolt_fresnel_dielectric(cos_i, eta));
+        out_f3(o + 2u, iface.reflected);
+        out_f(o + 5u, iface.fresnel);
+        out_f3(o + 6u, iface.refracted);
+        out_bool(o + 9u, iface.total);
+        out_f3(o + 10u, refr_eta);
+        out_bool(o + 13u, ok5);
+        out_f3(o + 14u, refr5);
+        out_f3(o + 17u, bolt_beer_lambert(atten, dist));
+        out_f3(o + 20u, bolt_volume_factor(gm, dist));
+        out_f3(o + 23u, bolt_refraction_weight(vec3(0.64, 0.25, 0.81), n_i, n_t, true));
+        return;
+    }
+
+    if (pc.mode == MODE_ROUGH_RESPONSE || pc.mode == MODE_ROUGH_SAMPLE || pc.mode == MODE_CLEARCOAT) {
+        // Shared 24-word record (6 x vec4 slots):
+        //   0..2 base_rgb, 3 metallic
+        //   4 roughness, 5 u_lobe, 6 u.x, 7 u.y
+        //   8..10 wo, 11 coat_factor
+        //   12..14 wi, 15 coat_roughness
+        //   16..18 n, 19 flags (uint bits)
+        //   20 u_technique, 21 coat_roughness_atten, 22..23 pad
+        uint b = idx * 24u;
+        vec3 base_rgb = in_f3(b + 0u);
+        float metallic = in_f(b + 3u);
+        float roughness = in_f(b + 4u);
+        float u_lobe = in_f(b + 5u);
+        vec2 u = in_f2(b + 6u);
+        vec3 wo = in_f3(b + 8u);
+        float coat_factor = in_f(b + 11u);
+        vec3 wi = in_f3(b + 12u);
+        float coat_roughness = in_f(b + 15u);
+        vec3 n = in_f3(b + 16u);
+        int flags = int(inp.u[b + 19u]);
+        float u_technique = in_f(b + 20u);
+        float coat_roughness_atten = in_f(b + 21u);
+
+        Frame3 side = bolt_frame_about_normal(n);
+        GpuMaterial m = make_material(base_rgb, metallic, roughness, coat_factor, coat_roughness, flags);
+
+        if (pc.mode == MODE_ROUGH_RESPONSE) {
+            BoltLawResponse r1 = bolt_rough_eval(m, base_rgb, side, wo, wi);
+            BoltLawResponse r2 = bolt_rough_eval(metallic, roughness, base_rgb, side, wo, wi);
+            uint o = idx * 16u;
+            out_f3(o + 0u, r1.f);
+            out_f3(o + 3u, r1.reflected);
+            out_f3(o + 6u, r1.diffuse);
+            out_f(o + 9u, r1.pdf);
+            out_f3(o + 10u, r2.f);
+            out_f(o + 13u, r2.pdf);
+            out_f(o + 14u, dot(side.m, wo));
+            out_f(o + 15u, dot(side.m, wi));
+            return;
+        }
+
+        if (pc.mode == MODE_ROUGH_SAMPLE) {
+            BoltLawSample s1 = bolt_rough_sample(m, base_rgb, side, wo, u_lobe, u);
+            BoltLawSample s2 = bolt_rough_sample(metallic, roughness, base_rgb, side, wo, u_lobe, u);
+            uint o = idx * 16u;
+            out_f3(o + 0u, s1.dir);
+            out_f3(o + 3u, s1.weight);
+            out_f(o + 6u, s1.pdf);
+            out_f(o + 7u, dot(s1.dir, s1.dir));
+            out_f3(o + 8u, s2.dir);
+            out_f3(o + 11u, s2.weight);
+            out_f(o + 14u, s2.pdf);
+            out_f(o + 15u, dot(side.m, wo));
+            return;
+        }
+
+        // MODE_CLEARCOAT
+        bool base_is_rough = (flags & MAT_FLAG_GLTF) != 0;
+        float co = dot(side.m, wo), ci = dot(side.m, wi);
+        vec3 h = bolt_normalize(wo + wi);
+        float oh = dot(wo, h);
+        BoltLawResponse cl = bolt_coat_lobe(coat_factor, coat_roughness, side, wo, wi);
+        BoltLawResponse cr = bolt_coat_eval(m, base_rgb, side, wo, wi);
+        BoltLawResponse cr2 = bolt_coat_eval(coat_factor, coat_roughness, base_is_rough,
+                                             metallic, roughness, base_rgb, side, wo, wi);
+        BoltLawSample cs = bolt_coat_sample(coat_factor, coat_roughness, base_is_rough,
+                                            metallic, roughness, base_rgb, side, wo, u_technique, u_lobe, u);
+        BoltLawSample cls = bolt_coat_lobe_sample(coat_factor, coat_roughness, side, wo, u);
+
+        uint o = idx * 24u;
+        out_f(o + 0u, bolt_coat_attenuation(coat_factor, coat_roughness, co, ci));
+        out_f(o + 1u, bolt_coat_attenuation(coat_factor, coat_roughness_atten, co, ci));
+        out_f(o + 2u, bolt_coat_fresnel(oh));
+        out_f(o + 3u, bolt_coat_lobe_albedo(coat_roughness, co));
+        out_f(o + 4u, bolt_coat_lobe_albedo(coat_roughness, ci));
+        out_f(o + 5u, bolt_coat_lobe_albedo(coat_roughness_atten, co));
+        out_f3(o + 6u, cl.f);
+        out_f(o + 9u, cl.pdf);
+        out_f3(o + 10u, cr.f);
+        out_f(o + 13u, cr.pdf);
+        out_f3(o + 14u, cr2.f);
+        out_f(o + 17u, cr2.pdf);
+        out_f3(o + 18u, cs.dir);
+        out_f3(o + 21u, cls.dir);
+        return;
+    }
+
+    if (pc.mode == MODE_OPACITY) {
+        // In: cutoff, factor, tex_alpha, mode(uint) = 8 words. Out: 4 floats.
+        uint b = idx * 8u;
+        float cutoff = in_f(b + 0u);
+        float factor = in_f(b + 1u);
+        float tex_alpha = in_f(b + 2u);
+        int mode = int(inp.u[b + 3u]);
+
+        GpuMaterial m = make_material(vec3(0.5), 0.0, 1.0, 0.0, 0.0, 0);
+        m.opacity_coat = vec4(cutoff, factor, 0.0, 0.0);
+        m.tex1 = ivec4(0, mode, 0, 0);
+
+        uint o = idx * 4u;
+        out_f(o + 0u, bolt_coverage(mode, cutoff, factor, tex_alpha));
+        out_f(o + 1u, bolt_coverage(m, tex_alpha));
+        out_f(o + 2u, bolt_surface_alpha(factor, tex_alpha));
+        out_f(o + 3u, bolt_coverage_alpha(mode, cutoff, bolt_surface_alpha(factor, tex_alpha)));
+        return;
+    }
+
+    if (pc.mode == MODE_SPOT_LAMP) {
+        // In: pos(3), ci, axis(3), co, intensity(3), probe_cc, x(3) = 20 words. Out: 12 floats.
+        uint b = idx * 20u;
+        vec3 pos = in_f3(b + 0u);
+        float ci = in_f(b + 3u);
+        vec3 axis = in_f3(b + 4u);
+        float co = in_f(b + 7u);
+        vec3 intensity = in_f3(b + 8u);
+        float cc_probe = in_f(b + 11u);
+        vec3 x = in_f3(b + 12u);
+
+        GpuSpotLamp l = GpuSpotLamp(vec4(pos, ci), vec4(axis, co), vec4(intensity, 0.0));
+        BoltLampDraw d = bolt_eval_spot_lamp(l, x);
+        BoltLampDraw d3 = bolt_eval_spot_lamp(l, x, vec2(0.25, 0.75));
+
+        uint o = idx * 12u;
+        out_f3(o + 0u, d.direction);
+        out_f(o + 3u, d.distance);
+        out_f3(o + 4u, d.value);
+        out_f(o + 7u, d.pdf);
+        out_f(o + 8u, bolt_spot_law(l, cc_probe));
+        out_f(o + 9u, bolt_spot_cone_law(ci, co, cc_probe));
+        out_f(o + 10u, d3.value.x);
+        out_f(o + 11u, bolt_spot_law(l, -dot(axis, d.direction)));
+        return;
+    }
+
+    if (pc.mode == MODE_POINT_DIR_LAMP) {
+        // In: p_pos(3), pad, p_int(3), ha, d_dir(3), pad, d_irr(3), pad, x(3), u(2), pad = 24 words. Out: 28 floats.
+        uint b = idx * 24u;
+        vec3 p_pos = in_f3(b + 0u);
+        vec3 p_int = in_f3(b + 4u);
+        float d_ha = in_f(b + 7u);
+        vec3 d_dir = in_f3(b + 8u);
+        vec3 d_irr = in_f3(b + 12u);
+        vec3 x = in_f3(b + 16u);
+        vec2 u = in_f2(b + 20u);
+
+        GpuPointLamp pl = GpuPointLamp(vec4(p_pos, 0.0), vec4(p_int, 0.0));
+        GpuDirectionalLamp dl = GpuDirectionalLamp(vec4(d_dir, d_ha), vec4(d_irr, 0.0));
+        BoltLampDraw pt = bolt_eval_point_lamp(pl, x);
+        BoltLampDraw pt3 = bolt_eval_point_lamp(pl, x, u);
+        BoltLampDraw dr = bolt_eval_directional_lamp(dl, x, u);
+        BoltLampDraw dr2 = bolt_eval_directional_lamp(dl, u);
+
+        uint o = idx * 28u;
+        out_f3(o + 0u, pt.direction);
+        out_f(o + 3u, pt.distance);
+        out_f3(o + 4u, pt.value);
+        out_f(o + 7u, pt.pdf);
+        out_f3(o + 8u, dr.direction);
+        out_f(o + 11u, dr.distance);
+        out_f3(o + 12u, dr.value);
+        out_f(o + 15u, dr.pdf);
+        out_f(o + 16u, bolt_directional_lamp_pdf(dl, dr.direction));
+        out_f(o + 17u, bolt_directional_lamp_pdf(dl, -dr.direction));
+        out_f3(o + 18u, bolt_directional_lamp_radiance(dl, dr.direction));
+        out_f3(o + 21u, bolt_directional_lamp_radiance(dl, -dr.direction));
+        out_f(o + 24u, pt3.distance);
+        out_f(o + 25u, dr2.distance);
+        out_f(o + 26u, dr2.value.x);
+        out_f(o + 27u, bolt_directional_cap(d_ha));
+        return;
+    }
+
+    if (pc.mode == MODE_LAMBERT_MIRROR) {
+        // In: rho(3), pad, n(3), pad, wo(3), pad, wi(3), back(uint), u0, u1, pad = 20 words. Out: 20 floats.
+        uint b = idx * 20u;
+        vec3 rho = in_f3(b + 0u);
+        vec3 n = in_f3(b + 4u);
+        vec3 wo = in_f3(b + 8u);
+        vec3 wi = in_f3(b + 12u);
+        bool back = inp.u[b + 16u] != 0u;
+        vec2 u = in_f2(b + 17u);
+
+        Frame3 front = bolt_frame_about_normal(n);
+        Frame3 side = side_frame(front, back);
+        BoltLawResponse lr = bolt_lambert_response(rho, side, wo, wi);
+
+        uint o = idx * 20u;
+        out_f3(o + 0u, bolt_lambert_eval(rho, side.m, wi));
+        out_f(o + 3u, bolt_lambert_pdf(side, wi));
+        out_f3(o + 4u, lr.f);
+        out_f(o + 7u, lr.pdf);
+        out_f3(o + 8u, bolt_mirror_reflect(wo, side.m));
+        out_f3(o + 11u, bolt_cosine_sample(side, u));
+        out_f3(o + 14u, side.m);
+        out_f3(o + 17u, side.t2);
+        return;
+    }
+
+    if (pc.mode == MODE_NORMAL_MAP) {
+        // In: 11 vec4 slots = 44 words (see host layout). Out: 20 floats.
+        uint b = idx * 44u;
+        vec3 p0 = in_f3(b + 0u);
+        vec3 p1 = in_f3(b + 4u);
+        vec3 p2 = in_f3(b + 8u);
+        vec2 uv0 = in_f2(b + 12u);
+        vec2 uv1 = in_f2(b + 16u);
+        vec2 uv2 = in_f2(b + 20u);
+        vec3 tangent = in_f3(b + 24u);
+        float sign_t = in_f(b + 27u);
+        vec3 texel_rgb = in_f3(b + 28u);
+        float scale = in_f(b + 31u);
+        vec3 n = in_f3(b + 32u);
+        vec3 n_g = in_f3(b + 36u);
+        vec3 wo = in_f3(b + 40u);
+
+        BoltTangentFrame tf = bolt_tangent_frame(n, tangent, sign_t, p0, p1, p2, uv0, uv1, uv2);
+        vec3 mapped = apply_normal_map(tf, texel_rgb, scale);
+        vec3 mapped_full = bolt_apply_normal_map(n, tangent, sign_t, p0, p1, p2, uv0, uv1, uv2, texel_rgb, scale);
+        BoltShadingNormals sn = bolt_shading_normals(n_g, mapped, wo);
+
+        uint o = idx * 20u;
+        out_f3(o + 0u, mapped);
+        out_f3(o + 3u, tf.t);
+        out_f3(o + 6u, tf.b);
+        out_bool(o + 9u, tf.valid);
+        out_f3(o + 10u, sn.glossy);
+        out_f3(o + 13u, sn.diffuse);
+        out_f3(o + 16u, mapped_full);
+        out_f(o + 19u, 0.0);
+        return;
+    }
+
+    if (pc.mode == MODE_TEXTURE) {
+        // In: uv(2), cfg(uint), tex_offset(uint), w(uint), h(uint), srgb_c, srgb_code(uint) = 8 words. Out: 12 floats.
+        uint b = idx * 8u;
+        vec2 uv = in_f2(b + 0u);
+        uint cfg = inp.u[b + 2u];
+        int tex_offset = int(inp.u[b + 3u]);
+        int w = int(inp.u[b + 4u]);
+        int h = int(inp.u[b + 5u]);
+        float srgb_c = in_f(b + 6u);
+        int srgb_code = int(inp.u[b + 7u]);
+
+        int ch = int(cfg & 15u);
+        int wu = int((cfg >> 4) & 15u);
+        int wv = int((cfg >> 8) & 15u);
+        int nearest = int((cfg >> 16) & 1u);
+        bool linear = ((cfg >> 24) & 1u) != 0u;
+
+        GpuTextureDesc desc = GpuTextureDesc(ivec4(w, h, ch, tex_offset), ivec4(wu, wv, nearest, 0));
+
+        uint tex_words[64];
+        for (int k = 0; k < 64; ++k) {
+            tex_words[k] = synth_texel_word(uint(k));
+        }
+
+        BoltTextureTaps taps = bolt_texture_taps(desc, uv);
+        vec4 filtered = bolt_combine_taps(desc, linear, taps,
+                                          BOLT_TEXEL_WORD_AT(desc, tex_words, taps.i00),
+                                          BOLT_TEXEL_WORD_AT(desc, tex_words, taps.i10),
+                                          BOLT_TEXEL_WORD_AT(desc, tex_words, taps.i01),
+                                          BOLT_TEXEL_WORD_AT(desc, tex_words, taps.i11));
+        uint w00 = BOLT_TEXEL_WORD_AT(desc, tex_words, taps.i00);
+        vec4 dec0 = bolt_decode_texel(w00, ch, linear);
+
+        uint o = idx * 12u;
+        out_f4(o + 0u, filtered);
+        out_f4(o + 4u, dec0);
+        out_f(o + 8u, bolt_srgb_to_linear(srgb_c));
+        out_f(o + 9u, bolt_srgb_to_linear_code(srgb_code));
+        out_f(o + 10u, float(bolt_texel_word_index(desc, taps.i00)));
+        out_f(o + 11u, taps.w.x);
+        return;
+    }
+
+    out_u(idx, 0xDEADBEEFu);
+}

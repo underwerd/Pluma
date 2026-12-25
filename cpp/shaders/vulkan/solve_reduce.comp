@@ -1,0 +1,55 @@
+#version 460
+// Workgroup shared-memory reduction of per-channel sum |next_u - u| and sum |next_u|.
+// Grid-stride loop over n; each workgroup writes two vec4s (32 bytes: change.xyz, total.xyz)
+// into slot `pc.slot` at (slot * num_workgroups + workgroup) * 2. Summed on the host per batch.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer NextU {
+    vec4 v[];
+} next_u;
+layout(std430, set = 0, binding = 1) readonly buffer UBuf {
+    vec4 v[];
+} u_buf;
+layout(std430, set = 0, binding = 2) writeonly buffer Partials {
+    vec4 v[];
+} partials;
+
+layout(push_constant) uniform Push {
+    uint n;
+    uint slot;
+} pc;
+
+shared vec4 s_change[256];
+shared vec4 s_total[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    vec4 chg = vec4(0.0);
+    vec4 tot = vec4(0.0);
+    for (uint k = gl_GlobalInvocationID.x; k < pc.n; k += stride) {
+        vec4 v = next_u.v[k];
+        vec4 u0 = u_buf.v[k];
+        chg.x += abs(v.x - u0.x);
+        chg.y += abs(v.y - u0.y);
+        chg.z += abs(v.z - u0.z);
+        tot.x += abs(v.x);
+        tot.y += abs(v.y);
+        tot.z += abs(v.z);
+    }
+    s_change[lid] = chg;
+    s_total[lid] = tot;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            s_change[lid] += s_change[lid + s];
+            s_total[lid] += s_total[lid + s];
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        uint base = (pc.slot * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 2u;
+        partials.v[base] = s_change[0];
+        partials.v[base + 1u] = s_total[0];
+    }
+}
