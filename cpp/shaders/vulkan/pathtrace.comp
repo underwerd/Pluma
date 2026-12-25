@@ -1,0 +1,1010 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Unbiased Vulkan 1.3 path tracer reference for Pluma:
+//   - Closest-hit and shadow rays via VK_KHR_ray_query on the shared Scene-TLAS
+//     (gl_RayFlagsNoneEXT, explicit skip_tri / skip_plane, stochastic alpha coverage).
+//   - Exact Pluma BRDFs via material_eval.glsl (Lambert, Mirror, Smooth Dielectric Glass +
+//     Beer-Lambert volume attenuation, GGX + Kulla-Conty rough law, Clearcoat, normal maps).
+//   - Next-event estimation (Point, Spot, Directional delta discs, Arvo solid-angle area
+//     lights chosen by power CDF, Sky map importance sampling) combined with BSDF sampling
+//     by the MIS balance heuristic.
+//   - Unbiased Russian roulette from bounce >= roulette_from (default 3).
+//   - Multi-batch accumulation into GPU-resident float accum_rgb[] and per-pixel register
+//     ray counters flushed once per pixel per batch (host sums 32-bit per-batch blocks).
+
+#include "common.glsl"
+#include "keyed_rng.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene_tlas;
+layout(std430, set = 0, binding = 1) readonly buffer SceneInfoBuf { GpuSceneInfo info; };
+layout(std430, set = 0, binding = 2) readonly buffer TriMetaBuf { GpuTriangleMeta tris[]; };
+layout(std430, set = 0, binding = 3) readonly buffer MatBuf { GpuMaterial mats[]; };
+layout(std430, set = 0, binding = 4) readonly buffer TexDescBuf { GpuTextureDesc texs[]; };
+layout(std430, set = 0, binding = 5) readonly buffer TexelBuf { uint texels[]; };
+layout(std430, set = 0, binding = 6) readonly buffer SrgbBuf { float srgb_lut[]; };
+layout(std430, set = 0, binding = 7) readonly buffer RoughBuf { float rough_tables[]; };
+layout(std430, set = 0, binding = 8) readonly buffer AreaLightBuf { GpuAreaLight area_lights[]; };
+layout(std430, set = 0, binding = 9) readonly buffer PointLampBuf { GpuPointLamp point_lamps[]; };
+layout(std430, set = 0, binding = 10) readonly buffer SpotLampBuf { GpuSpotLamp spot_lamps[]; };
+layout(std430, set = 0, binding = 11) readonly buffer DirLampBuf { GpuDirectionalLamp dir_lamps[]; };
+layout(std430, set = 0, binding = 12) readonly buffer SkyBuf { float sky_rgb[]; };
+layout(std430, set = 0, binding = 13) readonly buffer CellTriOffsetBuf { int cell_tri_offset[]; };
+layout(std430, set = 0, binding = 14) readonly buffer AreaPowerCdfBuf { float area_power_cdf[]; };
+layout(std430, set = 0, binding = 15) readonly buffer SkyCdfBuf { float sky_cdf[]; };
+layout(std430, set = 0, binding = 16) buffer AccumBuf { float accum_rgb[]; };
+layout(std430, set = 0, binding = 17) buffer StatsBuf { uint counters[]; };
+
+#define BOLT_ROUGH_TABLE_AT(i) rough_tables[(i)]
+#define BOLT_SRGB_LUT_AT(c) srgb_lut[(c)]
+#include "material_eval.glsl"
+
+layout(push_constant) uniform PtPushConstants {
+    GpuCamera cam;
+    uint sample_offset;
+    uint batch_spp;
+    uint max_bounces;
+    uint roulette_from;
+    uint flags;       // bit 0: jitter subpixel, bit 1: enable NEE
+    uint sharp_cut;   // max consecutive sharp (mirror/glass) bounces
+    uint stream_lo;
+    uint stream_hi;
+} pc;
+
+const uint PT_FLAG_JITTER = 1u;
+const uint PT_FLAG_NEE = 2u;
+
+// ---------------------------------------------------------------------------------------------
+// Texture, triangle attribute, normal and environment helpers
+// ---------------------------------------------------------------------------------------------
+
+int lean_wrap_repeat(int i, int n, float inv_n) {
+    int q = int(floor(float(i) * inv_n));
+    int r = i - q * n;
+    if (r < 0) r += n;
+    else if (r >= n) r -= n;
+    return r;
+}
+
+int lean_wrap_coord(int i, int n, int mode, float inv_n, float inv_period) {
+    if (mode == 1) {
+        return i < 0 ? 0 : (i >= n ? n - 1 : i);
+    }
+    if (mode == 2) {
+        int period = 2 * n;
+        int q = int(floor(float(i) * inv_period));
+        int m = i - q * period;
+        if (m < 0) m += period;
+        else if (m >= period) m -= period;
+        return m < n ? m : period - 1 - m;
+    }
+    return lean_wrap_repeat(i, n, inv_n);
+}
+
+BoltTextureTaps lean_texture_taps(GpuTextureDesc desc, vec2 uv) {
+    BoltTextureTaps t;
+    int w = desc.dim.x, h = desc.dim.y;
+    int wu = desc.mode.x, wv = desc.mode.y;
+    float inv_w = 1.0 / float(w);
+    float inv_h = 1.0 / float(h);
+    float inv_pu = 1.0 / float(2 * w);
+    float inv_pv = 1.0 / float(2 * h);
+    float x = uv.x * float(w), y = uv.y * float(h);
+    if (desc.mode.z != 0) {
+        int ix = lean_wrap_coord(int(floor(x)), w, wu, inv_w, inv_pu);
+        int iy = lean_wrap_coord(int(floor(y)), h, wv, inv_h, inv_pv);
+        t.i00 = ivec2(ix, iy);
+        t.i10 = ivec2(ix, iy);
+        t.i01 = ivec2(ix, iy);
+        t.i11 = ivec2(ix, iy);
+        t.w = vec4(1.0, 0.0, 0.0, 0.0);
+        return t;
+    }
+    float fx = x - 0.5, fy = y - 0.5;
+    int i = int(floor(fx)), j = int(floor(fy));
+    float ax = fx - float(i), ay = fy - float(j);
+    t.i00 = ivec2(lean_wrap_coord(i, w, wu, inv_w, inv_pu), lean_wrap_coord(j, h, wv, inv_h, inv_pv));
+    t.i10 = ivec2(lean_wrap_coord(i + 1, w, wu, inv_w, inv_pu), lean_wrap_coord(j, h, wv, inv_h, inv_pv));
+    t.i01 = ivec2(lean_wrap_coord(i, w, wu, inv_w, inv_pu), lean_wrap_coord(j + 1, h, wv, inv_h, inv_pv));
+    t.i11 = ivec2(lean_wrap_coord(i + 1, w, wu, inv_w, inv_pu), lean_wrap_coord(j + 1, h, wv, inv_h, inv_pv));
+    t.w = vec4((1.0 - ay) * (1.0 - ax), (1.0 - ay) * ax, ay * (1.0 - ax), ay * ax);
+    return t;
+}
+
+
+vec4 sample_texture(int tex_idx, vec2 uv, bool linear) {
+    if (tex_idx < 0 || uint(tex_idx) >= info.counts0.z) {
+        return vec4(1.0);
+    }
+    GpuTextureDesc desc = texs[tex_idx];
+    if (desc.dim.x <= 0 || desc.dim.y <= 0) {
+        return vec4(1.0);
+    }
+    BoltTextureTaps taps = lean_texture_taps(desc, uv);
+    uint w00 = BOLT_TEXEL_WORD_AT(desc, texels, taps.i00);
+    uint w10 = BOLT_TEXEL_WORD_AT(desc, texels, taps.i10);
+    uint w01 = BOLT_TEXEL_WORD_AT(desc, texels, taps.i01);
+    uint w11 = BOLT_TEXEL_WORD_AT(desc, texels, taps.i11);
+    return bolt_combine_taps(desc, linear, taps, w00, w10, w01, w11);
+}
+
+vec2 tri_uv_at(GpuTriangleMeta tm, vec3 b) {
+    vec2 uv0 = vec2(tm.p0_u0.w, tm.p1_v0.w);
+    vec2 uv1 = vec2(tm.p2_u1.w, tm.geo_n_v1.w);
+    vec2 uv2 = vec2(tm.n0_u2.w, tm.n1_v2.w);
+    return b.x * uv0 + b.y * uv1 + b.z * uv2;
+}
+
+float bolt_alpha_byte(uint word, int channels) {
+    int b = channels == 4 ? int((word >> 24) & 255u) : (channels == 2 ? int((word >> 8) & 255u) : 255);
+    return float(b) / 255.0;
+}
+
+float sample_alpha(int tex_idx, vec2 uv) {
+    if (tex_idx < 0 || uint(tex_idx) >= info.counts0.z) {
+        return 1.0;
+    }
+    GpuTextureDesc desc = texs[tex_idx];
+    if (desc.dim.x <= 0 || desc.dim.y <= 0) {
+        return 1.0;
+    }
+    BoltTextureTaps taps = lean_texture_taps(desc, uv);
+    int ch = desc.dim.z;
+    float a00 = bolt_alpha_byte(BOLT_TEXEL_WORD_AT(desc, texels, taps.i00), ch);
+    float a10 = bolt_alpha_byte(BOLT_TEXEL_WORD_AT(desc, texels, taps.i10), ch);
+    float a01 = bolt_alpha_byte(BOLT_TEXEL_WORD_AT(desc, texels, taps.i01), ch);
+    float a11 = bolt_alpha_byte(BOLT_TEXEL_WORD_AT(desc, texels, taps.i11), ch);
+    return taps.w.x * a00 + taps.w.y * a10 + taps.w.z * a01 + taps.w.w * a11;
+}
+
+float tri_coverage(GpuMaterial mat, vec2 uv) {
+    if (mat.tex1.y == BOLT_ALPHA_OPAQUE) {
+        return 1.0;
+    }
+    float ta = mat.tex0.z >= 0 ? sample_alpha(mat.tex0.z, uv) : 1.0;
+    return bolt_coverage(mat, ta);
+}
+
+BoltShadingNormals tri_shading_normals_tex(GpuTriangleMeta tm, GpuMaterial mat, vec3 facing, vec3 b, vec2 uv, vec3 wo, vec3 norm_tap) {
+    vec3 n = tm.geo_n_v1.xyz;
+    if ((tm.ids0.z & TRI_FLAG_SMOOTH) != 0) {
+        vec3 ns = b.x * tm.n0_u2.xyz + b.y * tm.n1_v2.xyz + b.z * tm.n2_area.xyz;
+        float l2 = dot(ns, ns);
+        if (l2 > 1e-12) n = ns * inversesqrt(l2);
+    }
+    if (mat.tex0.y >= 0) {
+        vec3 tan_v = vec3(0.0);
+        float tan_w = 1.0;
+        if ((tm.ids0.z & TRI_FLAG_HAS_TANGENT) != 0) {
+            tan_v = b.x * tm.t0_tw0.xyz + b.y * tm.t1_tw1.xyz + b.z * tm.t2_tw2.xyz;
+            tan_w = b.x * tm.t0_tw0.w + b.y * tm.t1_tw1.w + b.z * tm.t2_tw2.w;
+        }
+        vec2 uv0 = vec2(tm.p0_u0.w, tm.p1_v0.w);
+        vec2 uv1 = vec2(tm.p2_u1.w, tm.geo_n_v1.w);
+        vec2 uv2 = vec2(tm.n0_u2.w, tm.n1_v2.w);
+        BoltTangentFrame tf = bolt_tangent_frame(n, tan_v, tan_w, tm.p0_u0.xyz, tm.p1_v0.xyz, tm.p2_u1.xyz, uv0, uv1, uv2);
+        n = bolt_mapped_normal(tf, norm_tap, mat.normal_trans.x);
+    }
+    return bolt_shading_normals(facing, n, wo);
+}
+
+void fetch_vertex_textures(GpuMaterial mat, vec2 uv, out vec3 base_rgb, out vec3 norm_tap, out float coat_f, out float coat_r) {
+    base_rgb = mat.rho_metallic.xyz;
+    norm_tap = vec3(0.5, 0.5, 1.0);
+    coat_f = mat.opacity_coat.z;
+    coat_r = mat.opacity_coat.w;
+    // Runtime count from SSBO prevents exhaustive loop unrolling into 4 texture-sampler copies.
+    uint n_t = (info.counts0.y > 0u) ? 4u : 1u;
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);
+    for (uint t = 0u; t < n_t; ++t) {
+        int ti = -1;
+        bool lin = false;
+        if (t == 0u) { ti = mat.tex0.x; lin = true; }
+        else if (t == 1u) { ti = mat.tex0.y; lin = false; }
+        else if (t == 2u) { ti = mat.tex0.w; lin = false; }
+        else { ti = mat.tex1.x; lin = false; }
+        if (ti >= 0) {
+            vec4 c = sample_texture(ti, uv, lin);
+            if (t == 0u) acc0 = c;
+            else if (t == 1u) acc1 = c;
+            else if (t == 2u) acc2 = c;
+            else acc3 = c;
+        }
+    }
+    if (mat.tex0.x >= 0) base_rgb *= acc0.rgb;
+    norm_tap = acc1.rgb;
+    if (mat.tex0.w >= 0) coat_f *= acc2.r;
+    if (mat.tex1.x >= 0) coat_r *= acc3.g;
+}
+
+vec2 tri_barycentric_of_point(GpuTriangleMeta tm, vec3 p) {
+    vec3 e1 = tm.p1_v0.xyz - tm.p0_u0.xyz;
+    vec3 e2 = tm.p2_u1.xyz - tm.p0_u0.xyz;
+    vec3 ep = p - tm.p0_u0.xyz;
+    float d00 = dot(e1, e1), d01 = dot(e1, e2), d11 = dot(e2, e2);
+    float d20 = dot(ep, e1), d21 = dot(ep, e2);
+    float den = d00 * d11 - d01 * d01;
+    if (abs(den) < 1e-30) return vec2(0.0);
+    float v = (d11 * d20 - d01 * d21) / den;
+    float w = (d00 * d21 - d01 * d20) / den;
+    return vec2(v, w);
+}
+
+
+float bolt_ray_eps() {
+    return max(1e-4, 1e-4 * info.aabb_min_radius.w);
+}
+
+int sky_pixel_index(vec3 d) {
+    uint sw = info.counts2.x, sh = info.counts2.y;
+    float theta = acos(clamp(d.y, -1.0, 1.0));
+    float phi = (d.x != 0.0 || d.z != 0.0) ? atan(d.z, d.x) : 0.0;
+    if (phi < 0.0) phi += 2.0 * BOLT_PI;
+    int j = clamp(int(theta / BOLT_PI * float(sh)), 0, int(sh) - 1);
+    int i = clamp(int(phi / (2.0 * BOLT_PI) * float(sw)), 0, int(sw) - 1);
+    return j * int(sw) + i;
+}
+
+vec3 sky_colour_at(int p) {
+    uint k = uint(p) * 3u;
+    return vec3(sky_rgb[k], sky_rgb[k + 1u], sky_rgb[k + 2u]);
+}
+
+vec3 sky_map_radiance(vec3 dir) {
+    uint sw = info.counts2.x, sh = info.counts2.y;
+    if (sw == 0u || sh == 0u) return vec3(0.0);
+    return sky_colour_at(sky_pixel_index(dir));
+}
+
+// Total environment radiance found by a line (constant environment + sky map), as eval_env_sky.
+vec3 eval_env_sky(vec3 dir) {
+    return info.env_light_area.xyz + sky_map_radiance(dir);
+}
+
+// Soft directional lamp discs' radiance along d (delta discs have radiance 0 to lines).
+vec3 dir_disc_radiance(vec3 d) {
+    vec3 r = vec3(0.0);
+    uint nd = info.counts1.z;
+    if (nd == 0u) return r;
+    for (uint i = 0u; i < nd; ++i) {
+        r += bolt_directional_lamp_radiance(dir_lamps[i], d);
+    }
+    return r;
+}
+
+bool has_sky_nee() {
+    uint sw = info.counts2.x, sh = info.counts2.y;
+    return sw > 0u && sh > 0u && sky_cdf[sw * sh - 1u] > 0.0;
+}
+
+float sky_total_cdf() {
+    uint sw = info.counts2.x, sh = info.counts2.y;
+    return sky_cdf[sw * sh - 1u];
+}
+
+float sky_pdf(vec3 d) {
+    float total = sky_total_cdf();
+    if (!(total > 0.0)) return 0.0;
+    vec3 c = sky_colour_at(sky_pixel_index(d));
+    return (c.x + c.y + c.z) / total;
+}
+
+vec3 sky_draw(vec2 u) {
+    uint sw = info.counts2.x, sh = info.counts2.y;
+    int n = int(sw * sh);
+    float total = sky_cdf[n - 1];
+    float x = u.x * total;
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (x < sky_cdf[mid]) hi = mid;
+        else lo = mid + 1;
+    }
+    int p = min(lo, n - 1);
+    float below = p > 0 ? sky_cdf[p - 1] : 0.0;
+    float width = sky_cdf[p] - below;
+    float a = width > 0.0 ? clamp((x - below) / width, 0.0, 1.0) : 0.5;
+    int j = p / int(sw);
+    int i = p % int(sw);
+    float c0 = cos(BOLT_PI * float(j) / float(sh));
+    float c1 = cos(BOLT_PI * float(j + 1) / float(sh));
+    float cc = c0 + u.y * (c1 - c0);
+    float s = sqrt(max(0.0, 1.0 - cc * cc));
+    float phi = 2.0 * BOLT_PI * (float(i) + a) / float(sw);
+    return bolt_normalize(vec3(s * cos(phi), cc, s * sin(phi)));
+}
+
+// Combined NEE marginal pdf (solid angle) of the non-delta environment technique mixture:
+// uniform categorical choice among soft directional discs and (if present) sky map.
+float env_mixture_pdf(vec3 wi, uint n_env_tech, bool sky_nee) {
+    if (n_env_tech == 0u) return 0.0;
+    float s = sky_nee ? sky_pdf(wi) : 0.0;
+    for (uint i = 0u; i < info.counts1.z; ++i) {
+        s += bolt_directional_lamp_pdf(dir_lamps[i], wi);
+    }
+    return s / float(n_env_tech);
+}
+
+uint count_soft_dir_lamps() {
+    uint cnt = 0u;
+    for (uint i = 0u; i < info.counts1.z; ++i) {
+        if (dir_lamps[i].dir_half_angle.w > 0.0) cnt += 1u;
+    }
+    return cnt;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Arvo solid-angle triangle sampling (Pluma light() / light_pdf() exact mapping)
+// ---------------------------------------------------------------------------------------------
+
+bool triangle_point_seen(vec3 p0, vec3 p1, vec3 p2, vec3 x, vec2 u,
+                         out vec3 point, out float omega, out vec3 dir) {
+    point = vec3(0.0);
+    omega = 0.0;
+    dir = vec3(0.0);
+    vec3 n = cross(p1 - p0, p2 - p0);
+    float h = dot(n, x - p0);
+    if (!(h > 0.0)) return false;
+
+    vec3 e0 = p0 - x, e1 = p1 - x, e2 = p2 - x;
+    float l0 = length(e0), l1 = length(e1), l2 = length(e2);
+    if (!(l0 > 0.0 && l1 > 0.0 && l2 > 0.0)) return false;
+    vec3 v[3];
+    v[0] = e0 / l0;
+    v[1] = e1 / l1;
+    v[2] = e2 / l2;
+
+    int k = 0;
+    float least = dot(v[1], v[2]);
+    float d1 = dot(v[2], v[0]);
+    if (d1 < least) { least = d1; k = 1; }
+    float d2 = dot(v[0], v[1]);
+    if (d2 < least) { k = 2; }
+
+    vec3 A = v[k];
+    vec3 B = v[(k + 1) % 3];
+    vec3 C = v[(k + 2) % 3];
+    if (dot(A, cross(B, C)) < 0.0) {
+        vec3 tmp = B; B = C; C = tmp;
+    }
+
+    float triple = h / (l0 * l1 * l2);
+    float op_ab = 0.5 * dot(A + B, A + B);
+    float op_bc = 0.5 * dot(B + C, B + C);
+    float op_ca = 0.5 * dot(C + A, C + A);
+    float area = 2.0 * atan(triple, op_ab + op_bc + op_ca - 2.0);
+    if (!(area > 0.0)) return false;
+
+    vec3 BA = B - A;
+    vec3 CA = C - A;
+    vec3 along_c = CA - dot(CA, A) * A;
+    float ac_l2 = dot(along_c, along_c);
+    if (!(ac_l2 > 1e-18)) return false;
+    vec3 T = along_c * inversesqrt(ac_l2);
+
+    float half_a = 0.5 * u.x * area;
+    float sh = sin(half_a), ch = cos(half_a);
+    float theta = 2.0 * atan(sh * op_ab, ch * dot(A, cross(BA, T)) - sh * dot(BA, T));
+    float sth = sin(0.5 * theta);
+    vec3 dc = (-2.0 * sth * sth) * A + sin(theta) * T - BA;
+    float one_minus_z = u.y * 0.5 * dot(dc, dc);
+    float z = 1.0 - one_minus_z;
+    vec3 bp = dc - dot(dc, B) * B;
+    float bp_l2 = dot(bp, bp);
+    if (!(bp_l2 > 1e-18)) return false;
+    vec3 bperp = bp * inversesqrt(bp_l2);
+    dir = z * B + sqrt(max(0.0, one_minus_z * (1.0 + z))) * bperp;
+    float along = -dot(n, dir);
+    if (!(along > 0.0)) return false;
+    point = x + (h / along) * dir;
+    omega = area;
+    return true;
+}
+
+uint choose_power_light(float u) {
+    uint n = info.counts0.w;
+    if (n <= 1u) return 0u;
+    uint lo = 0u, hi = n;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (u < area_power_cdf[mid]) {
+            hi = mid;
+        } else {
+            lo = mid + 1u;
+        }
+    }
+    return min(lo, n - 1u);
+}
+
+float area_light_pick_prob(uint ci) {
+    uint n = info.counts0.w;
+    if (ci >= n) return 0.0;
+    float below = ci > 0u ? area_power_cdf[ci - 1u] : 0.0;
+    return max(0.0, area_power_cdf[ci] - below);
+}
+
+// Density (solid angle) with which NEE draws direction dir toward hit light triangle
+// lidx from x (Pluma light_pdf: chosen / omega, 0 when triangle not seen from that side).
+float area_light_pdf_from(int lidx, GpuTriangleMeta ltm, bool hit_back, vec3 x) {
+    if (lidx < 0 || uint(lidx) >= info.counts0.w) return 0.0;
+    vec3 p0 = ltm.p0_u0.xyz, p1 = ltm.p1_v0.xyz, p2 = ltm.p2_u1.xyz;
+    vec3 point, dir;
+    float omega = 0.0;
+    bool two_sided_l = (ltm.ids0.z & TRI_FLAG_TWO_SIDED) != 0;
+    bool seen = hit_back
+                    ? (two_sided_l && triangle_point_seen(p0, p2, p1, x, vec2(0.5), point, omega, dir))
+                    : triangle_point_seen(p0, p1, p2, x, vec2(0.5), point, omega, dir);
+    if (!seen || !(omega > 0.0)) return 0.0;
+    float pick_prob = area_light_pick_prob(uint(lidx));
+    return pick_prob > 0.0 ? pick_prob / omega : 0.0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// rayQueryEXT closest-hit and shadow transmittance
+// ---------------------------------------------------------------------------------------------
+
+struct RayHit {
+    bool hit;
+    uint tri_id;
+    float t;
+    vec2 bary;
+    bool back;
+};
+
+float shadow_transmittance(vec3 origin, vec3 dir, float max_t, int target_tri, inout uint shadow_counter) {
+    shadow_counter += 1u;
+    float eps = bolt_ray_eps();
+    if (max_t <= 3.0 * eps) return 1.0;
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, scene_tlas, gl_RayFlagsNoneEXT, 0xFF, origin, eps, dir, max_t - eps);
+    float T = 1.0;
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
+            continue;
+        }
+        uint cell = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+        uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+        int gtri = cell_tri_offset[cell] + int(prim);
+        if (target_tri >= 0 && gtri == target_tri) {
+            continue;
+        }
+        GpuTriangleMeta tm = tris[gtri];
+        GpuMaterial mat = mats[tm.ids0.x];
+        if (mat.tex1.y == BOLT_ALPHA_OPAQUE) {
+            T = 0.0;
+            break;
+        }
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+        vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+        float cov = tri_coverage(mat, tri_uv_at(tm, b));
+        T *= (1.0 - cov);
+        if (T <= 1e-4) {
+            T = 0.0;
+            break;
+        }
+    }
+    return T;
+}
+
+RayHit trace_closest(vec3 origin, vec3 dir, float t_min, float t_max, int skip_tri, int skip_plane,
+                     uint64_t ev_hash) {
+    RayHit rh;
+    rh.hit = false;
+    rh.tri_id = 0u;
+    rh.t = t_max;
+    rh.bary = vec2(0.0);
+    rh.back = false;
+
+    uint pass_draw = 0u;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, scene_tlas, gl_RayFlagsNoneEXT, 0xFF, origin, t_min, dir, t_max);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
+            continue;
+        }
+        uint cell = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+        uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+        int gtri = cell_tri_offset[cell] + int(prim);
+        if (gtri == skip_tri) {
+            continue;
+        }
+        GpuTriangleMeta tm = tris[gtri];
+        if (skip_plane >= 0 && tm.ids1.y == skip_plane) {
+            continue;
+        }
+        GpuMaterial mat = mats[tm.ids0.x];
+        if (mat.tex1.y != BOLT_ALPHA_OPAQUE) {
+            vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+            float cov = tri_coverage(mat, tri_uv_at(tm, b));
+            if (cov <= 0.0) continue;
+            if (cov < 1.0) {
+                float u_cov = bolt_key_number(bolt_key_event(ev_hash, uint64_t(1000u) + uint64_t(pass_draw)),
+                                              PURPOSE_BRANCH);
+                pass_draw += 1u;
+                if (u_cov >= cov) continue;
+            }
+        }
+        rayQueryConfirmIntersectionEXT(rq);
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        uint cell = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        uint gtri = uint(cell_tri_offset[cell]) + prim;
+        rh.hit = true;
+        rh.tri_id = gtri;
+        rh.t = rayQueryGetIntersectionTEXT(rq, true);
+        rh.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        rh.back = dot(dir, tris[gtri].geo_n_v1.xyz) > 0.0;
+    }
+    return rh;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vertex law: BoltRoughPrepared computed ONCE per vertex and shared by all NEE evaluations and the
+// BSDF draw. Implements the exact same response / sampler formulas as material_eval.glsl's
+// bolt_coat_eval / bolt_rough_eval / bolt_coat_sample / bolt_rough_sample without nested inlining.
+// ---------------------------------------------------------------------------------------------
+
+struct PtLaw {
+    vec3 base_rgb;
+    float coat_f, coat_r;
+    bool has_coat, is_rough;
+    Frame3 f_diff, f_gloss;
+    vec3 wo;
+    BoltRoughPrepared rp;
+};
+
+PtLaw make_law(vec3 base_rgb, float metallic, float base_rough, float coat_f, float coat_r, bool is_rough,
+               Frame3 f_diff, Frame3 f_gloss, vec3 wo) {
+    PtLaw law;
+    law.base_rgb = base_rgb;
+    law.coat_f = coat_f;
+    law.coat_r = coat_r;
+    law.has_coat = coat_f > 0.0;
+    law.is_rough = is_rough;
+    law.f_diff = f_diff;
+    law.f_gloss = f_gloss;
+    law.wo = wo;
+    if (is_rough) {
+        law.rp = bolt_rough_prepare(metallic, base_rgb, base_rough, f_gloss, wo);
+    }
+    return law;
+}
+
+BoltLawResponse pt_law_eval(PtLaw law, vec3 wi) {
+    if (!law.has_coat && !law.is_rough) {
+        return bolt_lambert_response(law.base_rgb, law.f_diff, law.wo, wi);
+    }
+    BoltLawResponse res = BoltLawResponse(vec3(0.0), vec3(0.0), vec3(0.0), 0.0);
+    float ci = dot(law.f_gloss.m, wi);
+    float co = dot(law.f_gloss.m, law.wo);
+    if (!(co > 0.0) || !(ci > 0.0)) return res;
+    if (!law.is_rough) {
+        BoltLawResponse b = bolt_lambert_response(law.base_rgb, law.f_gloss, law.wo, wi);
+        BoltLawResponse c = bolt_coat_lobe(law.coat_f, law.coat_r, law.f_gloss, law.wo, wi);
+        float share = 0.5 * law.coat_f;
+        res.f = bolt_coat_attenuation(law.coat_f, law.coat_r, co, ci) * b.f + c.f;
+        res.pdf = share * c.pdf + (1.0 - share) * b.pdf;
+        return res;
+    }
+    BoltLawResponse b = bolt_rough_response_prepared(law.rp, law.f_gloss, law.wo, wi);
+    if (!law.has_coat) return b;
+    BoltLawResponse c = bolt_coat_lobe(law.coat_f, law.coat_r, law.f_gloss, law.wo, wi);
+    float share = 0.5 * law.coat_f;
+    res.f = bolt_coat_attenuation(law.coat_f, law.coat_r, co, ci) * b.f + c.f;
+    res.pdf = share * c.pdf + (1.0 - share) * b.pdf;
+    return res;
+}
+
+BoltLawSample pt_law_sample(PtLaw law, float u_technique, float u_lobe, vec2 u_dir) {
+    if (!law.has_coat && !law.is_rough) {
+        vec3 wi_l = bolt_cosine_sample(law.f_diff, u_dir);
+        return BoltLawSample(wi_l, law.base_rgb, bolt_lambert_pdf(law.f_diff, wi_l));
+    }
+    vec3 wi;
+    bool pick_coat = law.has_coat && (u_technique < 0.5 * law.coat_f);
+    if (pick_coat) {
+        float alpha = bolt_alpha_of(law.coat_r);
+        vec3 h = bolt_to_world(law.f_gloss, bolt_visible_normal(alpha, bolt_to_local(law.f_gloss, law.wo), u_dir));
+        wi = (2.0 * dot(law.wo, h)) * h - law.wo;
+    } else if (law.is_rough) {
+        wi = bolt_rough_sample_dir_prepared(law.rp, law.f_gloss, law.wo, u_lobe, u_dir);
+    } else {
+        wi = bolt_cosine_sample(law.f_gloss, u_dir);
+    }
+    BoltLawResponse r = pt_law_eval(law, wi);
+    float ci = dot(law.f_gloss.m, wi);
+    vec3 weight = r.pdf > 0.0 ? (ci / r.pdf) * r.f : vec3(0.0);
+    return BoltLawSample(wi, weight, r.pdf);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-sample unbiased path estimator: ONE unified loop over ray segments, ONE NEE block,
+// ONE BRDF sampling block, MIS balance heuristic throughout.
+// ---------------------------------------------------------------------------------------------
+
+vec3 trace_path(GpuCamera cam, uint px, uint py, uint64_t path_key, inout uint prim_cnt, inout uint bnc_cnt,
+                inout uint sh_cnt, inout uint nan_cnt) {
+    float ox = 0.5, oy = 0.5;
+    if ((pc.flags & PT_FLAG_JITTER) != 0u) {
+        uint64_t jh = bolt_key_event(path_key, 0UL);
+        ox = bolt_key_number(jh, PURPOSE_EMITTER_U);
+        oy = bolt_key_number(jh, PURPOSE_EMITTER_V);
+    }
+    vec3 dir = bolt_camera_ray_dir(cam, px, py, ox, oy);
+    vec3 orig = cam.eye_tanx.xyz;
+    vec3 throughput = vec3(1.0);
+    vec3 L = vec3(0.0);
+
+    int inside_mat = -1;
+    int skip_tri = -1;
+    int skip_plane = -1;
+    bool prev_delta = true;
+    float prev_bsdf_pdf = 0.0;
+    vec3 prev_pos = orig;
+    uint non_delta_events = 0u;
+    uint sharp_chain = 0u;
+    float ray_eps = bolt_ray_eps();
+    uint max_iters = pc.max_bounces + pc.sharp_cut + 2u;
+    bool do_nee = (pc.flags & PT_FLAG_NEE) != 0u;
+
+    for (uint iter = 0u; iter < max_iters; ++iter) {
+        uint64_t he = bolt_key_event(path_key, uint64_t(iter) + 1UL);
+        RayHit rh = trace_closest(orig, dir, ray_eps * 0.5, BOLT_LAMP_DISTANCE_INF, skip_tri, skip_plane, he);
+        if (iter == 0u) prim_cnt += 1u;
+        else bnc_cnt += 1u;
+
+        if (!rh.hit) {
+            if (prev_delta || !do_nee) {
+                // Whole environment (constant + sky map) and soft discs on camera / sharp line
+                // (or everywhere in the pure BSDF walk when NEE is disabled).
+                L += throughput * (eval_env_sky(dir) + dir_disc_radiance(dir));
+            } else {
+                // Non-delta bounce with NEE enabled: constant environment is never NEE-sampled (weight 1);
+                // sky map + soft directional discs are combined by MIS balance heuristic.
+                vec3 l_const = info.env_light_area.xyz;
+                vec3 l_nee = sky_map_radiance(dir) + dir_disc_radiance(dir);
+                float w_env = 1.0;
+                uint n_soft = count_soft_dir_lamps();
+                bool sky_nee = has_sky_nee();
+                uint n_env_tech = n_soft + (sky_nee ? 1u : 0u);
+                if (n_env_tech > 0u) {
+                    float p_nee = env_mixture_pdf(dir, n_env_tech, sky_nee);
+                    if (p_nee > 0.0) {
+                        w_env = prev_bsdf_pdf / (prev_bsdf_pdf + p_nee);
+                    }
+                }
+                L += throughput * l_const + (throughput * w_env) * l_nee;
+            }
+            break;
+        }
+
+        if (inside_mat >= 0) {
+            throughput *= bolt_volume_factor(mats[inside_mat], rh.t);
+        }
+
+        GpuTriangleMeta tm = tris[rh.tri_id];
+        GpuMaterial mat = mats[tm.ids0.x];
+        vec3 b = vec3(1.0 - rh.bary.x - rh.bary.y, rh.bary.x, rh.bary.y);
+        vec3 pos = b.x * tm.p0_u0.xyz + b.y * tm.p1_v0.xyz + b.z * tm.p2_u1.xyz;
+        vec2 uv = tri_uv_at(tm, b);
+        vec3 geo_n = tm.geo_n_v1.xyz;
+        vec3 facing = rh.back ? -geo_n : geo_n;
+        vec3 wo = -dir;
+        vec3 emitted = mat.emitted_roughness.xyz;
+
+        bool is_glass = (mat.tex1.z & MAT_FLAG_SMOOTH_GLASS) != 0;
+        bool is_mirror = (mat.tex1.z & MAT_FLAG_MIRROR) != 0;
+        bool two_sided = (tm.ids0.z & TRI_FLAG_TWO_SIDED) != 0;
+        bool shaded_tri = ((tm.ids0.z & TRI_FLAG_SMOOTH) != 0) || mat.tex0.y >= 0;
+        vec3 base_rgb_all = vec3(0.0), norm_tap = vec3(0.5, 0.5, 1.0);
+        float coat_f_all = 0.0, coat_r_all = 0.0;
+        fetch_vertex_textures(mat, uv, base_rgb_all, norm_tap, coat_f_all, coat_r_all);
+        BoltShadingNormals sn_all = tri_shading_normals_tex(tm, mat, facing, b, uv, wo, norm_tap);
+
+        // 1. Smooth dielectric glass (delta branch; Beer-Lambert handled by inside_mat next segment).
+        if (is_glass) {
+            if (sharp_chain >= pc.sharp_cut) break;
+            vec3 n_g = shaded_tri ? sn_all.glossy : facing;
+            float u_br = bolt_key_number(he, PURPOSE_BRANCH);
+            BoltGlassBranch gb = bolt_glass_branch(mat.rho_metallic.xyz, mat.attenuation_ior.w, rh.back, dir, n_g, u_br);
+            if (shaded_tri && !bolt_same_side(facing, n_g, gb.direction)) break;
+            throughput *= gb.weight;
+            if (bolt_max3(throughput) <= 0.0) break;
+            inside_mat = gb.inside ? tm.ids0.x : -1;
+            float side_s = dot(gb.direction, geo_n) >= 0.0 ? 1.0 : -1.0;
+            orig = pos + (side_s * ray_eps) * geo_n;
+            dir = bolt_normalize(gb.direction);
+            skip_tri = int(rh.tri_id);
+            skip_plane = tm.ids1.y;
+            prev_delta = true;
+            prev_bsdf_pdf = 0.0;
+            sharp_chain += 1u;
+            continue;
+        }
+
+        // 2. Non-glass surface met from behind on a one-sided triangle: absorbed (Pluma event()).
+        if (rh.back && !two_sided) {
+            break;
+        }
+
+        // 3. Mirror (sharp delta reflection).
+        if (is_mirror) {
+            if (sharp_chain >= pc.sharp_cut) break;
+            if (bolt_max3(emitted) > 0.0) {
+                L += throughput * emitted;
+            }
+            vec3 n_m = shaded_tri ? sn_all.glossy : facing;
+            vec3 refl = bolt_mirror_reflect(wo, n_m);
+            if (shaded_tri && !bolt_same_side(facing, n_m, refl)) break;
+            if (dot(refl, facing) <= 0.0) break;
+            throughput *= base_rgb_all;
+            float side_s = dot(refl, geo_n) >= 0.0 ? 1.0 : -1.0;
+            orig = pos + (side_s * ray_eps) * geo_n;
+            dir = bolt_normalize(refl);
+            skip_tri = int(rh.tri_id);
+            skip_plane = tm.ids1.y;
+            prev_delta = true;
+            prev_bsdf_pdf = 0.0;
+            inside_mat = -1;
+            sharp_chain += 1u;
+            continue;
+        }
+
+        // 4. Non-sharp (Lambert / GGX rough / Clearcoat) smoothing vertex.
+        sharp_chain = 0u;
+        if (bolt_max3(emitted) > 0.0) {
+            float w_emit = 1.0;
+            if (!prev_delta && do_nee) {
+                float p_l = area_light_pdf_from(tm.ids0.w, tm, rh.back, prev_pos);
+                if (p_l > 0.0) {
+                    w_emit = prev_bsdf_pdf / (prev_bsdf_pdf + p_l);
+                }
+            }
+            L += (throughput * w_emit) * emitted;
+        }
+
+        if (non_delta_events >= pc.max_bounces) break;
+
+        float base_rough = mat.emitted_roughness.w;
+        float metallic = mat.rho_metallic.w;
+        float coat_f = coat_f_all;
+        float coat_r = coat_r_all;
+        bool is_rough = (mat.tex1.z & MAT_FLAG_ROUGH_LAW) != 0;
+        vec3 base_rgb = base_rgb_all;
+        BoltShadingNormals sn = sn_all;
+        Frame3 f_diff = bolt_frame_about_normal(sn.diffuse);
+        Frame3 f_gloss = bolt_frame_about_normal(sn.glossy);
+        bool has_coat = coat_f > 0.0;
+        vec3 n_lobe = (has_coat || is_rough) ? sn.glossy : sn.diffuse;
+        PtLaw law = make_law(base_rgb, metallic, base_rough, coat_f, coat_r, is_rough, f_diff, f_gloss, wo);
+        vec3 ray_orig = pos + ray_eps * facing;
+        int orig_tri = int(rh.tri_id);
+
+        vec3 direct = vec3(0.0);
+
+        if (do_nee) {
+            // ONE unified NEE sample loop: every technique produces (wi, value, max_t, target_tri, pdf_nee)
+            // and shares a single BRDF evaluation, a single shadow ray path and a single MIS estimator.
+            // - Delta lamps (point, spot, directional half_angle==0): pdf_nee = 0, w_nee = 1, value = I/r^2 or E.
+            // - Non-delta techniques (power-CDF area light draw, env disc/sky mixture draw): pdf_nee > 0,
+            //   value = incident radiance L along wi, scale = w_nee / pdf_nee = 1 / (pdf_nee + bsdf_pdf).
+            uint np = info.counts1.x, nsp = info.counts1.y, nd = info.counts1.z;
+            uint n_soft = count_soft_dir_lamps();
+            uint n_delta_dir = nd - n_soft;
+            bool sky_nee = has_sky_nee();
+            uint n_env_tech = n_soft + (sky_nee ? 1u : 0u);
+            uint c_point_end = np;
+            uint c_spot_end = c_point_end + nsp;
+            uint c_ddir_end = c_spot_end + n_delta_dir;
+            uint c_env_end = c_ddir_end + (n_env_tech > 0u ? 1u : 0u);
+            uint n_nee_total = c_env_end + (info.counts0.w > 0u ? 1u : 0u);
+
+            for (uint k = 0u; k < n_nee_total; ++k) {
+                vec3 n_wi = vec3(0.0);
+                vec3 n_val = vec3(0.0);
+                float n_max_t = BOLT_LAMP_DISTANCE_INF;
+                int n_target_tri = -1;
+                float n_pdf_nee = 0.0;
+                bool n_valid = false;
+
+                if (k < c_point_end) {
+                    BoltLampDraw ld = bolt_eval_point_lamp(point_lamps[k], pos);
+                    if (bolt_max3(ld.value) > 0.0) {
+                        n_wi = ld.direction;
+                        n_val = ld.value;
+                        n_max_t = ld.distance;
+                        n_valid = true;
+                    }
+                } else if (k < c_spot_end) {
+                    BoltLampDraw ld = bolt_eval_spot_lamp(spot_lamps[k - c_point_end], pos);
+                    if (bolt_max3(ld.value) > 0.0) {
+                        n_wi = ld.direction;
+                        n_val = ld.value;
+                        n_max_t = ld.distance;
+                        n_valid = true;
+                    }
+                } else if (k < c_ddir_end) {
+                    uint sel_d = k - c_spot_end;
+                    uint found = 0u;
+                    uint chosen_dl = 0u;
+                    for (uint i = 0u; i < nd; ++i) {
+                        if (dir_lamps[i].dir_half_angle.w <= 0.0) {
+                            if (found == sel_d) {
+                                chosen_dl = i;
+                                break;
+                            }
+                            found += 1u;
+                        }
+                    }
+                    BoltLampDraw ld = bolt_eval_directional_lamp(dir_lamps[chosen_dl]);
+                    if (bolt_max3(ld.value) > 0.0) {
+                        n_wi = ld.direction;
+                        n_val = ld.value;
+                        n_max_t = BOLT_LAMP_DISTANCE_INF;
+                        n_valid = true;
+                    }
+                } else if (k < c_env_end) {
+                    float u_tech = bolt_key_number(bolt_key_event(he, 11UL), PURPOSE_LOBE);
+                    uint sel = min(uint(u_tech * float(n_env_tech)), n_env_tech - 1u);
+                    vec2 u_d = vec2(bolt_key_number(he, PURPOSE_DIRECTION_U),
+                                    bolt_key_number(he, PURPOSE_DIRECTION_V));
+                    vec3 wi;
+                    if (sky_nee && sel >= n_soft) {
+                        wi = sky_draw(u_d);
+                    } else {
+                        uint found = 0u;
+                        uint chosen_dl = 0u;
+                        for (uint i = 0u; i < nd; ++i) {
+                            if (dir_lamps[i].dir_half_angle.w > 0.0) {
+                                if (found == sel) {
+                                    chosen_dl = i;
+                                    break;
+                                }
+                                found += 1u;
+                            }
+                        }
+                        wi = bolt_eval_directional_lamp(dir_lamps[chosen_dl], u_d).direction;
+                    }
+                    wi = bolt_normalize(wi);
+                    float p_nee = env_mixture_pdf(wi, n_env_tech, sky_nee);
+                    vec3 l_env = sky_map_radiance(wi) + dir_disc_radiance(wi);
+                    if (p_nee > 0.0 && bolt_max3(l_env) > 0.0) {
+                        n_wi = wi;
+                        n_val = l_env;
+                        n_pdf_nee = p_nee;
+                        n_max_t = BOLT_LAMP_DISTANCE_INF;
+                        n_valid = true;
+                    }
+                } else {
+                    float u_em = bolt_key_number(he, PURPOSE_EMITTER);
+                    vec2 u_l = vec2(bolt_key_number(he, PURPOSE_EMITTER_U),
+                                    bolt_key_number(he, PURPOSE_EMITTER_V));
+                    uint ci_idx = choose_power_light(u_em);
+                    float pick_prob = area_light_pick_prob(ci_idx);
+                    if (pick_prob > 0.0) {
+                        GpuAreaLight al = area_lights[ci_idx];
+                        int lt_idx = al.ids.x;
+                        if (lt_idx >= 0 && uint(lt_idx) < info.counts0.x) {
+                            GpuTriangleMeta ltm = tris[lt_idx];
+                            GpuMaterial lmat = mats[ltm.ids0.x];
+                            vec3 p0 = ltm.p0_u0.xyz, p1 = ltm.p1_v0.xyz, p2 = ltm.p2_u1.xyz;
+                            bool two_sided_l = (ltm.ids0.z & TRI_FLAG_TWO_SIDED) != 0;
+                            vec3 lp_pt, lp_dir;
+                            float omega = 0.0;
+                            bool seen = triangle_point_seen(p0, p1, p2, pos, u_l, lp_pt, omega, lp_dir);
+                            if (!seen && two_sided_l) {
+                                seen = triangle_point_seen(p0, p2, p1, pos, u_l, lp_pt, omega, lp_dir);
+                            }
+                            if (seen && omega > 0.0) {
+                                float cov_lp = 1.0;
+                                if (lmat.tex1.y != BOLT_ALPHA_OPAQUE) {
+                                    vec2 bl = tri_barycentric_of_point(ltm, lp_pt);
+                                    vec3 bary_l = vec3(1.0 - bl.x - bl.y, bl.x, bl.y);
+                                    cov_lp = tri_coverage(lmat, tri_uv_at(ltm, bary_l));
+                                }
+                                vec3 le = cov_lp * lmat.emitted_roughness.xyz;
+                                if (cov_lp > 0.0 && bolt_max3(le) > 0.0) {
+                                    n_wi = lp_dir;
+                                    n_val = le;
+                                    n_pdf_nee = pick_prob / omega;
+                                    n_max_t = length(lp_pt - pos);
+                                    n_target_tri = lt_idx;
+                                    n_valid = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!n_valid) continue;
+                float ci = dot(n_lobe, n_wi);
+                if (!(ci > 0.0) || !(dot(n_wi, facing) > 0.0)) continue;
+                BoltLawResponse r = pt_law_eval(law, n_wi);
+                if (bolt_max3(r.f) <= 0.0) continue;
+                float tr = shadow_transmittance(ray_orig, n_wi, n_max_t, n_target_tri, sh_cnt);
+                if (tr <= 0.0) continue;
+                if (n_pdf_nee > 0.0) {
+                    float w_nee = r.pdf > 0.0 ? n_pdf_nee / (n_pdf_nee + r.pdf) : 1.0;
+                    direct += tr * r.f * n_val * ci * (w_nee / n_pdf_nee);
+                } else {
+                    direct += tr * r.f * n_val * ci;
+                }
+            }
+        }
+
+        L += throughput * direct;
+
+        // 5. Indirect bounce direction via Pluma's material sampler (weight = f*cos/pdf).
+        vec2 u_dir = vec2(bolt_key_number(he, PURPOSE_DIRECTION_U),
+                          bolt_key_number(he, PURPOSE_DIRECTION_V));
+        float u_lobe = bolt_key_number(he, PURPOSE_LOBE);
+        float u_technique = bolt_key_number(bolt_key_event(he, 17UL), PURPOSE_LOBE);
+        BoltLawSample s = pt_law_sample(law, u_technique, u_lobe, u_dir);
+
+        if (!(s.pdf > 0.0) || bolt_max3(s.weight) <= 0.0) break;
+        if (dot(s.dir, facing) <= 0.0 || dot(s.dir, n_lobe) <= 0.0) break;
+
+        throughput *= s.weight;
+        prev_pos = pos;
+        prev_bsdf_pdf = s.pdf;
+        prev_delta = false;
+
+        // Russian roulette from bounce >= roulette_from (unbiased survival probability q in [0.05, 0.95]).
+        if (non_delta_events >= pc.roulette_from) {
+            float q = clamp(bolt_max3(throughput), 0.05, 0.95);
+            float u_rr = bolt_key_number(bolt_key_event(he, 23UL), PURPOSE_ROULETTE);
+            if (u_rr >= q) break;
+            throughput /= q;
+        }
+
+        orig = pos + ray_eps * facing;
+        dir = bolt_normalize(s.dir);
+        skip_tri = orig_tri;
+        skip_plane = tm.ids1.y;
+        inside_mat = -1;
+        non_delta_events += 1u;
+    }
+
+    if (any(isnan(L)) || any(isinf(L))) {
+        nan_cnt += 1u;
+        return vec3(0.0);
+    }
+    return max(L, vec3(0.0));
+}
+
+void main() {
+    uint px = gl_GlobalInvocationID.x;
+    uint py = gl_GlobalInvocationID.y;
+    if (px >= pc.cam.dims.x || py >= pc.cam.dims.y) return;
+
+    uint pixel_idx = py * pc.cam.dims.x + px;
+    uint base_o = pixel_idx * 3u;
+    uint64_t base_stream = (uint64_t(pc.stream_hi) << 32) | uint64_t(pc.stream_lo);
+    uint64_t stream_id = base_stream + uint64_t(pixel_idx);
+
+    vec3 acc = vec3(0.0);
+    uint prim_cnt = 0u, bnc_cnt = 0u, sh_cnt = 0u, nan_cnt = 0u;
+    for (uint s = 0u; s < pc.batch_spp; ++s) {
+        uint64_t sample_id = uint64_t(pc.sample_offset + s);
+        uint64_t path_key = bolt_key_path(stream_id, sample_id);
+        acc += trace_path(pc.cam, px, py, path_key, prim_cnt, bnc_cnt, sh_cnt, nan_cnt);
+    }
+
+    accum_rgb[base_o] += acc.x;
+    accum_rgb[base_o + 1u] += acc.y;
+    accum_rgb[base_o + 2u] += acc.z;
+
+    // One atomic flush per pixel per batch (never overflows per-batch uint32 on host).
+    atomicAdd(counters[0], prim_cnt);
+    atomicAdd(counters[1], bnc_cnt);
+    atomicAdd(counters[2], sh_cnt);
+    atomicAdd(counters[3], nan_cnt);
+}
