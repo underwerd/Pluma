@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Tiny 1-thread setup kernel converting the Pass 1 compacted queue count into VkDispatchIndirectCommand.
+
+#include "common.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 19) readonly buffer StatsReadBuf { uint counters[]; };
+layout(std430, set = 0, binding = 24) writeonly buffer IndirectWriteBuf { uint indirect_args[]; };
+
+void main() {
+    uint count = counters[2];
+    indirect_args[0] = (count + 63u) / 64u;
+    indirect_args[1] = 1u;
+    indirect_args[2] = 1u;
+}

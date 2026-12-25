@@ -38,6 +38,16 @@ namespace bolt::vk {
     };
     static_assert(sizeof(GpuCellFieldRange) == 16, "GpuCellFieldRange must match common.glsl");
 
+    // 48-byte per-cell 3D uniform grid descriptor over complementary patches.
+    // origin_inv_dx = (origin.xyz, inv_dx), inv_dy_inv_dz_pad = (inv_dy, inv_dz, 0, 0),
+    // dims_cell_offset = (nx, ny, nz, first_voxel_index_in_global_CSR).
+    struct alignas(16) GpuCellGridDesc {
+        float origin_inv_dx[4];
+        float inv_dy_inv_dz_pad[4];
+        uint32_t dims_cell_offset[4];
+    };
+    static_assert(sizeof(GpuCellGridDesc) == 48, "GpuCellGridDesc must match flight_common.glsl");
+
     struct GpuReadOptions {
         int g = 2;             // g x g direction / direct samples
         int reps = 1;          // repetitions
@@ -45,6 +55,7 @@ namespace bolt::vk {
         uint64_t stream = 11;
         bool use_complement = true;
         bool enable_spatial_calibration = false;
+        bool use_wavefront = true;  // false: single-kernel flight_read.comp A/B baseline
     };
 
     struct GpuReadResult {
@@ -52,10 +63,13 @@ namespace bolt::vk {
         uint32_t height = 0;
         std::vector<float> rgb;  // height * width * 3 linear fp32 RGB
         double flight_gpu_ms = 0.0;
+        double diffuse_gpu_ms = 0.0;
+        double wavefront_gpu_ms = 0.0;
         double spatial_gpu_ms = 0.0;
         double total_read_gpu_ms = 0.0;
         uint64_t shadow_rays_traced = 0;
         uint64_t sharp_segments_traced = 0;
+        uint64_t wavefront_pixels = 0;
     };
 
     struct GpuFlightField {
@@ -64,7 +78,13 @@ namespace bolt::vk {
         // Per-triangle average/mapped patch index for O(1) lookup, plus per-triangle
         // fallback field radiance (vec4[triangle_count]) when a cell uses triangle-level mapping.
         GpuBuffer tri_field_irradiance{};  // vec4[triangle_count]
+        GpuBuffer grid_descs{};            // GpuCellGridDesc[cell_count]
+        GpuBuffer grid_voxel_ptr{};        // uint32_t[total_grid_voxels + 1] (CSR offsets)
+        GpuBuffer grid_patch_idx{};        // uint32_t[total_grid_refs] (indices into patches[])
         uint32_t total_patches = 0;
+        uint32_t total_grid_voxels = 0;
+        uint32_t total_grid_refs = 0;
+        uint64_t grid_vram_bytes = 0;
         uint64_t vram_bytes = 0;
     };
 
@@ -73,6 +93,39 @@ namespace bolt::vk {
                                        const AssembledScene& assembled, const FieldSolution& solution,
                                        const front::Complement* complement, const GpuScene& gpu_scene);
     void destroy_flight_field(const VkContext& ctx, GpuFlightField& field);
+
+    // Persistent Flight readout executor: pipelines and small fixed buffers are created once,
+    // image-sized buffers are reallocated only on resolution change. Safe for multi-frame reuse.
+    class FlightReaderGpu {
+    public:
+        explicit FlightReaderGpu(const VkContext& ctx);
+        ~FlightReaderGpu();
+        FlightReaderGpu(const FlightReaderGpu&) = delete;
+        FlightReaderGpu& operator=(const FlightReaderGpu&) = delete;
+        FlightReaderGpu(FlightReaderGpu&&) = delete;
+        FlightReaderGpu& operator=(FlightReaderGpu&&) = delete;
+
+        GpuReadResult read(const GpuScene& scene, const GpuCamera& camera,
+                           const GpuVisibilityBuffer& vis_buf, const GpuFlightField& field,
+                           const GpuReadOptions& options = {});
+
+    private:
+        void ensure_buffers(uint32_t width, uint32_t height);
+        void destroy() noexcept;
+
+        const VkContext* ctx_ = nullptr;
+        ComputePipeline pipe_diffuse_{};
+        ComputePipeline pipe_prepare_{};
+        ComputePipeline pipe_wavefront_{};
+        ComputePipeline pipe_read_{};
+        GpuBuffer out_rgb_buf_{};
+        GpuBuffer queue_buf_{};
+        GpuBuffer stats_buf_{};
+        GpuBuffer indirect_buf_{};
+        TimestampProfiler profiler_{};
+        uint32_t width_ = 0;
+        uint32_t height_ = 0;
+    };
 
     // Execute GPU Flight readout from the rasterized visibility buffer + dual-TLAS + solved field.
     GpuReadResult read_flight_gpu(const VkContext& ctx, const GpuScene& scene, const GpuCamera& camera,

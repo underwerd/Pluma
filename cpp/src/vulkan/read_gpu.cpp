@@ -243,6 +243,187 @@ namespace bolt::vk {
             float area;
         };
 
+        std::vector<VkDescriptorSetLayoutBinding> make_flight_bindings() {
+            std::vector<VkDescriptorSetLayoutBinding> bindings;
+            bindings.reserve(25);
+            auto add = [&](uint32_t idx, VkDescriptorType type) {
+                VkDescriptorSetLayoutBinding b{};
+                b.binding = idx;
+                b.descriptorType = type;
+                b.descriptorCount = 1;
+                b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                bindings.push_back(b);
+            };
+            add(0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
+            add(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+            for (uint32_t b = 2; b <= 24; ++b) {
+                add(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+            }
+            return bindings;
+        }
+
+        void cmd_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
+                         VkAccessFlags src_access, VkAccessFlags dst_access) {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = src_access;
+            mb.dstAccessMask = dst_access;
+            vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        }
+
+        // Builds a per-cell adaptive 3D uniform grid (<=512 voxels/cell, dim 1 along thin wall axes)
+        // accelerating lookup_complement_irradiance. Each patch is inserted into every voxel whose
+        // closed AABB overlaps [centroid - 3r, centroid + 3r], with ascending patch index order so
+        // contributing patches and their summation order match the full linear scan bit-for-bit.
+        void build_patch_grid(const std::vector<GpuCellFieldRange>& cell_ranges,
+                              const std::vector<GpuPatchField>& patches,
+                              std::vector<GpuCellGridDesc>& grid_descs,
+                              std::vector<uint32_t>& grid_voxel_ptr,
+                              std::vector<uint32_t>& grid_patch_idx) {
+            const uint32_t num_cells = static_cast<uint32_t>(cell_ranges.size());
+            grid_descs.assign(num_cells, GpuCellGridDesc{{0.0f, 0.0f, 0.0f, 1.0f},
+                                                        {1.0f, 1.0f, 0.0f, 0.0f},
+                                                        {0u, 0u, 0u, 0u}});
+            grid_voxel_ptr.clear();
+            grid_patch_idx.clear();
+            grid_voxel_ptr.push_back(0u);
+
+            for (uint32_t c = 0; c < num_cells; ++c) {
+                const uint32_t pb = cell_ranges[c].patch_begin;
+                const uint32_t pc = cell_ranges[c].patch_count;
+                const uint32_t cell_voxel_base = static_cast<uint32_t>(grid_voxel_ptr.size() - 1u);
+                if (pc == 0u || cell_ranges[c].has_complement == 0u) {
+                    grid_descs[c].dims_cell_offset[3] = cell_voxel_base;
+                    continue;
+                }
+
+                double lo[3] = {std::numeric_limits<double>::infinity(),
+                                std::numeric_limits<double>::infinity(),
+                                std::numeric_limits<double>::infinity()};
+                double hi[3] = {-std::numeric_limits<double>::infinity(),
+                                -std::numeric_limits<double>::infinity(),
+                                -std::numeric_limits<double>::infinity()};
+                double cm_lo[3] = {lo[0], lo[1], lo[2]};
+                double cm_hi[3] = {hi[0], hi[1], hi[2]};
+                for (uint32_t p = pb; p < pb + pc; ++p) {
+                    const GpuPatchField& pf = patches[p];
+                    const double r3 = 3.0 * static_cast<double>(pf.radius);
+                    for (int a = 0; a < 3; ++a) {
+                        const double x = static_cast<double>(pf.centroid[a]);
+                        cm_lo[a] = std::min(cm_lo[a], x);
+                        cm_hi[a] = std::max(cm_hi[a], x);
+                        lo[a] = std::min(lo[a], x - r3);
+                        hi[a] = std::max(hi[a], x + r3);
+                    }
+                }
+
+                double max_cs = 1e-6;
+                double cs[3];
+                for (int a = 0; a < 3; ++a) {
+                    cs[a] = std::max<double>(0.0, cm_hi[a] - cm_lo[a]);
+                    max_cs = std::max(max_cs, cs[a]);
+                    const double pad = std::max<double>(1e-4, 1e-4 * (hi[a] - lo[a]));
+                    lo[a] -= pad;
+                    hi[a] += pad;
+                    if (hi[a] - lo[a] < 1e-3) {
+                        const double mid = 0.5 * (lo[a] + hi[a]);
+                        lo[a] = mid - 5e-4;
+                        hi[a] = mid + 5e-4;
+                    }
+                }
+
+                uint32_t dims[3];
+                for (int a = 0; a < 3; ++a) {
+                    if (cs[a] <= 0.02 * max_cs || cs[a] < 1e-5) {
+                        dims[a] = 1u;
+                    } else {
+                        const int d = static_cast<int>(std::ceil(16.0 * cs[a] / max_cs));
+                        dims[a] = static_cast<uint32_t>(std::clamp(d, 4, 16));
+                    }
+                }
+                auto voxel_count = [&]() -> uint64_t {
+                    return static_cast<uint64_t>(dims[0]) * dims[1] * dims[2];
+                };
+                while (voxel_count() > 512u) {
+                    int best = -1;
+                    for (int a = 0; a < 3; ++a) {
+                        if (dims[a] > 4u && (best < 0 || dims[a] > dims[best])) best = a;
+                    }
+                    if (best >= 0) {
+                        dims[best] = std::max<uint32_t>(4u, dims[best] / 2u);
+                        continue;
+                    }
+                    for (int a = 0; a < 3; ++a) {
+                        if (dims[a] > 1u && (best < 0 || dims[a] > dims[best])) best = a;
+                    }
+                    if (best < 0) break;
+                    dims[best] = 1u;
+                }
+
+                float origin_f[3], inv_step_f[3], margin_f[3];
+                for (int a = 0; a < 3; ++a) {
+                    origin_f[a] = static_cast<float>(lo[a]);
+                    const double step_d = (hi[a] - lo[a]) / static_cast<double>(dims[a]);
+                    const float step_f = static_cast<float>(step_d);
+                    inv_step_f[a] = 1.0f / step_f;
+                    margin_f[a] = 0.02f * step_f;
+                }
+
+                GpuCellGridDesc gd{};
+                gd.origin_inv_dx[0] = origin_f[0];
+                gd.origin_inv_dx[1] = origin_f[1];
+                gd.origin_inv_dx[2] = origin_f[2];
+                gd.origin_inv_dx[3] = inv_step_f[0];
+                gd.inv_dy_inv_dz_pad[0] = inv_step_f[1];
+                gd.inv_dy_inv_dz_pad[1] = inv_step_f[2];
+                gd.inv_dy_inv_dz_pad[2] = 0.0f;
+                gd.inv_dy_inv_dz_pad[3] = 0.0f;
+                gd.dims_cell_offset[0] = dims[0];
+                gd.dims_cell_offset[1] = dims[1];
+                gd.dims_cell_offset[2] = dims[2];
+                gd.dims_cell_offset[3] = cell_voxel_base;
+                grid_descs[c] = gd;
+
+                const uint32_t nv = dims[0] * dims[1] * dims[2];
+                std::vector<std::vector<uint32_t>> cell_lists(nv);
+                for (uint32_t p = pb; p < pb + pc; ++p) {
+                    const GpuPatchField& pf = patches[p];
+                    int cmin[3], cmax[3];
+                    for (int a = 0; a < 3; ++a) {
+                        const double r3 = 3.0 * static_cast<double>(pf.radius);
+                        const float blo = static_cast<float>(static_cast<double>(pf.centroid[a]) - r3) - margin_f[a];
+                        const float bhi = static_cast<float>(static_cast<double>(pf.centroid[a]) + r3) + margin_f[a];
+                        const int i0 = static_cast<int>(std::floor((blo - origin_f[a]) * inv_step_f[a]));
+                        const int i1 = static_cast<int>(std::floor((bhi - origin_f[a]) * inv_step_f[a]));
+                        const int lim = static_cast<int>(dims[a]) - 1;
+                        cmin[a] = std::clamp(i0, 0, lim);
+                        cmax[a] = std::clamp(i1, 0, lim);
+                        if (cmin[a] > cmax[a]) cmin[a] = cmax[a];
+                    }
+                    for (int iz = cmin[2]; iz <= cmax[2]; ++iz) {
+                        for (int iy = cmin[1]; iy <= cmax[1]; ++iy) {
+                            for (int ix = cmin[0]; ix <= cmax[0]; ++ix) {
+                                const uint32_t v = (static_cast<uint32_t>(iz) * dims[1] +
+                                                    static_cast<uint32_t>(iy)) * dims[0] + static_cast<uint32_t>(ix);
+                                cell_lists[v].push_back(p);
+                            }
+                        }
+                    }
+                }
+
+                for (uint32_t v = 0; v < nv; ++v) {
+                    for (uint32_t p : cell_lists[v]) {
+                        grid_patch_idx.push_back(p);
+                    }
+                    grid_voxel_ptr.push_back(static_cast<uint32_t>(grid_patch_idx.size()));
+                }
+            }
+
+            // Guarantee at least one dummy voxel so grid_voxel_ptr[v + 1] is always in-bounds.
+            if (grid_voxel_ptr.size() < 2u) {
+                grid_voxel_ptr.push_back(0u);
+            }
+        }
+
     }  // namespace
 
     GpuFlightField upload_flight_field(const VkContext& ctx, const Scene& scene, const Carrier& carrier,
@@ -687,11 +868,22 @@ namespace bolt::vk {
         }
 
         (void)scene;
+        std::vector<GpuCellGridDesc> grid_descs;
+        std::vector<uint32_t> grid_voxel_ptr;
+        std::vector<uint32_t> grid_patch_idx;
+        build_patch_grid(cell_ranges, patches, grid_descs, grid_voxel_ptr, grid_patch_idx);
+
         out.total_patches = static_cast<uint32_t>(patches.size());
+        out.total_grid_voxels = static_cast<uint32_t>(grid_voxel_ptr.size() - 1u);
+        out.total_grid_refs = static_cast<uint32_t>(grid_patch_idx.size());
         out.cell_ranges = ctx.create_device_buffer(cell_ranges, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         out.patches = ctx.create_device_buffer(patches, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         out.tri_field_irradiance = ctx.create_device_buffer(tri_field, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        out.vram_bytes = out.cell_ranges.size + out.patches.size + out.tri_field_irradiance.size;
+        out.grid_descs = ctx.create_device_buffer(grid_descs, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        out.grid_voxel_ptr = ctx.create_device_buffer(grid_voxel_ptr, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        out.grid_patch_idx = ctx.create_device_buffer(grid_patch_idx, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        out.grid_vram_bytes = out.grid_descs.size + out.grid_voxel_ptr.size + out.grid_patch_idx.size;
+        out.vram_bytes = out.cell_ranges.size + out.patches.size + out.tri_field_irradiance.size + out.grid_vram_bytes;
         return out;
     }
 
@@ -699,114 +891,189 @@ namespace bolt::vk {
         ctx.destroy_buffer(field.cell_ranges);
         ctx.destroy_buffer(field.patches);
         ctx.destroy_buffer(field.tri_field_irradiance);
+        ctx.destroy_buffer(field.grid_descs);
+        ctx.destroy_buffer(field.grid_voxel_ptr);
+        ctx.destroy_buffer(field.grid_patch_idx);
         field.total_patches = 0;
+        field.total_grid_voxels = 0;
+        field.total_grid_refs = 0;
+        field.grid_vram_bytes = 0;
         field.vram_bytes = 0;
     }
 
-    GpuReadResult read_flight_gpu(const VkContext& ctx, const GpuScene& scene, const GpuCamera& camera,
-                                  const GpuVisibilityBuffer& vis_buf, const GpuFlightField& field,
-                                  const GpuReadOptions& options) {
+    FlightReaderGpu::FlightReaderGpu(const VkContext& ctx) : ctx_(&ctx) {
+        stats_buf_ = ctx_->create_buffer(4 * sizeof(uint32_t),
+                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        indirect_buf_ = ctx_->create_buffer(4 * sizeof(uint32_t),
+                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        profiler_ = ctx_->create_profiler(3);
+
+        const std::vector<VkDescriptorSetLayoutBinding> main_bindings = make_flight_bindings();
+        std::vector<VkDescriptorSetLayoutBinding> prep_bindings(2);
+        prep_bindings[0].binding = 19;
+        prep_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        prep_bindings[0].descriptorCount = 1;
+        prep_bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        prep_bindings[1].binding = 24;
+        prep_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        prep_bindings[1].descriptorCount = 1;
+        prep_bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+        try {
+            pipe_diffuse_ = ctx_->create_compute_pipeline(
+                VkContext::shader_path("flight_diffuse.comp.spv"), main_bindings, sizeof(FlightPushConstants));
+            pipe_prepare_ = ctx_->create_compute_pipeline(
+                VkContext::shader_path("flight_prepare_indirect.comp.spv"), prep_bindings, 0);
+            pipe_wavefront_ = ctx_->create_compute_pipeline(
+                VkContext::shader_path("flight_wavefront.comp.spv"), main_bindings, sizeof(FlightPushConstants));
+            pipe_read_ = ctx_->create_compute_pipeline(
+                VkContext::shader_path("flight_read.comp.spv"), main_bindings, sizeof(FlightPushConstants));
+        } catch (...) {
+            destroy();
+            throw;
+        }
+
+        VkDescriptorBufferInfo stats_bi{stats_buf_.handle, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo ind_bi{indirect_buf_.handle, 0, VK_WHOLE_SIZE};
+        std::array<VkWriteDescriptorSet, 2> writes{};
+        for (int i = 0; i < 2; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = pipe_prepare_.desc_set;
+            writes[i].dstBinding = i == 0 ? 19u : 24u;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = i == 0 ? &stats_bi : &ind_bi;
+        }
+        vkUpdateDescriptorSets(ctx_->device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
+
+    FlightReaderGpu::~FlightReaderGpu() {
+        destroy();
+    }
+
+    void FlightReaderGpu::destroy() noexcept {
+        if (ctx_ == nullptr) return;
+        if (ctx_->device() != VK_NULL_HANDLE) {
+            vkDeviceWaitIdle(ctx_->device());
+        }
+        ctx_->destroy_compute_pipeline(pipe_diffuse_);
+        ctx_->destroy_compute_pipeline(pipe_prepare_);
+        ctx_->destroy_compute_pipeline(pipe_wavefront_);
+        ctx_->destroy_compute_pipeline(pipe_read_);
+        ctx_->destroy_buffer(out_rgb_buf_);
+        ctx_->destroy_buffer(queue_buf_);
+        ctx_->destroy_buffer(stats_buf_);
+        ctx_->destroy_buffer(indirect_buf_);
+        width_ = 0;
+        height_ = 0;
+        ctx_ = nullptr;
+    }
+
+    void FlightReaderGpu::ensure_buffers(uint32_t width, uint32_t height) {
+        if (width_ == width && height_ == height && out_rgb_buf_.handle != VK_NULL_HANDLE &&
+            queue_buf_.handle != VK_NULL_HANDLE) {
+            return;
+        }
+        vkDeviceWaitIdle(ctx_->device());
+        ctx_->destroy_buffer(out_rgb_buf_);
+        ctx_->destroy_buffer(queue_buf_);
+        const VkDeviceSize rgb_bytes = static_cast<VkDeviceSize>(width) * height * 3u * sizeof(float);
+        const VkDeviceSize queue_bytes = static_cast<VkDeviceSize>(std::max<uint32_t>(width * height, 1u)) * sizeof(uint32_t);
+        out_rgb_buf_ = ctx_->create_buffer(rgb_bytes,
+                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        queue_buf_ = ctx_->create_buffer(queue_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        width_ = width;
+        height_ = height;
+    }
+
+    GpuReadResult FlightReaderGpu::read(const GpuScene& scene, const GpuCamera& camera,
+                                       const GpuVisibilityBuffer& vis_buf, const GpuFlightField& field,
+                                       const GpuReadOptions& options) {
         if (vis_buf.width == 0 || vis_buf.height == 0 || !vis_buf.vis_image) {
-            throw std::runtime_error("read_flight_gpu: invalid visibility buffer");
+            throw std::runtime_error("FlightReaderGpu::read: invalid visibility buffer");
         }
         if (!scene.scene_tlas) {
-            throw std::runtime_error("read_flight_gpu: scene_tlas is not built");
+            throw std::runtime_error("FlightReaderGpu::read: scene_tlas is not built");
         }
 
         const uint32_t W = vis_buf.width;
         const uint32_t H = vis_buf.height;
         const VkDeviceSize rgb_bytes = static_cast<VkDeviceSize>(W) * H * 3u * sizeof(float);
+        ensure_buffers(W, H);
 
-        GpuBuffer out_rgb_buf = ctx.create_buffer(
-            rgb_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        auto update_main_descriptors = [&](VkDescriptorSet dst_set) {
+            VkWriteDescriptorSetAccelerationStructureKHR as_info{};
+            as_info.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
+            as_info.accelerationStructureCount = 1;
+            as_info.pAccelerationStructures = &scene.scene_tlas.handle;
 
-        // 2 x uint32_t atomic counters: [0] = shadow_rays, [1] = sharp_segments.
-        std::array<uint32_t, 4> zero_stats = {0u, 0u, 0u, 0u};
-        GpuBuffer stats_buf = ctx.create_device_buffer_from_data(
-            zero_stats.data(), sizeof(zero_stats),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            VkDescriptorImageInfo vis_img_info{};
+            vis_img_info.imageView = vis_buf.vis_image.view;
+            vis_img_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-        std::vector<VkDescriptorSetLayoutBinding> bindings;
-        bindings.reserve(20);
-        auto add_binding = [&](uint32_t idx, VkDescriptorType type) {
-            VkDescriptorSetLayoutBinding b{};
-            b.binding = idx;
-            b.descriptorType = type;
-            b.descriptorCount = 1;
-            b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-            bindings.push_back(b);
+            const std::array<const GpuBuffer*, 23> bufs = {
+                &scene.info_buf,              // 2
+                &scene.tri_meta,              // 3
+                &scene.materials,             // 4
+                &scene.textures,              // 5
+                &scene.texels,                // 6
+                &scene.srgb_lut,              // 7
+                &scene.rough_tables,          // 8
+                &scene.area_lights,           // 9
+                &scene.point_lamps,           // 10
+                &scene.spot_lamps,            // 11
+                &scene.directional_lamps,     // 12
+                &scene.sky_rgb,               // 13
+                &scene.cell_tri_offset,       // 14
+                &field.cell_ranges,           // 15
+                &field.patches,               // 16
+                &field.tri_field_irradiance,  // 17
+                &out_rgb_buf_,                // 18
+                &stats_buf_,                  // 19
+                &field.grid_descs,            // 20
+                &field.grid_voxel_ptr,        // 21
+                &field.grid_patch_idx,        // 22
+                &queue_buf_,                  // 23
+                &indirect_buf_,               // 24
+            };
+
+            std::array<VkDescriptorBufferInfo, 23> buf_infos{};
+            std::array<VkWriteDescriptorSet, 25> writes{};
+
+            writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[0].pNext = &as_info;
+            writes[0].dstSet = dst_set;
+            writes[0].dstBinding = 0;
+            writes[0].descriptorCount = 1;
+            writes[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+
+            writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[1].dstSet = dst_set;
+            writes[1].dstBinding = 1;
+            writes[1].descriptorCount = 1;
+            writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            writes[1].pImageInfo = &vis_img_info;
+
+            for (size_t i = 0; i < bufs.size(); ++i) {
+                buf_infos[i].buffer = bufs[i]->handle;
+                buf_infos[i].offset = 0;
+                buf_infos[i].range = VK_WHOLE_SIZE;
+
+                writes[2 + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[2 + i].dstSet = dst_set;
+                writes[2 + i].dstBinding = static_cast<uint32_t>(2 + i);
+                writes[2 + i].descriptorCount = 1;
+                writes[2 + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                writes[2 + i].pBufferInfo = &buf_infos[i];
+            }
+            vkUpdateDescriptorSets(ctx_->device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
         };
-        add_binding(0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
-        add_binding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);  // readonly uimage2D vis_img (RGBA32UI)
-        for (uint32_t b = 2; b <= 19; ++b) {
-            add_binding(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        }
-
-        ComputePipeline pipe = ctx.create_compute_pipeline(
-            VkContext::shader_path("flight_read.comp.spv"), bindings, sizeof(FlightPushConstants));
-
-        // Update descriptor set.
-        VkWriteDescriptorSetAccelerationStructureKHR as_info{};
-        as_info.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
-        as_info.accelerationStructureCount = 1;
-        as_info.pAccelerationStructures = &scene.scene_tlas.handle;
-
-        VkDescriptorImageInfo vis_img_info{};
-        vis_img_info.imageView = vis_buf.vis_image.view;
-        vis_img_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-        const std::array<const GpuBuffer*, 18> bufs = {
-            &scene.info_buf,             // 2
-            &scene.tri_meta,             // 3
-            &scene.materials,            // 4
-            &scene.textures,             // 5
-            &scene.texels,               // 6
-            &scene.srgb_lut,             // 7
-            &scene.rough_tables,         // 8
-            &scene.area_lights,          // 9
-            &scene.point_lamps,          // 10
-            &scene.spot_lamps,           // 11
-            &scene.directional_lamps,    // 12
-            &scene.sky_rgb,              // 13
-            &scene.cell_tri_offset,      // 14
-            &field.cell_ranges,          // 15
-            &field.patches,              // 16
-            &field.tri_field_irradiance, // 17
-            &out_rgb_buf,                // 18
-            &stats_buf,                  // 19
-        };
-
-        std::array<VkDescriptorBufferInfo, 18> buf_infos{};
-        std::array<VkWriteDescriptorSet, 20> writes{};
-
-        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[0].pNext = &as_info;
-        writes[0].dstSet = pipe.desc_set;
-        writes[0].dstBinding = 0;
-        writes[0].descriptorCount = 1;
-        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-
-        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[1].dstSet = pipe.desc_set;
-        writes[1].dstBinding = 1;
-        writes[1].descriptorCount = 1;
-        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        writes[1].pImageInfo = &vis_img_info;
-
-        for (size_t i = 0; i < bufs.size(); ++i) {
-            buf_infos[i].buffer = bufs[i]->handle;
-            buf_infos[i].offset = 0;
-            buf_infos[i].range = VK_WHOLE_SIZE;
-
-            writes[2 + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[2 + i].dstSet = pipe.desc_set;
-            writes[2 + i].dstBinding = static_cast<uint32_t>(2 + i);
-            writes[2 + i].descriptorCount = 1;
-            writes[2 + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[2 + i].pBufferInfo = &buf_infos[i];
-        }
-        vkUpdateDescriptorSets(ctx.device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
 
         FlightPushConstants pc{};
         pc.cam = camera;
@@ -819,36 +1086,86 @@ namespace bolt::vk {
         pc.stream_lo = static_cast<uint32_t>(options.stream & 0xFFFFFFFFull);
         pc.stream_hi = static_cast<uint32_t>((options.stream >> 32) & 0xFFFFFFFFull);
 
-        TimestampProfiler prof = ctx.create_profiler(4);
-        ctx.immediate_submit([&](VkCommandBuffer cmd) {
+        const bool use_wf = options.use_wavefront;
+        const ComputePipeline& pipe_pass1 = use_wf ? pipe_diffuse_ : pipe_read_;
+        update_main_descriptors(pipe_pass1.desc_set);
+        if (use_wf) {
+            update_main_descriptors(pipe_wavefront_.desc_set);
+        }
+
+        TimestampProfiler& prof = profiler_;
+        ctx_->immediate_submit([&](VkCommandBuffer cmd) {
             prof.reset(cmd);
-            const uint32_t s_flight = prof.begin(cmd, "flight_read", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &pipe.desc_set, 0,
-                                    nullptr);
-            vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            const uint32_t s_total = prof.begin(cmd, "flight_total", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+
+            vkCmdFillBuffer(cmd, stats_buf_.handle, 0, 4 * sizeof(uint32_t), 0u);
+            if (use_wf) {
+                vkCmdFillBuffer(cmd, indirect_buf_.handle, 0, 3 * sizeof(uint32_t), 0u);
+            }
+            cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+            const uint32_t s_pass1 = prof.begin(cmd, "diffuse", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_pass1.pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_pass1.layout, 0, 1,
+                                    &pipe_pass1.desc_set, 0, nullptr);
+            vkCmdPushConstants(cmd, pipe_pass1.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             vkCmdDispatch(cmd, (W + 7u) / 8u, (H + 7u) / 8u, 1u);
-            prof.end(cmd, s_flight, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            prof.end(cmd, s_pass1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+            if (use_wf) {
+                cmd_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+                const uint32_t s_wf = prof.begin(cmd, "wavefront", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_prepare_.pipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_prepare_.layout, 0, 1,
+                                        &pipe_prepare_.desc_set, 0, nullptr);
+                vkCmdDispatch(cmd, 1u, 1u, 1u);
+
+                cmd_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wavefront_.pipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wavefront_.layout, 0, 1,
+                                        &pipe_wavefront_.desc_set, 0, nullptr);
+                vkCmdPushConstants(cmd, pipe_wavefront_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdDispatchIndirect(cmd, indirect_buf_.handle, 0);
+                prof.end(cmd, s_wf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            }
+
+            cmd_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+            prof.end(cmd, s_total, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
         });
 
         const auto scopes = prof.resolve();
         GpuReadResult res{};
         res.width = W;
         res.height = H;
-        res.flight_gpu_ms = scopes.empty() ? 0.0 : scopes[0].milliseconds;
+        res.flight_gpu_ms = scopes.size() > 0 ? scopes[0].milliseconds : 0.0;
+        res.diffuse_gpu_ms = scopes.size() > 1 ? scopes[1].milliseconds : res.flight_gpu_ms;
+        res.wavefront_gpu_ms = (use_wf && scopes.size() > 2) ? scopes[2].milliseconds : 0.0;
         res.total_read_gpu_ms = res.flight_gpu_ms;
         res.rgb.resize(static_cast<size_t>(W) * H * 3u);
-        ctx.download_buffer(out_rgb_buf, res.rgb.data(), rgb_bytes);
+        ctx_->download_buffer(out_rgb_buf_, res.rgb.data(), rgb_bytes);
 
         std::array<uint32_t, 4> stats_out{};
-        ctx.download_buffer(stats_buf, stats_out.data(), sizeof(stats_out));
+        ctx_->download_buffer(stats_buf_, stats_out.data(), sizeof(stats_out));
         res.shadow_rays_traced = stats_out[0];
         res.sharp_segments_traced = stats_out[1];
-
-        ctx.destroy_compute_pipeline(pipe);
-        ctx.destroy_buffer(stats_buf);
-        ctx.destroy_buffer(out_rgb_buf);
+        res.wavefront_pixels = use_wf ? stats_out[2] : 0u;
         return res;
+    }
+
+    GpuReadResult read_flight_gpu(const VkContext& ctx, const GpuScene& scene, const GpuCamera& camera,
+                                  const GpuVisibilityBuffer& vis_buf, const GpuFlightField& field,
+                                  const GpuReadOptions& options) {
+        FlightReaderGpu reader(ctx);
+        return reader.read(scene, camera, vis_buf, field, options);
     }
 
 }  // namespace bolt::vk
