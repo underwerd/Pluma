@@ -41,7 +41,7 @@ namespace bolt::gaze {
         template <class T> class Touched {
         public:
             explicit Touched(int cells)
-                : places_(static_cast<std::size_t>(cells)), first_(static_cast<std::size_t>(cells)) {}
+                : places_(static_cast<std::size_t>(cells)), making_(static_cast<std::size_t>(cells)) {}
             const T* find(int c) const {
                 const auto k = static_cast<std::size_t>(c);
                 return c >= 0 && k < places_.size() ? places_[k].load(std::memory_order_acquire) : nullptr;
@@ -53,16 +53,20 @@ namespace bolt::gaze {
                     return *done;
                 }
                 const auto k = static_cast<std::size_t>(c);
-                std::call_once(first_.at(k), [&] {
-                    std::shared_ptr<const T> made = make();
-                    const T* kept = made.get();
-                    {
-                        const std::lock_guard<std::mutex> lock(keeping_);
-                        held_.push_back({c, std::move(made)});
-                    }
-                    places_[k].store(kept, std::memory_order_release);
-                });
-                return *find(c);
+                // Per-slot mutex instead of std::call_once: `make` may throw NotMade during World::in_parallel,
+                // and throwing across pthread_once deadlocks waiting/subsequent callers on glibc <= 2.31.
+                const std::lock_guard<std::mutex> slot_lock(making_.at(k));
+                if (const T* done = find(c)) {
+                    return *done;
+                }
+                std::shared_ptr<const T> made = make();
+                const T* kept = made.get();
+                {
+                    const std::lock_guard<std::mutex> lock(keeping_);
+                    held_.push_back({c, std::move(made)});
+                }
+                places_[k].store(kept, std::memory_order_release);
+                return *kept;
             }
             long count() const {
                 const std::lock_guard<std::mutex> lock(keeping_);
@@ -76,7 +80,7 @@ namespace bolt::gaze {
 
         private:
             std::vector<std::atomic<const T*>> places_;
-            std::vector<std::once_flag> first_;
+            std::vector<std::mutex> making_;
             std::vector<std::pair<int, std::shared_ptr<const T>>> held_;
             mutable std::mutex keeping_;
         };
