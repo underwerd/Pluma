@@ -118,3 +118,31 @@ if(EXISTS "${BOLT_ROOT}/src/vulkan/read_gpu.cpp" AND TARGET bolt_vulkan_scene AN
                               bolt_frontend_handmade_fp32 bolt_io_fp32)
     endif()
 endif()
+
+# ---- P2-W4: Unbiased Path Tracer Reference (NEE + MIS + Russian Roulette) ---------------------
+if(EXISTS "${BOLT_ROOT}/src/vulkan/pathtrace_gpu.cpp" AND TARGET bolt_vulkan_scene)
+    # Optimized SPIR-V (-O) keeps rayQuery loops inlined and avoids unoptimized local-memory bloat,
+    # cutting cold driver compile time from ~20s (-O0) to ~1.6s uncached (~3 ms cached).
+    set(BOLT_PT_OPT_SPV "${CMAKE_BINARY_DIR}/shaders/pathtrace_opt.spv")
+    add_custom_command(
+        OUTPUT "${BOLT_PT_OPT_SPV}"
+        COMMAND "${BOLT_GLSLC}" --target-env=vulkan1.3 -O -I "${BOLT_VK_SHADER_SRC_DIR}"
+                "${BOLT_ROOT}/shaders/vulkan/pathtrace.comp" -o "${BOLT_PT_OPT_SPV}"
+        COMMAND "${BOLT_SPIRV_VAL}" --target-env vulkan1.3 "${BOLT_PT_OPT_SPV}"
+        DEPENDS "${BOLT_ROOT}/shaders/vulkan/pathtrace.comp" ${BOLT_VK_GLSL_HEADERS}
+        COMMENT "Compiling & validating optimized pathtrace.comp SPIR-V (-O)"
+        VERBATIM
+    )
+    add_custom_target(bolt_vk_pathtrace_shader DEPENDS "${BOLT_PT_OPT_SPV}")
+
+    add_library(bolt_vulkan_pathtrace STATIC "${BOLT_ROOT}/src/vulkan/pathtrace_gpu.cpp")
+    bolt_vk_configure(bolt_vulkan_pathtrace)
+    target_link_libraries(bolt_vulkan_pathtrace PUBLIC bolt_vulkan_scene bolt_vulkan_core)
+    add_dependencies(bolt_vulkan_pathtrace bolt_vk_pathtrace_shader)
+    if(EXISTS "${BOLT_ROOT}/apps/vulkan/vk_pathtrace.cpp")
+        add_executable(vk_pathtrace "${BOLT_ROOT}/apps/vulkan/vk_pathtrace.cpp")
+        bolt_vk_configure(vk_pathtrace)
+        target_link_libraries(vk_pathtrace PRIVATE bolt_vulkan_pathtrace bolt_scene_fp32 bolt_io_fp32 bolt_core_fp32)
+        add_dependencies(vk_pathtrace bolt_vk_pathtrace_shader)
+    endif()
+endif()
