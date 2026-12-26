@@ -1,0 +1,75 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+// One row owns its ordered edge weights. Read only the previous sweep's
+// neighbouring moves, so reverse slots get the same sum of the two factors.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) buffer Work { uint words[]; };
+layout(push_constant) uniform Args {
+    uint rows, edges, iteration;
+    float moveLimit;
+} pc;
+
+// The best reciprocal candidate is a discrete decision. Native exp/log may
+// move a row across it. Reduce the arguments and round each scalar to float
+// before adding it to the row, in the same order as the host.
+const double LN2 = 0.69314718055994530942LF;
+
+float rowExp(float x) {
+    if (x == 0) return 1;
+    if (x < -104) return 0;
+    int n = int(round(double(x) / LN2));
+    double r = double(x) - n * LN2;
+    double p = 1.0LF;
+    [[unroll]] for (int k = 10; k > 0; --k) p = 1.0LF + r * p * (1.0LF / double(k));
+    return float(p * packDouble2x32(uvec2(0u, uint(n+1023) << 20)));
+}
+
+float rowLog(float x) {
+    if (x == 1) return 0;
+    // x >= 1 because the row is shifted by its maximum.
+    int n = int((floatBitsToUint(x) + 0x00400000u) >> 23) - 127;
+    double f = double(x) * packDouble2x32(uvec2(0u, uint(1023-n) << 20));
+    double t = (f - 1.0LF) / (f + 1.0LF), u = t * t;
+    double p = 0.0LF;
+    [[unroll]] for (int k = 15; k > 0; k -= 2) p = 1.0LF / double(k) + u * p;
+    return float(n * LN2 + (2.0LF * t) * p);
+}
+
+shared uint moving;
+void main() {
+    uint s = gl_GlobalInvocationID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint col = 4 * pc.rows;
+    uint edge = col + pc.edges;
+    uint old = edge + pc.edges + (pc.iteration & 1) * pc.rows;
+    uint next = edge + pc.edges + (1 - (pc.iteration & 1)) * pc.rows;
+    uint status = edge + pc.edges + 2 * pc.rows + pc.iteration;
+    if (tid == 0) moving = 0;
+    barrier();
+    if (s < pc.rows) {
+        uint start = words[4*s], end = words[4*s+1];
+        float target = uintBitsToFloat(words[4*s+2]);
+        float u = uintBitsToFloat(words[old+s]);
+        precise float sink = uintBitsToFloat(words[4*s+3]) + u;
+        words[4*s+3] = floatBitsToUint(sink);
+        float m = sink;
+        for (uint j = start; j < end; ++j) {
+            precise float x = uintBitsToFloat(words[edge+j]) + (u + uintBitsToFloat(words[old+words[col+j]]));
+            words[edge+j] = floatBitsToUint(x);
+            m = max(m, x);
+        }
+        float v = 0;
+        if (!isinf(target)) {
+            precise float sum = rowExp(sink - m);
+            for (uint j = start; j < end; ++j) sum += rowExp(uintBitsToFloat(words[edge+j]) - m);
+            precise float row = m + rowLog(sum);
+            v = 0.5 * (target - row);
+        }
+        words[next+s] = floatBitsToUint(v);
+        if (isnan(v) || isinf(v)) atomicOr(moving, 2);
+        if (abs(u) > pc.moveLimit && v != 0) atomicOr(moving, 1);
+    }
+    barrier();
+    if (tid == 0 && moving != 0) atomicOr(words[status], moving);
+}
