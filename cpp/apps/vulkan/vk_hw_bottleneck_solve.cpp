@@ -1,6 +1,7 @@
 // Inspect the exact uploaded sparse operator streams and time the production GPU solver.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -440,6 +441,83 @@ namespace {
     }
 
 
+    void structure(const Matrix& m, U columns) {
+        if (!m.nnz())
+            return;
+        struct Tile {
+            U h, w;
+            Count count = 0;
+            std::vector<U> last;
+        };
+        std::array<Tile, 4> tiles{{{4, 4}, {8, 8}, {16, 8}, {16, 16}}};
+        for (auto& t : tiles)
+            t.last.assign((columns + t.w - 1) / t.w, UINT32_MAX);
+        std::array<Count, 5> groups{};
+        std::vector<U> mask((columns + 3) / 4), touched;
+        std::vector<U> lengths(m.buckets.empty_rows, 0);
+        auto rows = m.rows;
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.begin < b.begin; });
+        Count unique = 0;
+        for (U i = 0; i < rows.size(); ++i) {
+            const Row r = rows[i];
+            const U row = m.id == 'F' ? i : r.target;  // Physical F row permutation, full H entry lattice.
+            lengths.push_back(r.end - r.begin);
+            for (U j = r.begin; j < r.end; ++j) {
+                const U c = m.col[j];
+                require(c < columns, "invalid tile column");
+                const auto v = m.weights.data() + Count(j) * m.width();
+                if (v[0] == 0 && (m.width() == 1 || (v[1] == 0 && v[2] == 0)))
+                    continue;
+                U& bits = mask[c / 4];
+                if (!bits)
+                    touched.push_back(c / 4);
+                bits |= 1u << (c % 4);
+                for (auto& t : tiles) {
+                    auto& last = t.last[c / t.w];
+                    if (last != row / t.h) {
+                        last = row / t.h;
+                        ++t.count;
+                    }
+                }
+            }
+            for (U q : touched) {
+                const int used = std::popcount(mask[q]);
+                ++groups[used];
+                unique += used;
+                mask[q] = 0;
+            }
+            touched.clear();
+        }
+        const Count occupied = std::accumulate(groups.begin(), groups.end(), Count{});
+        groups[0] = lengths.size() * mask.size() - occupied;
+        require(unique && unique <= m.nnz(), "bad tile occupancy");
+        std::cout << "tiles " << m.id << " unique=" << unique;
+        for (const auto& t : tiles)
+            std::cout << " t" << t.h << "x" << t.w << "=" << t.count << " d" << t.h << "x" << t.w << "="
+                      << 100.0L * unique / (t.count * t.h * t.w);
+        for (U i = 0; i <= 4; ++i)
+            std::cout << " q" << i << "=" << groups[i];
+        std::cout << '\n';
+        std::sort(lengths.begin(), lengths.end());
+        for (auto first : {size_t(0), size_t(m.buckets.empty_rows)}) {
+            const size_t n = lengths.size() - first;
+            long double sum2 = 0, gini = 0;
+            for (size_t j = 0; j < n; ++j) {
+                const long double v = lengths[first + j];
+                sum2 += v * v;
+                gini += (2.0L * j + 1 - n) * v;
+            }
+            const auto percentile = [&](U p) { return lengths[first + (p * n + 99) / 100 - 1]; };
+            std::cout << "length " << m.id << " n=" << n << " min=" << lengths[first] << " p50=" << percentile(50)
+                      << " p90=" << percentile(90) << " p99=" << percentile(99) << " max=" << lengths.back()
+                      << " gini=" << gini / n / m.nnz()
+                      << " cv=" << std::sqrt(std::max(0.0L, sum2 * n / m.nnz() / m.nnz() - 1)) << '\n';
+            if (!m.buckets.empty_rows)
+                break;
+        }
+    }
+
+
     void audit(const VkContext& ctx, const std::string& name, int n, int k) {
         std::cout << "scene " << name << " n=" << n << " K=" << k << std::endl;
         Upload single(ctx), half(ctx);
@@ -461,6 +539,8 @@ namespace {
         const auto packed = benchmark_real(solver, half, lamp, fp16);
         std::cout << "precision fp16 rel=" << relative(packed.u, ref.u) << std::endl;
         precision(solver, single, lamp, matrices, ref);
+        structure(matrices[0], single.t.entry_count);
+        structure(matrices[1], size);
     }
 }  // namespace
 
