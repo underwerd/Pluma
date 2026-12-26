@@ -56,7 +56,7 @@ void main() {
         base = tri_base_colour(t, m, uv);
         roughness = m.emitted_roughness.w;
         bool polished = (m.tex1.z & (MAT_FLAG_GLTF | MAT_FLAG_ROUGH_LAW)) != 0 &&
-                        roughness <= 0.30 && m.rho_metallic.w > 0.25;
+                        roughness <= 0.10 && m.rho_metallic.w > 0.25;
         // Raster visibility sees the front layer even where Flight looked
         // through a cutout. Its depth and normal cannot guide that background.
         bypass = (m.tex1.z & (MAT_FLAG_MIRROR | MAT_FLAG_SMOOTH_GLASS | MAT_FLAG_EMISSIVE)) != 0 ||
