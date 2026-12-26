@@ -1,0 +1,101 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#include "hybrid_restir_common.glsl"
+
+// Uniform area draws on a nearby strip can miss the small part subtending
+// almost all its solid angle. Sample the short coordinate as usual, then
+// importance sample along the remaining segment. The primitive of the
+// conditional solid-angle density is x / sqrt(h^2+x^2), up to a constant.
+// Return density relative to uniform area, with a defensive uniform mixture.
+float sample_triangle(Light l, vec3 p, inout vec2 uv) {
+    if (l.triangle < 0) {
+        uv = vec2(0);
+        return 1.0;
+    }
+    float a = dot(l.edge_u, l.edge_u), b = dot(l.edge_v, l.edge_v);
+    float len2 = max(a, b);
+    vec3 delta = p - l.origin;
+    if (dot(delta, delta) >= 2.25 * len2) {
+        if (uv.x + uv.y > 1.0) uv = 1.0 - uv;
+        return 1.0;
+    }
+    vec3 along = a >= b ? l.edge_u : l.edge_v;
+    vec3 across = a >= b ? l.edge_v : l.edge_u;
+    float width = sqrt(1.0 - uv.y);
+    float v = 1.0 - width;
+    vec3 d = delta - v * across;
+    float center = dot(d, along) / len2;
+    vec3 perp = d - center * along;
+    float h2 = max(dot(perp, perp) / len2, 1e-8);
+    vec2 ends = vec2(0, width) - center;
+    vec2 cdf = ends * inversesqrt(h2 + ends * ends);
+    float span = cdf.y - cdf.x;
+    float u = uv.x * width, density = 1.0;
+    if (span > 0.01) {
+        const float mix_p = 0.95;
+        if (uv.x < mix_p) {
+            float z = mix(cdf.x, cdf.y, uv.x / mix_p);
+            u = clamp(center + z * sqrt(h2 / max(1.0 - z*z, 1e-12)), 0.0, width);
+        } else {
+            u = width * ((uv.x - mix_p) / (1.0 - mix_p));
+        }
+        float inv = inversesqrt(h2 + (u - center) * (u - center));
+        density = (1.0 - mix_p) + mix_p * (width * h2 * inv * inv * inv / span);
+    }
+    uv = a >= b ? vec2(u, v) : vec2(v, u);
+    return density;
+}
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, pc.cam.dims.xy))) return;
+    uint i = index_of(pixel);
+    PackedHit h = camera_hit(pixel);
+    Reservoir r = empty_res(pc.candidates);
+    if (h.tri != BOLT_INVALID_ID) {
+        Surface s = surface_at(unpack_hit(h, pc.cam), pixel);
+        h.shading_normal = packSnorm4x8(vec4(s.n.diffuse, 0));
+        uint rng = stream(i, 0u);
+        uint tile = stream(index_of(gl_WorkGroupID.xy), 6u);
+        // An independent pilot estimates proximity to the emitting geometry.
+        // Keep independent strata for close-ups where a few pixels can carry
+        // most of the frame's energy. Neither branch changes the marginal PMF.
+        bool shared_strata = false;
+        if (pc.light_count > 32u) {
+            uint pilot = min(uint(random01(tile) * float(pc.light_count)), pc.light_count - 1u);
+            shared_strata = distance(s.p, lights[pilot].origin) > 0.10 * info.aabb_min_radius.w;
+        }
+        float sum = 0.0;
+        for (uint j = 0; j < r.M; ++j) {
+            // For large tables, share eight jittered sub-strata per tile. Each
+            // pixel independently selects a sub-stratum, alias and barycentrics.
+            // The marginal within each column stratum is still uniform.
+            float jitter = random01(rng);
+            if (shared_strata) jitter = 0.125 * (floor(8.0 * jitter) + random01(tile));
+            float u = (float(j) + jitter) / float(r.M);
+            uint col = min(uint(u * float(pc.light_count)), pc.light_count - 1u);
+            Alias a = aliases[col];
+            uint id = random01(rng) < a.threshold ? col : a.other;
+            Light l = lights[id];
+            vec2 b = random2(rng);
+            float density = sample_triangle(l, s.p, b);
+            float proxy;
+            float target = target_at(s, l, b, proxy);
+            float weight = target / (l.pmf * density);
+            sum += weight;
+            if (random01(rng) * sum < weight) {
+                r.uv = b;
+                r.light = id;
+                r.target = target;
+                r.balance = proxy;
+            }
+        }
+        if (r.target > 0.0) {
+            r.W = sum / (float(r.M) * r.target);
+            r.visible_W = r.W * visibility(s, lights[r.light], r.uv);
+        }
+    }
+    hits[i] = h;
+    initial[i] = r;
+}

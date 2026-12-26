@@ -1,0 +1,147 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#ifndef RESTIR_REFERENCE
+#include "hybrid_restir_common.glsl"
+
+vec3 estimate(Surface s, Reservoir r) {
+    if (r.W <= 0.0 || r.visible_W == 0.0) return vec3(0);
+    Light l = lights[r.light];
+    float w = r.visible_W;
+    if (w < 0.0) w = r.W * visibility(s, l, r.uv);
+    float b;
+    return w * contribution(s, l, r.uv, b);
+}
+
+vec3 shade(uvec2 pixel, uint i) {
+    Hit h = unpack_hit(hits[i], pc.cam);
+    if (h.tri == BOLT_INVALID_ID || pc.scale == 0.0) return vec3(0);
+    Surface s = surface_at(h, pixel);
+    vec3 local = estimate(s, initial[i]);
+    Reservoir r;
+    if (pc.spatial_passes == 2u) r = previous[i];
+    else if (pc.spatial_passes == 1u) r = spatial[i];
+    else if (pc.use_temporal != 0u) r = temporal[i];
+    else return local;
+    // Retain the already traced local estimate as a second unbiased observation.
+    // A fixed mixture is valid even when the two reservoirs are correlated.
+    return 0.5 * (local + estimate(s, r));
+}
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, pc.cam.dims.xy))) return;
+    uint i = index_of(pixel);
+    vec3 rgb = pc.scale * shade(pixel, i);
+    direct_rgb[3u * i] = rgb.r;
+    direct_rgb[3u * i + 1u] = rgb.g;
+    direct_rgb[3u * i + 2u] = rgb.b;
+}
+
+#else
+// Checker-only SPIR-V. Independent keyed RNG, uniform emitter stratification,
+// sqrt-area map, original GpuScene arrays and Flight material/visibility helpers.
+// Flight push layout. g = samples, flags = 0 NEE, 1 explicit Flight, 2 Flight at the surface.
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#define BOLT_FLIGHT_NEED_TRACE
+#include "flight_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+vec3 reference(uvec2 pixel, uint i) {
+    uint areas = info.counts0.w, points = info.counts1.x, spots = info.counts1.y;
+    uint count = areas + points + spots;
+    uvec4 v = imageLoad(vis_img, ivec2(pixel));
+    if (count == 0u || v.y >= info.counts0.x) return vec3(0);
+    uint64_t path = bolt_key_path(uint64_t(pc.stream_lo), uint64_t(i));
+    uint64_t event = bolt_key_event(path, 1UL);
+    vec3 wo = -bolt_camera_ray_dir(pc.cam, pixel.x, pixel.y, 0.5, 0.5);
+    vec2 bary = uintBitsToFloat(v.zw);
+    uint tri = v.y;
+    GpuTriangleMeta t = tris[tri];
+    GpuMaterial mat = mats[t.ids0.x];
+    vec3 b = vec3(1.0 - bary.x - bary.y, bary);
+    vec2 uv = tri_uv_at(t, b);
+    if (tri_coverage(mat, uv) == 0.0) {
+        uint draws = 0u;
+        float z = dot(-wo, pc.cam.forward_tany.xyz);
+        RayHit h = trace_closest(pc.cam.eye_tanx.xyz, -wo, pc.cam.right_znear.w / z, pc.cam.up_zfar.w / z,
+                                 int(tri), -1, event, draws);
+        if (!h.hit) return vec3(0);
+        tri = h.tri_id;
+        t = tris[tri];
+        mat = mats[t.ids0.x];
+        b = vec3(1.0 - h.bary.x - h.bary.y, h.bary);
+        uv = tri_uv_at(t, b);
+    }
+    bool back = dot(wo, t.geo_n_v1.xyz) < 0.0;
+    if (back && (t.ids0.z & TRI_FLAG_TWO_SIDED) == 0) return vec3(0);
+    if ((mat.tex1.z & (MAT_FLAG_MIRROR | MAT_FLAG_SMOOTH_GLASS)) != 0) return vec3(0);
+    vec3 ng = back ? -t.geo_n_v1.xyz : t.geo_n_v1.xyz;
+    vec3 pos = b.x * t.p0_u0.xyz + b.y * t.p1_v0.xyz + b.z * t.p2_u1.xyz;
+    vec3 base = tri_base_colour(t, mat, uv);
+    BoltShadingNormals sn = tri_shading_normals(t, mat, ng, b, uv, wo);
+    bool flight = pc.flags != 0u;
+    // Keep the same Arvo samples and transmittance code in both all-light runs.
+    // Changing the launch point also changes the distance to the sampled endpoint.
+    vec3 origin = pc.flags == 1u ? pos + max(1e-5, 1e-4 * info.aabb_min_radius.w) * ng : pos;
+    uint samples = flight ? count : pc.g;
+    vec3 sum = vec3(0);
+    for (uint j = 0; j < samples; ++j) {
+        uint64_t key = bolt_key_event(event, uint64_t(500u + (flight ? 16u * j : j)));
+        float pick = (float(j) + bolt_key_number(key, PURPOSE_EMITTER)) / float(samples);
+        uint k = flight ? j : min(uint(pick * float(count)), count - 1u);
+        int target = -1;
+        vec3 wi, incident;
+        float dist;
+        if (k < areas) {
+            GpuAreaLight a = area_lights[k];
+            target = a.ids.x;
+            GpuTriangleMeta e = tris[target];
+            vec3 p0 = e.p0_u0.xyz, p1 = e.p1_v0.xyz, p2 = e.p2_u1.xyz;
+            bool two = (e.ids0.z & TRI_FLAG_TWO_SIDED) != 0;
+            vec2 u = vec2(bolt_key_number(key, PURPOSE_EMITTER_U), bolt_key_number(key, PURPOSE_EMITTER_V));
+            float factor;
+            if (flight) {
+                // Flight Arvo NEE with explicit_all forced for every count, one sample per triangle.
+                if (max(dot(ng, p0 - pos), max(dot(ng, p1 - pos), dot(ng, p2 - pos))) <= 0.0) continue;
+                bool front = dot(cross(p1 - p0, p2 - p0), pos - p0) > 0.0;
+                if (!front && !two) continue;
+                vec3 point;
+                if (!triangle_point_seen(p0, front ? p1 : p2, front ? p2 : p1, pos, u, point, factor, wi)) continue;
+                dist = length(point - origin);
+            } else {
+                float r = sqrt(u.x);
+                vec3 delta = (1.0 - r) * p0 + r * mix(p1, p2, u.y) - pos;
+                dist = length(delta);
+                if (dist <= 0.0) continue;
+                wi = delta / dist;
+                float c = -dot(e.geo_n_v1.xyz, wi);
+                factor = (two ? abs(c) : max(0.0, c)) * a.metrics.x / (dist * dist);
+            }
+            if (factor <= 0.0) continue;
+            incident = factor * mats[e.ids0.x].emitted_roughness.rgb;
+        } else {
+            BoltLampDraw ld;
+            if (k < areas + points) ld = bolt_eval_point_lamp(point_lamps[k - areas], pos);
+            else ld = bolt_eval_spot_lamp(spot_lamps[k - areas - points], pos);
+            wi = ld.direction;
+            dist = ld.distance;
+            incident = ld.value;
+        }
+        float c = dot(sn.diffuse, wi);
+        if (c <= 0.0 || dot(ng, wi) <= 0.0 || bolt_max3(incident) <= 0.0) continue;
+        vec3 f = eval_surface_brdf(mat, base, uv, ng, sn, wo, wi);
+        if (bolt_max3(f) <= 0.0) continue;
+        float tr = shadow_transmittance(origin, wi, dist, int(tri), t.ids1.y, target);
+        sum += f * incident * (tr * c);
+    }
+    return sum * (float(count) / float(samples));
+}
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(p, pc.cam.dims.xy))) return;
+    uint i = p.y * pc.cam.dims.x + p.x;
+    write_out_rgb(i, reference(p, i));
+}
+#endif
