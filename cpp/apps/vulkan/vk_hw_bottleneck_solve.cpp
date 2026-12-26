@@ -670,6 +670,122 @@ namespace {
     }
 
 
+    struct Misses {
+        std::array<Count, 8> fills{};
+        Count evicted = 0, requests = 0;
+        Count total() const { return std::accumulate(fills.begin(), fills.end(), Count{}); }
+        double hit() const { return 100.0L * (requests - total()) / requests; }
+        void add(const Misses& other) {
+            for (size_t i = 0; i < fills.size(); ++i)
+                fills[i] += other.fills[i];
+            evicted += other.evicted;
+            requests += other.requests;
+        }
+    };
+
+    struct CacheLine {
+        U tag = UINT32_MAX, valid = 0, dirty = 0;
+        bool operator==(const CacheLine&) const = default;
+    };
+
+    // A sector miss allocates one 32 B sector, including write misses. LRU replacement
+    // operates on the parent 128 B line. Only dirty sectors are written back on eviction.
+    using Set = std::array<CacheLine, 16>;
+    struct L2 {
+        std::vector<Set> sets;
+        explicit L2(U mib) : sets(mib * 512) {}
+        void access(U sector, U kind, bool write, Misses& stats) {
+            ++stats.requests;
+            const U tag = sector >> 2, bit = 1u << (sector & 3);
+            Set& set = sets[tag % sets.size()];
+            U i = 0;
+            while (i < set.size() && set[i].tag != tag)
+                ++i;
+            CacheLine line;
+            if (i == set.size()) {
+                stats.evicted += std::popcount(set.back().dirty);
+                --i;
+                line.tag = tag;
+            } else
+                line = set[i];
+            if (!(line.valid & bit)) {
+                line.valid |= bit;
+                ++stats.fills[kind];
+            }
+            if (write)
+                line.dirty |= bit;
+            for (; i > 0; --i)
+                set[i] = set[i - 1];
+            set.front() = line;
+        }
+        Misses round(const Trace& t, U phase) {
+            Misses stats;
+            const U stride = (t.dst - t.src) & address_mask;
+            std::array<U, 8> offset{};
+            if (phase & 1) {
+                offset[Source] = stride;
+                offset[Dest] = 0u - stride;
+            }
+            offset[Partial] = phase * t.groups;
+            for (U event : t.sectors) {
+                const U kind = (event >> kind_shift) & 7;
+                access((event & address_mask) + offset[kind], kind, (event & store) != 0, stats);
+            }
+            if (phase == 3)
+                for (U i = 0; i < 4 * t.groups; ++i)
+                    access((t.partial & address_mask) + i, Partial, false, stats);
+            return stats;
+        }
+    };
+
+    struct Replay {
+        std::array<Misses, 8> rounds;
+        bool periodic = false;
+        void run(const Trace& trace, U mib) {
+            L2 cache(mib);
+            for (U r = 0; r < 4; ++r)
+                rounds[r] = cache.round(trace, r);
+            const auto snapshot = cache.sets;
+            for (U r = 0; r < 4; ++r)
+                rounds[4 + r] = cache.round(trace, r);
+            periodic = snapshot == cache.sets;
+        }
+        void report(U bits, U mib) const {
+            require(periodic, "LRU state did not repeat at phase boundary");
+            Misses all, steady;
+            std::cout << "cache " << bits << " cap=" << mib << " hits=";
+            for (U r = 0; r < 24; ++r) {
+                const auto& round = rounds[r < 4 ? r : 4 + r % 4];
+                all.add(round);
+                if (r >= 4)
+                    steady.add(round);
+                std::cout << (r ? "," : "") << round.hit();
+            }
+            const auto& f = steady.fills;
+            std::cout << " all=" << all.hit() << " steady=" << steady.hit() << " refs=" << steady.requests
+                      << " misses=" << steady.total() << " weight=" << f[Weight] << " index=" << f[Index]
+                      << " header=" << f[Header] << " wb=" << steady.evicted
+                      << " dram=" << 32.0L * (steady.total() + steady.evicted) / 20 << std::endl;
+        }
+    };
+
+    void sensitivity(const Trace& trace, bool half) {
+        std::vector<U> capacities{6, 16, 32, 64, 128, 256};
+        while (Count(capacities.back()) * 32768 < trace.next)
+            capacities.push_back(capacities.back() * 2);
+        std::vector<Replay> sims(capacities.size());
+#pragma omp parallel for schedule(dynamic) num_threads(6)
+        for (int i = 0; i < int(sims.size()); ++i)
+            sims[i].run(trace, capacities[i]);
+        for (size_t i = 0; i < sims.size(); ++i) {
+            sims[i].report(half ? 16 : 32, capacities[i]);
+            if (Count(capacities[i]) * 32768 >= trace.next)
+                for (U r = 4; r < 8; ++r)
+                    require(!sims[i].rounds[r].total(), "miss despite full residency");
+        }
+    }
+
+
     void audit(const VkContext& ctx, const std::string& name, int n, int k) {
         std::cout << "scene " << name << " n=" << n << " K=" << k << std::endl;
         Upload single(ctx), half(ctx);
@@ -694,7 +810,7 @@ namespace {
         structure(matrices[0], single.t.entry_count);
         structure(matrices[1], size);
         for (bool is_half : {true, false})
-            trace_round(matrices, size, is_half);
+            sensitivity(trace_round(matrices, size, is_half), is_half);
     }
 }  // namespace
 
