@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -89,7 +90,7 @@ namespace bolt::vk {
             return pc;
         }
 
-        std::vector<float> build_power_cdf(const VkContext& ctx, const GpuScene& scene) {
+        std::vector<float> build_power_cdf(const VkContext& ctx, const GpuScene& scene, bool refresh = false) {
             const uint32_t na = scene.info.area_light_count;
             if (na == 0) {
                 return std::vector<float>{0.0f, 0.0f, 0.0f, 0.0f};
@@ -97,10 +98,24 @@ namespace bolt::vk {
             std::vector<GpuAreaLight> lights(na);
             ctx.download_buffer(scene.area_lights, lights.data(), static_cast<VkDeviceSize>(na * sizeof(GpuAreaLight)));
 
+            // Preserve the reference renderer's precomputed distribution on initial upload.
+            // Interactive relighting changes the emission without rebuilding the area table.
+            const uint32_t nm = refresh ? scene.info.material_count : 0u;
+            std::vector<GpuMaterial> mats(nm);
+            if (nm > 0) {
+                ctx.download_buffer(scene.materials, mats.data(), static_cast<VkDeviceSize>(nm * sizeof(GpuMaterial)));
+            }
+
             std::vector<double> weights(na, 0.0);
             double total = 0.0;
             for (uint32_t i = 0; i < na; ++i) {
-                const double p = static_cast<double>(lights[i].power);
+                double p = static_cast<double>(lights[i].power);
+                if (lights[i].material >= 0 && static_cast<uint32_t>(lights[i].material) < nm) {
+                    const auto& em = mats[static_cast<uint32_t>(lights[i].material)].emitted;
+                    const double live_e = static_cast<double>(em[0]) + static_cast<double>(em[1]) +
+                                          static_cast<double>(em[2]);
+                    p = static_cast<double>(lights[i].area) * live_e;
+                }
                 weights[i] = p > 0.0 && std::isfinite(p) ? p : 0.0;
                 total += weights[i];
             }
@@ -305,6 +320,9 @@ namespace bolt::vk {
     }
 
     void PathtraceGpu::clear_accum() {
+        // Offline rendering shares the SSBO, so it also invalidates the progressive stream.
+        progressive_spp_ = 0;
+        prog_width_ = prog_height_ = 0;
         if (accum_buf_.handle == VK_NULL_HANDLE) return;
         ctx_->immediate_submit([&](VkCommandBuffer cmd) {
             vkCmdFillBuffer(cmd, accum_buf_.handle, 0, VK_WHOLE_SIZE, 0);
@@ -537,6 +555,55 @@ namespace bolt::vk {
             }
         }
         return finish_result(w, h, spp_done, total_ms, st);
+    }
+
+    void PathtraceGpu::ensure_resolution(uint32_t width, uint32_t height) {
+        const uint64_t pixels = uint64_t(width) * height;
+        if (!pixels || pixels > std::numeric_limits<uint32_t>::max())
+            throw std::invalid_argument("PathtraceGpu: invalid progressive image size");
+        if (width == prog_width_ && height == prog_height_)
+            return;
+        ensure_accum_capacity(static_cast<uint32_t>(pixels));
+        clear_accum();
+        prog_width_ = width;
+        prog_height_ = height;
+    }
+
+    void PathtraceGpu::refresh_light_cdfs() {
+        progressive_spp_ = 0;
+        prog_width_ = prog_height_ = 0;
+        std::vector<float> power_cdf = build_power_cdf(*ctx_, *scene_, true);
+        ctx_->upload_buffer(area_power_cdf_buf_, power_cdf.data(),
+                            static_cast<VkDeviceSize>(power_cdf.size() * sizeof(float)));
+        std::vector<float> sky_cdf = build_sky_cdf(*ctx_, *scene_);
+        ctx_->upload_buffer(sky_cdf_buf_, sky_cdf.data(),
+                            static_cast<VkDeviceSize>(sky_cdf.size() * sizeof(float)));
+        ctx_->immediate_submit([](VkCommandBuffer cmd) {
+            cmd_mem_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        });
+    }
+
+    ProgressiveTraceStep PathtraceGpu::step_progressive(const GpuCamera& camera, uint32_t batch_spp,
+                                                        bool reset_accum, const PathTraceOptions& options) {
+        const uint32_t w = camera.width, h = camera.height;
+        batch_spp = std::clamp(batch_spp, 1u, safe_batch_spp_cap(*scene_, w, h, options));
+        if (reset_accum || progressive_spp_ + batch_spp > std::numeric_limits<uint32_t>::max())
+            prog_width_ = 0;
+        ensure_resolution(w, h);
+        BatchGroupResult gr = submit_group(camera, options, {{static_cast<uint32_t>(progressive_spp_), batch_spp}});
+        progressive_spp_ += batch_spp;
+
+        ProgressiveTraceStep step{};
+        step.spp_completed = progressive_spp_;
+        step.batch_gpu_ms = gr.batch_ms.empty() ? 0.0 : gr.batch_ms[0];
+        if (!gr.batch_counters.empty()) {
+            step.primary_rays = gr.batch_counters[0][0];
+            step.bounce_rays = gr.batch_counters[0][1];
+            step.shadow_rays = gr.batch_counters[0][2];
+            step.shader_nan_samples = gr.batch_counters[0][3];
+        }
+        return step;
     }
 
 }  // namespace bolt::vk

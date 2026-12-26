@@ -51,6 +51,15 @@ namespace bolt::vk {
         PathTraceStats stats{};
     };
 
+    struct ProgressiveTraceStep {
+        uint64_t spp_completed = 0;
+        double batch_gpu_ms = 0.0;
+        uint64_t primary_rays = 0;
+        uint64_t bounce_rays = 0;
+        uint64_t shadow_rays = 0;
+        uint64_t shader_nan_samples = 0;
+    };
+
     // Reusable GPU path tracer bound to an uploaded GpuScene (Scene-TLAS, materials, bindless
     // textures, rough tables, lamps, sky). The caller retains ownership of VkContext and GpuScene,
     // which must outlive this object.
@@ -70,6 +79,18 @@ namespace bolt::vk {
         // Every completed batch contributes whole samples, so the mean image is unbiased at spp_completed.
         PathTraceResult render_time_budget(const GpuCamera& camera, double time_budget_ms, uint32_t batch_spp,
                                            uint32_t max_spp = 0, const PathTraceOptions& options = {});
+
+        // Interactive GPU-resident progressive accumulation: ensures accumulation buffer capacity,
+        // optionally clears accumulation on camera/light/scene cuts, and appends batch_spp samples
+        // without image readback. Divide accum_buffer() by progressive_spp() on GPU to display.
+        void ensure_resolution(uint32_t width, uint32_t height);
+        // Call after changes to emissive material or environment distributions.
+        // Uses the same-sized scene tables and starts a fresh accumulation.
+        void refresh_light_cdfs();
+        ProgressiveTraceStep step_progressive(const GpuCamera& camera, uint32_t batch_spp, bool reset_accum,
+                                              const PathTraceOptions& options = {});
+        const GpuBuffer& accum_buffer() const { return accum_buf_; }
+        uint64_t progressive_spp() const { return progressive_spp_; }
 
         double pipeline_compile_ms() const;
 
@@ -99,6 +120,9 @@ namespace bolt::vk {
         TimestampProfiler profiler_{};
 
         uint32_t accum_pixels_ = 0;
+        uint32_t prog_width_ = 0;
+        uint32_t prog_height_ = 0;
+        uint64_t progressive_spp_ = 0;
         double pipeline_compile_ms_ = 0.0;
     };
 
