@@ -97,6 +97,8 @@ namespace bolt::gaze {
         bool operator==(const CellCut&) const = default;
     };
 
+    struct Hooks;
+
     // The counts and the two prices a program gives; none has a default elsewhere.
     struct GazeCounts {
         // The price of asking a face, in beams, where it starts (section 4), and what may be held in the end
@@ -142,6 +144,7 @@ namespace bolt::gaze {
         int unfound_directions = 0;
         // The key of every keyed number of the frame.
         std::uint64_t stream = 0;
+        const Hooks* hooks = nullptr;  // borrowed for the duration of the solve
     };
 
 }  // namespace bolt::gaze
