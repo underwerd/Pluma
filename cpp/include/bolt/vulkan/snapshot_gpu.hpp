@@ -70,4 +70,22 @@ namespace bolt::vk {
     void save_snapshot(const std::filesystem::path& path, const FrameSnapshot& snapshot);
     FrameSnapshot load_snapshot(const std::filesystem::path& path);
 
+    // The destination owns every successfully allocated resource, including during partial upload.
+    struct SnapshotGpu {
+        explicit SnapshotGpu(const VkContext& context) : ctx(context) {}
+        ~SnapshotGpu();
+        SnapshotGpu(const SnapshotGpu&) = delete;
+        SnapshotGpu& operator=(const SnapshotGpu&) = delete;
+
+        const VkContext& ctx;
+        GpuScene scene;
+        GpuCellAssetTable assets;
+        GpuTransportLinks links;
+        GpuFlightField field;
+        GpuUnfoundCaustics caustics;
+    };
+
+    enum class SnapshotStage { All, Transport, Solve, Read };
+    void upload_snapshot(SnapshotGpu& gpu, const FrameSnapshot& s, SnapshotStage stage, bool fp16);
+
 }  // namespace bolt::vk

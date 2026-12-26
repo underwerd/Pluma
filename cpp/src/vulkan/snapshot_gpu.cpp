@@ -528,4 +528,306 @@ namespace bolt::vk {
         validate(s);
         return s;
     }
+
+    namespace {
+        constexpr auto as_input = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+        constexpr auto as_build = VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        constexpr auto as_read = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        constexpr auto as_write = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+
+        struct TempBuffer {
+            const VkContext& ctx;
+            GpuBuffer buf;
+            ~TempBuffer() { ctx.destroy_buffer(buf); }
+        };
+
+        void barrier(VkCommandBuffer cmd, VkPipelineStageFlags from, VkAccessFlags writes, VkPipelineStageFlags to,
+                     VkAccessFlags reads) {
+            VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            b.srcAccessMask = writes;
+            b.dstAccessMask = reads;
+            vkCmdPipelineBarrier(cmd, from, to, 0, 1, &b, 0, nullptr, 0, nullptr);
+        }
+
+        // One staging allocation and submission for all static scene, field and solver tables.
+        class Upload {
+            struct Copy {
+                VkBuffer dst;
+                const void* data;
+                VkDeviceSize size, offset;
+            };
+            const VkContext& ctx;
+            VkDeviceSize bytes = 0;
+            std::vector<Copy> copies;
+            VkPhysicalDeviceLimits limits{};
+
+        public:
+            explicit Upload(const VkContext& c) : ctx(c) {
+                VkPhysicalDeviceProperties p;
+                vkGetPhysicalDeviceProperties(ctx.physical_device(), &p);
+                limits = p.limits;
+            }
+
+            template <class T>
+            void add(GpuBuffer& dst, const std::vector<T>& v, uint64_t& total, VkBufferUsageFlags extra = 0) {
+                add(dst, v.data(), v.size() * sizeof(T), total, extra);
+            }
+            void add(GpuBuffer& dst, const void* data, VkDeviceSize size, uint64_t& total, VkBufferUsageFlags extra) {
+                require(size <= limits.maxStorageBufferRange && size % 4 == 0, "unsupported SSBO size");
+                auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                             VK_BUFFER_USAGE_TRANSFER_DST_BIT | extra;
+                dst = ctx.create_buffer(size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, extra & as_input);
+                total += dst.size;
+                if (size) {
+                    copies.push_back({dst.handle, data, size, bytes});
+                    bytes += (size + 15) & ~VkDeviceSize(15);
+                }
+            }
+            void submit() const {
+                TempBuffer staging{
+                    ctx, ctx.create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+                for (const auto& c : copies)
+                    std::memcpy(static_cast<char*>(staging.buf.mapped) + c.offset, c.data, c.size);
+                ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                    for (const auto& c : copies) {
+                        VkBufferCopy region{c.offset, 0, c.size};
+                        vkCmdCopyBuffer(cmd, staging.buf.handle, c.dst, 1, &region);
+                    }
+                    barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
+                });
+            }
+        };
+
+        // Create device-specific AS objects from the ordered, unindexed float4 vertex streams.
+        // Both trees use one instance per nonempty cell and the original cell ID as the custom index.
+        void build_trees(const VkContext& ctx, GpuScene& g, const std::vector<int>& region_offsets) {
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR props{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+            VkPhysicalDeviceProperties2 dev{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            dev.pNext = &props;
+            vkGetPhysicalDeviceProperties2(ctx.physical_device(), &dev);
+            const VkDeviceSize mask = props.minAccelerationStructureScratchOffsetAlignment - 1u;
+            VkDeviceSize bytes = 0;
+            struct Request {
+                VkAccelerationStructureGeometryKHR geom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+                VkAccelerationStructureBuildGeometryInfoKHR build{
+                    VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+                VkAccelerationStructureBuildRangeInfoKHR range{};
+            };
+            std::vector<Request> bottom, top;
+            auto prepare = [&](Request& r, AccelerationStructure& as, uint32_t count,
+                               VkAccelerationStructureTypeKHR type) {
+                r.range.primitiveCount = count;
+                auto& b = r.build;
+                b.type = type;
+                b.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+                b.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+                b.geometryCount = 1;
+                b.pGeometries = &r.geom;
+                VkAccelerationStructureBuildSizesInfoKHR sizes{
+                    VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+                ctx.pfn_get_as_build_sizes(ctx.device(), VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &b, &count,
+                                           &sizes);
+                as.buffer = ctx.create_buffer(sizes.accelerationStructureSize,
+                                              VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
+                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+                g.total_vram_bytes += as.buffer.size;
+                VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+                ci.buffer = as.buffer.handle;
+                ci.size = sizes.accelerationStructureSize;
+                ci.type = type;
+                BOLT_VK_CHECK(ctx.pfn_create_as(ctx.device(), &ci, nullptr, &as.handle));
+                VkAccelerationStructureDeviceAddressInfoKHR ai{
+                    VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+                ai.accelerationStructure = as.handle;
+                as.address = ctx.pfn_get_as_device_address(ctx.device(), &ai);
+                b.dstAccelerationStructure = as.handle;
+                b.scratchData.deviceAddress = bytes;
+                bytes += (sizes.buildScratchSize + mask) & ~mask;
+            };
+            auto tree = [&](const GpuBuffer& vertices, const std::vector<int>& starts, bool opaque,
+                            std::vector<AccelerationStructure>& blases, GpuBuffer& instances,
+                            AccelerationStructure& tlas) {
+                blases.resize(g.info.cell_count);
+                std::vector<VkAccelerationStructureInstanceKHR> host;
+                for (uint32_t i = 0; i < g.info.cell_count; ++i) {
+                    const uint32_t n = starts[i + 1] - starts[i];
+                    if (!n)
+                        continue;
+                    auto& r = bottom.emplace_back();
+                    r.geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+                    if (opaque)
+                        r.geom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+                    auto& tri = r.geom.geometry.triangles;
+                    tri = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR};
+                    tri.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+                    tri.vertexData.deviceAddress = vertices.address + 48ull * starts[i];
+                    tri.vertexStride = 16;
+                    tri.maxVertex = 3u * n - 1u;
+                    tri.indexType = VK_INDEX_TYPE_NONE_KHR;
+                    prepare(r, blases[i], n, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
+                    VkAccelerationStructureInstanceKHR instance{};
+                    auto& transform = instance.transform.matrix;
+                    transform[0][0] = transform[1][1] = transform[2][2] = 1;
+                    instance.instanceCustomIndex = i;
+                    instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+                    instance.mask = 0xffu;
+                    instance.accelerationStructureReference = blases[i].address;
+                    host.push_back(instance);
+                }
+                require(!host.empty(), "empty acceleration structure");
+                instances = ctx.create_device_buffer(host, as_input, true);
+                g.total_vram_bytes += instances.size;
+                auto& r = top.emplace_back();
+                r.geom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+                r.geom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+                r.geom.geometry.instances = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
+                r.geom.geometry.instances.data.deviceAddress = instances.address;
+                prepare(r, tlas, host.size(), VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
+            };
+            tree(g.tri_vertices, g.host_cell_tri_offset, false, g.scene_blases, g.scene_instances, g.scene_tlas);
+            tree(g.region_vertices, region_offsets, true, g.region_blases, g.region_instances, g.region_tlas);
+            TempBuffer scratch{ctx, ctx.create_buffer(bytes + mask, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true)};
+            auto timer = ctx.create_profiler(2);
+            ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                timer.reset(cmd);
+                auto build = [&](std::vector<Request>& requests, const char* label) {
+                    const auto id = timer.begin(cmd, label);
+                    for (auto& r : requests) {
+                        // The vectors can relocate while collecting requests.
+                        r.build.pGeometries = &r.geom;
+                        r.build.scratchData.deviceAddress += (scratch.buf.address + mask) & ~mask;
+                        const auto* range = &r.range;
+                        ctx.pfn_cmd_build_as(cmd, 1, &r.build, &range);
+                    }
+                    timer.end(cmd, id);
+                };
+                barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, as_build,
+                        VK_ACCESS_SHADER_READ_BIT | as_read);
+                build(bottom, "blas");
+                barrier(cmd, as_build, as_write, as_build, as_read | as_write);
+                build(top, "tlas");
+                barrier(cmd, as_build, as_write, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        as_read | VK_ACCESS_SHADER_READ_BIT);
+            });
+            const auto times = timer.resolve();
+            g.blas_build_ms = times.at(0).milliseconds;
+            g.tlas_build_ms = times.at(1).milliseconds;
+        }
+
+        // Optional precision override on an fp32 file. Match the solver's clamped ties-to-even conversion.
+        uint32_t half(uint32_t x) {
+            const uint32_t sign = (x >> 16) & 0x8000u;
+            x &= 0x7fffffffu;
+            if (x > 0x7f800000u)
+                return 0;
+            if (x >= 0x477fe000u)
+                return sign | 0x7bffu;
+            if (x <= 0x33000000u)
+                return sign;
+            const uint32_t shift = x < 0x38800000u ? 126u - (x >> 23) : 13u;
+            const uint32_t value = x < 0x38800000u ? ((x & 0x7fffffu) | 0x800000u) : (x - 0x38000000u);
+            return sign | ((value + ((1u << (shift - 1)) - 1u) + ((value >> shift) & 1u)) >> shift);
+        }
+    }  // namespace
+
+    SnapshotGpu::~SnapshotGpu() {
+        destroy_unfound_caustics(ctx, caustics);
+        destroy_flight_field(ctx, field);
+        destroy_transport_links(ctx, links);
+        destroy_cell_assets(ctx, assets);
+        destroy_scene(ctx, scene);
+    }
+
+    void upload_snapshot(SnapshotGpu& gpu, const FrameSnapshot& s, SnapshotStage stage, bool fp16) {
+        const auto& ctx = gpu.ctx;
+        require(ctx.features().ray_query && ctx.features().acceleration_structure, "ray query unavailable");
+        require(ctx.features().subgroup_size == s.subgroup_size, "subgroup differs from stored bucket layout");
+        require(!s.fp16 || fp16, "cannot recover fp32 weights from an fp16 dump");
+        auto& g = gpu.scene;
+        require(!g.tri_meta && !gpu.assets.cell_descs, "destination already in use");
+        Upload upload(ctx);
+        std::vector<uint32_t> packed;
+        if (stage != SnapshotStage::Solve) {
+            g.info = s.info;
+            g.host_cell_tri_offset = s.offsets;
+            g.host_tri_meta = s.triangles;
+            g.host_region_faces = s.region_faces;
+            auto& bytes = g.total_vram_bytes;
+            upload.add(g.tri_vertices, s.vertices, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | as_input);
+            upload.add(g.tri_meta, s.triangles, bytes);
+            upload.add(g.materials, s.materials, bytes);
+            upload.add(g.textures, s.textures, bytes);
+            upload.add(g.texels, s.texels, bytes);
+            upload.add(g.srgb_lut, s.srgb, bytes);
+            upload.add(g.rough_tables, s.rough, bytes);
+            upload.add(g.area_lights, s.area, bytes);
+            upload.add(g.point_lamps, s.points, bytes);
+            upload.add(g.spot_lamps, s.spots, bytes);
+            upload.add(g.directional_lamps, s.suns, bytes);
+            upload.add(g.sky_rgb, s.sky, bytes);
+            upload.add(g.region_vertices, s.region_vertices, bytes, as_input);
+            upload.add(g.region_face_of_tri, s.face_of_tri, bytes);
+            upload.add(g.region_faces, s.region_faces, bytes);
+            upload.add(g.cell_tri_offset, s.offsets, bytes);
+            upload.add(g.cell_region_tri_offset, s.region_offsets, bytes);
+            upload.add(g.info_buf, &g.info, sizeof(g.info), bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        }
+        if (stage == SnapshotStage::All || stage == SnapshotStage::Solve) {
+            auto& a = gpu.assets;
+            a.cell_count = s.cells.size();
+            a.entry_count = s.transport.numbering.entry_count;
+            a.unknown_count = s.transport.numbering.unknown_count;
+            a.total_rows = s.targets.size();
+            a.total_nnz = s.columns.size();
+            a.buckets = s.buckets;
+            a.fp16_weights = fp16;
+            upload.add(a.cell_descs, s.cells, a.vram_bytes);
+            upload.add(a.row_target, s.targets, a.vram_bytes);
+            upload.add(a.row_ptr, s.rows, a.vram_bytes);
+            upload.add(a.col_idx, s.columns, a.vram_bytes);
+            upload.add(a.bucket_info, s.records, a.vram_bytes);
+            if (fp16 && !s.fp16) {
+                packed.resize(s.weights.size() / 2);
+                for (size_t i = 0; i < packed.size(); ++i)
+                    packed[i] = half(s.weights[2 * i]) | (half(s.weights[2 * i + 1]) << 16);
+            }
+            upload.add(fp16 ? a.val_rgb_f16 : a.val_rgb, packed.empty() ? s.weights : packed, a.vram_bytes);
+            if (stage == SnapshotStage::Solve)
+                gpu.links = upload_transport_links(ctx, s.cached, s.transport, s.links(), fp16);
+        }
+        if (stage == SnapshotStage::All || stage == SnapshotStage::Read) {
+            auto& f = gpu.field;
+            f.total_patches = s.patches.size();
+            f.total_grid_voxels = s.voxels.size() - 1;
+            f.total_grid_refs = s.refs.size();
+            upload.add(f.cell_ranges, s.ranges, f.vram_bytes);
+            upload.add(f.patches, s.patches, f.vram_bytes);
+            upload.add(f.tri_field_irradiance, s.irradiance, f.vram_bytes);
+            upload.add(f.grid_descs, s.grids, f.grid_vram_bytes);
+            upload.add(f.grid_voxel_ptr, s.voxels, f.grid_vram_bytes);
+            upload.add(f.grid_patch_idx, s.refs, f.grid_vram_bytes);
+            f.vram_bytes += f.grid_vram_bytes;
+            auto& light = gpu.caustics;
+            if (!s.samples.empty()) {
+                light.triangle_count = s.sides.size();
+                light.sample_count = s.samples.size();
+                light.place_count = s.places.size();
+                light.place_draws = s.place_draws;
+                light.projected = s.projected;
+                light.beams = s.beams;
+                light.sheets = s.sheets;
+                upload.add(light.triangles, s.sides, light.vram_bytes);
+                upload.add(light.samples, s.samples, light.vram_bytes);
+                if (!s.places.empty())
+                    upload.add(light.places, s.places, light.vram_bytes);
+            }
+        }
+        upload.submit();
+        if (stage != SnapshotStage::Solve)
+            build_trees(ctx, g, s.region_offsets);
+    }
 }  // namespace bolt::vk
