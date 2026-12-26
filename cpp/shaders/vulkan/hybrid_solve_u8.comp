@@ -61,19 +61,35 @@ layout(std430, binding = 7) readonly buffer Deposits { vec4 terms[]; };
 layout(std430, binding = 8) readonly buffer LightScales { vec4 lights[]; };
 layout(std430, binding = 9) writeonly buffer Published { vec4 u[]; };
 layout(std430, binding = 10) writeonly buffer Incident { vec4 incident[]; };
-layout(push_constant) uniform Vector { vec4 gain; uint n, mode; } pc;
+layout(std430, binding = 11) readonly buffer BasisX { vec4 response_x[]; };
+layout(std430, binding = 12) readonly buffer BasisB { vec4 response_b[]; };
+layout(push_constant) uniform Vector { vec4 gain; uint n, mode, groups; } pc;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.n) return;
-    if (pc.mode == 0u) {
+    if (pc.mode == 0u || pc.mode >= 5u) {
         vec3 sum = vec3(0);
         for (uint j = offsets[i]; j < offsets[i+1]; ++j) {
             vec4 t = terms[j];
             sum += t.xyz * lights[uint(t.w)].xyz;
         }
-        b[i] = is_in[i] != 0u ? vec4(0) : vec4(sum, 0);
         laid[i] = is_in[i] != 0u ? vec4(sum, 0) : vec4(0);
+        if (pc.mode == 0u) {
+            b[i] = is_in[i] != 0u ? vec4(0) : vec4(sum, 0);
+        } else {
+            // Superposition for fixed geometry. Mode 6 updates only the RHS,
+            // preserving the previous x for an unassisted warm start.
+            vec4 rhs = vec4(0), predicted = vec4(0);
+            for (uint g = 0; g < pc.groups; ++g) {
+                uint j = g * pc.n + i;
+                rhs += lights[g] * response_b[j];
+                if (pc.mode == 5u) predicted += lights[g] * response_x[j];
+            }
+            b[i] = rhs;
+            next_u[i] = rhs;
+            if (pc.mode == 5u) x[i] = predicted;
+        }
     } else if (pc.mode == 1u) {
         // Restart at b. H is applied immediately after this dispatch.
         curr[i] = b[i];

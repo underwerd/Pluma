@@ -371,7 +371,8 @@ namespace bolt::vk {
         struct VectorPush {
             Float4 gain;
             uint32_t n;
-            enum Mode : uint32_t { Source, Restart, Warm, Prepare, Publish } mode;
+            enum Mode : uint32_t { Source, Restart, Warm, Prepare, Publish, Predict, RhsOnly } mode;
+            uint32_t groups;
         };
 
         std::vector<Float4> gains(const DynamicLightScale& s, uint32_t count) {
@@ -413,6 +414,8 @@ namespace bolt::vk {
         Resources owned;
         uint32_t n, group_count;
         GpuBuffer u[2], x, b, laid, scales, published, incident;
+        GpuBuffer response_x, response_b;
+        bool cached = false;
         ComputePipeline vector[2];
         Apply f[2], g[2], h[2], rhs_f, rhs_g;
         std::vector<Float4> previous;
@@ -426,7 +429,8 @@ namespace bolt::vk {
             return *flight;
         }
 
-        Impl(const GpuU8OperatorAssets::Impl& a, uint32_t count, const std::vector<DynamicSource>& sources)
+        Impl(const GpuU8OperatorAssets::Impl& a, uint32_t count, const std::vector<DynamicSource>& sources,
+             uint32_t bake)
             : owned(a.owned.ctx), n(a.n),
               group_count(count), frames{Submission(owned.ctx), Submission(owned.ctx), Submission(owned.ctx)} {
             if (!count || count > 4096 || sources.size() > UINT32_MAX)
@@ -446,16 +450,41 @@ namespace bolt::vk {
             for (auto* v : {&u[0], &u[1], &x, &b, &laid, &published, &incident})
                 *v = owned.alloc(16ull * n);
             scales = owned.alloc(16ull * count);
+            if (bake) {
+                VkPhysicalDeviceProperties props{};
+                vkGetPhysicalDeviceProperties(owned.ctx.physical_device(), &props);
+                if (x.size * count > props.limits.maxStorageBufferRange)
+                    throw std::invalid_argument("light responses exceed device buffer range");
+                response_x = owned.alloc(x.size * count);
+                response_b = owned.alloc(b.size * count);
+            }
             for (uint32_t i : {0u, 1u}) {
-                vector[i] = owned.pipeline(
-                    "hybrid_vector.comp.spv", sizeof(VectorPush),
-                    {u[i], u[1 - i], x, b, laid, a.mask, offsets, deposits, scales, published, incident});
+                vector[i] = owned.pipeline("hybrid_vector.comp.spv", sizeof(VectorPush),
+                                           {u[i], u[1 - i], x, b, laid, a.mask, offsets, deposits, scales, published,
+                                            incident, bake ? response_x : offsets, bake ? response_b : offsets});
                 f[i].bind(owned, a.f, x, u[1 - i]);
                 g[i].bind(owned, a.g, x, u[1 - i]);
                 h[i].bind(owned, a.h, u[i], x);
             }
             rhs_f.bind(owned, a.f, laid, b);
             rhs_g.bind(owned, a.g, laid, b);
+            if (bake) {
+                DynamicLightScale unit{std::vector<Colour>(group_count)};
+                for (uint32_t g = 0; g < group_count; ++g) {
+                    unit.groups[g] = {1, 1, 1};
+                    step(bake, unit, true);
+                    unit.groups[g] = {};
+                    owned.ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                        barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                        const VkBufferCopy copy{0, x.size * g, x.size};
+                        vkCmdCopyBuffer(cmd, x.handle, response_x.handle, 1, &copy);
+                        vkCmdCopyBuffer(cmd, b.handle, response_b.handle, 1, &copy);
+                        barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    });
+                }
+                cached = true;
+                previous.clear();
+            }
         }
 
         void step(uint32_t rounds, const DynamicLightScale& lights, bool restart) {
@@ -471,19 +500,25 @@ namespace bolt::vk {
             const auto solve = frame.timer.begin(cmd, "solve_step", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             uint32_t p = parity;
             Float4 gain{1, 1, 1, 1};
-            auto run = [&](VectorPush::Mode mode) { dispatch(cmd, vector[p], VectorPush{gain, n, mode}, groups(n)); };
+            auto run = [&](VectorPush::Mode mode) {
+                dispatch(cmd, vector[p], VectorPush{gain, n, mode, group_count}, groups(n));
+            };
             if (changed) {
                 vkCmdUpdateBuffer(cmd, scales.handle, 0, scales.size, values.data());
                 barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-                run(VectorPush::Source);
-                rhs_f.run(cmd);
-                rhs_g.run(cmd);
+                if (cached)
+                    run(lights.predict && !restart ? VectorPush::Predict : VectorPush::RhsOnly);
+                else {
+                    run(VectorPush::Source);
+                    rhs_f.run(cmd);
+                    rhs_g.run(cmd);
+                }
             }
             if (restart) {
                 run(VectorPush::Restart);
                 h[p].run(cmd);
-            } else if (changed) {
-                if (lights.rescale_uniform)
+            } else if (changed && !cached) {
+                if (lights.predict)
                     gain = common_gain(previous, values);
                 run(VectorPush::Warm);
             }
@@ -512,10 +547,13 @@ namespace bolt::vk {
     };
 
     AmortizedSolverGpu::AmortizedSolverGpu(const GpuU8OperatorAssets& a, uint32_t count,
-                                           const std::vector<DynamicSource>& sources)
-        : impl_(std::make_unique<Impl>(*a.impl_, count, sources)) {
+                                           const std::vector<DynamicSource>& sources, uint32_t response_rounds)
+        : impl_(std::make_unique<Impl>(*a.impl_, count, sources, response_rounds)) {
     }
     AmortizedSolverGpu::~AmortizedSolverGpu() = default;
+    uint64_t AmortizedSolverGpu::response_bytes() const {
+        return impl_->response_x.size + impl_->response_b.size;
+    }
     const GpuBuffer& AmortizedSolverGpu::u() const {
         return impl_->published;
     }

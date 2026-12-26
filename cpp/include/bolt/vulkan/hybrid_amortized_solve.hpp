@@ -32,8 +32,9 @@ namespace bolt::vk {
 
     struct DynamicLightScale {
         std::vector<Colour> groups;
-        // Exploit linearity on common RGB gain changes. Disable for plain warm-start tests.
-        bool rescale_uniform = true;
+        // Predict from cached responses, or rescale common RGB gain changes if uncached.
+        // Disable to measure the unassisted warm start.
+        bool predict = true;
     };
 
     // Empty arrays assign all direct emitters of that type to group zero.
@@ -51,7 +52,12 @@ namespace bolt::vk {
     class AmortizedSolverGpu {
     public:
         // The context and compressed operators must outlive this solver.
-        AmortizedSolverGpu(const GpuU8OperatorAssets&, uint32_t group_count, const std::vector<DynamicSource>&);
+        // Optional setup work for a small fixed set of lights. With response_rounds > 0,
+        // solve each group in isolation and cache its RHS and x. This costs two vec4
+        // vectors per group and allows predicting switches from black without history.
+        AmortizedSolverGpu(const GpuU8OperatorAssets&, uint32_t group_count, const std::vector<DynamicSource>&,
+                           uint32_t response_rounds = 0);
+        uint64_t response_bytes() const;
         ~AmortizedSolverGpu();
         AmortizedSolverGpu(const AmortizedSolverGpu&) = delete;
         AmortizedSolverGpu& operator=(const AmortizedSolverGpu&) = delete;
