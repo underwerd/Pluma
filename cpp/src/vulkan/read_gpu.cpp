@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -906,11 +907,11 @@ namespace bolt::vk {
     }
 
     FlightReaderGpu::FlightReaderGpu(const VkContext& ctx) : ctx_(&ctx) {
-        stats_buf_ = ctx_->create_buffer(4 * sizeof(uint32_t),
+        stats_buf_ = ctx_->create_buffer(8 * sizeof(uint32_t),
                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                              VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        indirect_buf_ = ctx_->create_buffer(4 * sizeof(uint32_t),
+        indirect_buf_ = ctx_->create_buffer(12 * sizeof(uint32_t),
                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                                 VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -953,7 +954,7 @@ namespace bolt::vk {
                                      0, 0, nullptr, 0, nullptr, 1, &b);
             });
         }
-        profiler_ = ctx_->create_profiler(3);
+        profiler_ = ctx_->create_profiler(8);
 
         const std::vector<VkDescriptorSetLayoutBinding> main_bindings = make_flight_bindings();
         std::vector<VkDescriptorSetLayoutBinding> prep_bindings(2);
@@ -967,14 +968,8 @@ namespace bolt::vk {
         prep_bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
         try {
-            pipe_diffuse_ = ctx_->create_compute_pipeline(
-                VkContext::shader_path("flight_diffuse.comp.spv"), main_bindings, sizeof(FlightPushConstants));
             pipe_prepare_ = ctx_->create_compute_pipeline(
-                VkContext::shader_path("flight_prepare_indirect.comp.spv"), prep_bindings, 0);
-            pipe_wavefront_ = ctx_->create_compute_pipeline(
-                VkContext::shader_path("flight_wavefront.comp.spv"), main_bindings, sizeof(FlightPushConstants));
-            pipe_read_ = ctx_->create_compute_pipeline(
-                VkContext::shader_path("flight_read.comp.spv"), main_bindings, sizeof(FlightPushConstants));
+                VkContext::shader_path("flight_prepare_indirect.comp.spv"), prep_bindings, sizeof(uint32_t));
         } catch (...) {
             destroy();
             throw;
@@ -1005,7 +1000,9 @@ namespace bolt::vk {
         }
         ctx_->destroy_compute_pipeline(pipe_diffuse_);
         ctx_->destroy_compute_pipeline(pipe_prepare_);
-        ctx_->destroy_compute_pipeline(pipe_wavefront_);
+        ctx_->destroy_compute_pipeline(pipe_wf_alpha_);
+        ctx_->destroy_compute_pipeline(pipe_wf_metal_);
+        ctx_->destroy_compute_pipeline(pipe_wf_sharp_);
         ctx_->destroy_compute_pipeline(pipe_read_);
         ctx_->destroy_buffer(out_rgb_buf_);
         ctx_->destroy_buffer(queue_buf_);
@@ -1031,7 +1028,8 @@ namespace bolt::vk {
         ctx_->destroy_buffer(out_rgb_buf_);
         ctx_->destroy_buffer(queue_buf_);
         const VkDeviceSize rgb_bytes = static_cast<VkDeviceSize>(width) * height * 3u * sizeof(float);
-        const VkDeviceSize queue_bytes = static_cast<VkDeviceSize>(std::max<uint32_t>(width * height, 1u)) * sizeof(uint32_t);
+        const VkDeviceSize queue_bytes =
+            3u * static_cast<VkDeviceSize>(std::max<uint32_t>(width * height, 1u)) * sizeof(uint32_t);
         out_rgb_buf_ = ctx_->create_buffer(rgb_bytes,
                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -1188,18 +1186,36 @@ namespace bolt::vk {
         pc.g = static_cast<uint32_t>(std::max(1, options.g));
         pc.reps = static_cast<uint32_t>(std::max(1, options.reps));
         pc.max_sharp_bounces = static_cast<uint32_t>(std::max(0, options.max_sharp_bounces));
+        const uint32_t split_depth = static_cast<uint32_t>(std::clamp(options.glass_split_depth, 0, 15));
         pc.flags = (options.use_complement ? 1u : 0u) | (options.enable_spatial_calibration ? 2u : 0u) |
-                   (enable_spot_cull ? 4u : 0u) | (enable_cell_mask ? 8u : 0u);
+                   (enable_spot_cull ? 4u : 0u) | (enable_cell_mask ? 8u : 0u) | (split_depth << 8u);
         pc.stream_lo = static_cast<uint32_t>(options.stream & 0xFFFFFFFFull);
         pc.stream_hi = static_cast<uint32_t>((options.stream >> 32) & 0xFFFFFFFFull);
         pc.spot_shadow_count = enable_spot_cull ? options.spot_shadow_maps->spot_count : 0u;
         pc.cell_mask_count = enable_cell_mask ? options.cell_light_mask->cell_count : 0u;
 
         const bool use_wf = options.use_wavefront;
+        if (use_wf && pipe_diffuse_.pipeline == VK_NULL_HANDLE) {
+            const std::vector<VkDescriptorSetLayoutBinding> main_bindings = make_flight_bindings();
+            pipe_diffuse_ = ctx_->create_compute_pipeline(
+                VkContext::shader_path("flight_diffuse.comp.spv"), main_bindings, sizeof(FlightPushConstants));
+            pipe_wf_alpha_ = ctx_->create_compute_pipeline(
+                VkContext::shader_path("flight_wf_alpha.comp.spv"), main_bindings, sizeof(FlightPushConstants));
+            pipe_wf_metal_ = ctx_->create_compute_pipeline(
+                VkContext::shader_path("flight_wf_metal.comp.spv"), main_bindings, sizeof(FlightPushConstants));
+            pipe_wf_sharp_ = ctx_->create_compute_pipeline(
+                VkContext::shader_path("flight_wf_sharp.comp.spv"), main_bindings, sizeof(FlightPushConstants));
+        } else if (!use_wf && pipe_read_.pipeline == VK_NULL_HANDLE) {
+            const std::vector<VkDescriptorSetLayoutBinding> main_bindings = make_flight_bindings();
+            pipe_read_ = ctx_->create_compute_pipeline(
+                VkContext::shader_path("flight_read.comp.spv"), main_bindings, sizeof(FlightPushConstants));
+        }
         const ComputePipeline& pipe_pass1 = use_wf ? pipe_diffuse_ : pipe_read_;
         update_main_descriptors(pipe_pass1.desc_set);
         if (use_wf) {
-            update_main_descriptors(pipe_wavefront_.desc_set);
+            update_main_descriptors(pipe_wf_alpha_.desc_set);
+            update_main_descriptors(pipe_wf_metal_.desc_set);
+            update_main_descriptors(pipe_wf_sharp_.desc_set);
         }
 
         TimestampProfiler& prof = profiler_;
@@ -1207,12 +1223,14 @@ namespace bolt::vk {
             prof.reset(cmd);
             const uint32_t s_total = prof.begin(cmd, "flight_total", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
 
-            vkCmdFillBuffer(cmd, stats_buf_.handle, 0, 4 * sizeof(uint32_t), 0u);
+            vkCmdFillBuffer(cmd, stats_buf_.handle, 0, 8 * sizeof(uint32_t), 0u);
             if (use_wf) {
-                vkCmdFillBuffer(cmd, indirect_buf_.handle, 0, 3 * sizeof(uint32_t), 0u);
+                vkCmdFillBuffer(cmd, indirect_buf_.handle, 0, 12 * sizeof(uint32_t), 0u);
             }
-            cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                        VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
 
             const uint32_t s_pass1 = prof.begin(cmd, "diffuse", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_pass1.pipeline);
@@ -1222,27 +1240,77 @@ namespace bolt::vk {
             vkCmdDispatch(cmd, (W + 7u) / 8u, (H + 7u) / 8u, 1u);
             prof.end(cmd, s_pass1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
+            uint32_t s_wf = 0, s_alpha = 0, s_metal = 0, s_sharp = 0;
             if (use_wf) {
+                s_wf = prof.begin(cmd, "wavefront", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+                // Pass 1 -> Prepare(Q0, Q1)
                 cmd_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
-                const uint32_t s_wf = prof.begin(cmd, "wavefront", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_prepare_.pipeline);
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_prepare_.layout, 0, 1,
                                         &pipe_prepare_.desc_set, 0, nullptr);
+                uint32_t prep_mode = 0u;
+                vkCmdPushConstants(cmd, pipe_prepare_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(prep_mode), &prep_mode);
                 vkCmdDispatch(cmd, 1u, 1u, 1u);
 
+                // Prepare(Q0, Q1) -> DispatchIndirect Q0 (+ Q0 compute reads)
                 cmd_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                            VK_ACCESS_SHADER_WRITE_BIT,
                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
 
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wavefront_.pipeline);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wavefront_.layout, 0, 1,
-                                        &pipe_wavefront_.desc_set, 0, nullptr);
-                vkCmdPushConstants(cmd, pipe_wavefront_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                // Q0: alpha pass-through (may append fallbacks to Q2)
+                s_alpha = prof.begin(cmd, "alpha", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wf_alpha_.pipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wf_alpha_.layout, 0, 1,
+                                        &pipe_wf_alpha_.desc_set, 0, nullptr);
+                vkCmdPushConstants(cmd, pipe_wf_alpha_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 vkCmdDispatchIndirect(cmd, indirect_buf_.handle, 0);
+                prof.end(cmd, s_alpha, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+                // Q0 -> Q1 (shared SSBO ranges: queue_pixels, counters, out_rgb)
+                cmd_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+                // Q1: narrow metallic VNDF (may append fallbacks to Q2)
+                s_metal = prof.begin(cmd, "metal", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wf_metal_.pipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wf_metal_.layout, 0, 1,
+                                        &pipe_wf_metal_.desc_set, 0, nullptr);
+                vkCmdPushConstants(cmd, pipe_wf_metal_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdDispatchIndirect(cmd, indirect_buf_.handle, 3u * sizeof(uint32_t));
+                prof.end(cmd, s_metal, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+                // Q1 -> Prepare(Q2)
+                cmd_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_prepare_.pipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_prepare_.layout, 0, 1,
+                                        &pipe_prepare_.desc_set, 0, nullptr);
+                prep_mode = 1u;
+                vkCmdPushConstants(cmd, pipe_prepare_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(prep_mode), &prep_mode);
+                vkCmdDispatch(cmd, 1u, 1u, 1u);
+
+                // Prepare(Q2) -> DispatchIndirect Q2
+                cmd_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                            VK_ACCESS_SHADER_WRITE_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+
+                // Q2: mirror / smooth glass / sharp fallbacks
+                s_sharp = prof.begin(cmd, "sharp", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wf_sharp_.pipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wf_sharp_.layout, 0, 1,
+                                        &pipe_wf_sharp_.desc_set, 0, nullptr);
+                vkCmdPushConstants(cmd, pipe_wf_sharp_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdDispatchIndirect(cmd, indirect_buf_.handle, 6u * sizeof(uint32_t));
+                prof.end(cmd, s_sharp, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                 prof.end(cmd, s_wf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             }
 
@@ -1258,16 +1326,40 @@ namespace bolt::vk {
         res.flight_gpu_ms = scopes.size() > 0 ? scopes[0].milliseconds : 0.0;
         res.diffuse_gpu_ms = scopes.size() > 1 ? scopes[1].milliseconds : res.flight_gpu_ms;
         res.wavefront_gpu_ms = (use_wf && scopes.size() > 2) ? scopes[2].milliseconds : 0.0;
+        res.alpha_gpu_ms = (use_wf && scopes.size() > 3) ? scopes[3].milliseconds : 0.0;
+        res.metal_gpu_ms = (use_wf && scopes.size() > 4) ? scopes[4].milliseconds : 0.0;
+        res.sharp_gpu_ms = (use_wf && scopes.size() > 5) ? scopes[5].milliseconds : 0.0;
         res.total_read_gpu_ms = res.flight_gpu_ms;
         if (options.download_rgb) {
             res.rgb.resize(static_cast<size_t>(W) * H * 3u);
             ctx_->download_buffer(out_rgb_buf_, res.rgb.data(), rgb_bytes);
 
-            std::array<uint32_t, 4> stats_out{};
+            std::array<uint32_t, 8> stats_out{};
             ctx_->download_buffer(stats_buf_, stats_out.data(), sizeof(stats_out));
             res.shadow_rays_traced = stats_out[0];
             res.sharp_segments_traced = stats_out[1];
-            res.wavefront_pixels = use_wf ? stats_out[2] : 0u;
+            if (use_wf) {
+                const uint32_t init_sharp = stats_out[5];
+                res.alpha_pixels = stats_out[2];
+                res.metal_pixels = stats_out[3];
+                res.sharp_pixels = stats_out[4];
+                res.sharp_fallback_pixels = stats_out[4] >= init_sharp ? (stats_out[4] - init_sharp) : 0u;
+                res.wavefront_pixels = res.alpha_pixels + res.metal_pixels + init_sharp;
+
+                const double prep_sync_ms =
+                    std::max<double>(0.0, res.wavefront_gpu_ms - (res.alpha_gpu_ms + res.metal_gpu_ms + res.sharp_gpu_ms));
+                std::printf("[flight_read] queues: Q0(alpha)=%llu px %.3f ms | Q1(metal)=%llu px %.3f ms | "
+                            "Q2(sharp)=%llu px %.3f ms (init=%u fwd=%llu) | prep+sync=%.3f ms | "
+                            "diff=%.3f wf=%.3f flight=%.3f ms\n",
+                            static_cast<unsigned long long>(res.alpha_pixels), res.alpha_gpu_ms,
+                            static_cast<unsigned long long>(res.metal_pixels), res.metal_gpu_ms,
+                            static_cast<unsigned long long>(res.sharp_pixels), res.sharp_gpu_ms,
+                            init_sharp, static_cast<unsigned long long>(res.sharp_fallback_pixels),
+                            prep_sync_ms, res.diffuse_gpu_ms, res.wavefront_gpu_ms, res.flight_gpu_ms);
+                std::fflush(stdout);
+            } else {
+                res.wavefront_pixels = 0u;
+            }
         }
         return res;
     }

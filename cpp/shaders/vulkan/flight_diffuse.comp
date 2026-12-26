@@ -6,7 +6,10 @@
 
 // Pass 1: ultra-lean diffuse / broad-plastic / sky Flight readout.
 // Zero RayTask stack, zero trace_closest, zero mirror/glass/VNDF code.
-// Sharp/glossy/alpha pixels are subgroup-compacted into queue_pixels and shaded by Pass 2.
+// Non-diffuse pixels are subgroup-compacted via 3 disjoint ballots into 3 slices of queue_pixels:
+//   Q0 (alpha pass-through): [0, P), counters[2]
+//   Q1 (narrow metal):       [P, 2P), counters[3]
+//   Q2 (mirror/smooth glass): [2P, 3P), counters[4], where P = W*H.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #include "flight_common.glsl"
@@ -17,7 +20,9 @@ void main() {
     bool in_bounds = (px < pc.cam.dims.x && py < pc.cam.dims.y);
     uint pixel_idx = py * pc.cam.dims.x + px;
 
-    bool needs_wf = false;
+    bool q_alpha = false;
+    bool q_metal = false;
+    bool q_sharp = false;
     bool write_now = false;
     vec3 L_out = vec3(0.0);
 
@@ -38,12 +43,16 @@ void main() {
             if (mat0.tex1.y != BOLT_ALPHA_OPAQUE) {
                 alpha_pass_through = (tri_coverage(mat0, uv) < 1.0);
             }
-            needs_wf = alpha_pass_through ||
-                       ((mat0.tex1.z & (MAT_FLAG_MIRROR | MAT_FLAG_SMOOTH_GLASS)) != 0) ||
-                       (((mat0.tex1.z & (MAT_FLAG_ROUGH_LAW | MAT_FLAG_GLTF)) != 0) &&
-                        (mat0.emitted_roughness.w <= 0.30) && (mat0.rho_metallic.w > 0.25));
+            bool is_mirror = (mat0.tex1.z & MAT_FLAG_MIRROR) != 0;
+            bool is_glass = (mat0.tex1.z & MAT_FLAG_SMOOTH_GLASS) != 0;
+            bool is_rough = (mat0.tex1.z & (MAT_FLAG_ROUGH_LAW | MAT_FLAG_GLTF)) != 0;
+            bool is_narrow_metal = is_rough && (mat0.emitted_roughness.w <= 0.30) && (mat0.rho_metallic.w > 0.25);
 
-            if (!needs_wf) {
+            q_alpha = alpha_pass_through;
+            q_metal = !alpha_pass_through && !is_mirror && !is_glass && is_narrow_metal;
+            q_sharp = !alpha_pass_through && (is_mirror || is_glass);
+
+            if (!q_alpha && !q_metal && !q_sharp) {
                 vec3 pos = b.x * tm0.p0_u0.xyz + b.y * tm0.p1_v0.xyz + b.z * tm0.p2_u1.xyz;
                 bool back = dot(ray_dir, tm0.geo_n_v1.xyz) > 0.0;
                 vec3 facing = back ? -tm0.geo_n_v1.xyz : tm0.geo_n_v1.xyz;
@@ -73,18 +82,48 @@ void main() {
         }
     }
 
-    // Uniform subgroup ballot across the full workgroup: inactive lanes contribute 0 bits.
-    uvec4 mask = subgroupBallot(needs_wf);
-    uint cnt = subgroupBallotBitCount(mask);
-    uint base = 0u;
-    if (cnt > 0u) {
-        uint local_off = subgroupBallotExclusiveBitCount(mask);
+    // Three uniform subgroup-ballot passes over the full workgroup (inactive lanes contribute 0 bits).
+    uint pstride = pc.cam.dims.x * pc.cam.dims.y;
+
+    uvec4 mask0 = subgroupBallot(q_alpha);
+    uint cnt0 = subgroupBallotBitCount(mask0);
+    if (cnt0 > 0u) {
+        uint local_off0 = subgroupBallotExclusiveBitCount(mask0);
+        uint base0 = 0u;
         if (subgroupElect()) {
-            base = atomicAdd(counters[2], cnt);
+            base0 = atomicAdd(counters[2], cnt0);
         }
-        base = subgroupBroadcastFirst(base);
-        if (needs_wf) {
-            queue_pixels[base + local_off] = pixel_idx;
+        base0 = subgroupBroadcastFirst(base0);
+        if (q_alpha) {
+            queue_pixels[base0 + local_off0] = pixel_idx;
+        }
+    }
+
+    uvec4 mask1 = subgroupBallot(q_metal);
+    uint cnt1 = subgroupBallotBitCount(mask1);
+    if (cnt1 > 0u) {
+        uint local_off1 = subgroupBallotExclusiveBitCount(mask1);
+        uint base1 = 0u;
+        if (subgroupElect()) {
+            base1 = atomicAdd(counters[3], cnt1);
+        }
+        base1 = subgroupBroadcastFirst(base1);
+        if (q_metal) {
+            queue_pixels[pstride + base1 + local_off1] = pixel_idx;
+        }
+    }
+
+    uvec4 mask2 = subgroupBallot(q_sharp);
+    uint cnt2 = subgroupBallotBitCount(mask2);
+    if (cnt2 > 0u) {
+        uint local_off2 = subgroupBallotExclusiveBitCount(mask2);
+        uint base2 = 0u;
+        if (subgroupElect()) {
+            base2 = atomicAdd(counters[4], cnt2);
+        }
+        base2 = subgroupBroadcastFirst(base2);
+        if (q_sharp) {
+            queue_pixels[2u * pstride + base2 + local_off2] = pixel_idx;
         }
     }
 

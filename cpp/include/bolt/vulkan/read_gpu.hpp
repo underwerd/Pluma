@@ -52,6 +52,10 @@ namespace bolt::vk {
         int g = 2;             // g x g direction / direct samples
         int reps = 1;          // repetitions
         int max_sharp_bounces = 16;
+        // Deterministic Fresnel reflection/refraction split depth for smooth glass (default 2:
+        // primary entry + first exit/internal bounce split deterministically; deeper bounces use
+        // unbiased stochastic bolt_glass_branch to avoid exponential R^2/R^3 warp-tail tasks).
+        int glass_split_depth = 2;
         uint64_t stream = 11;
         bool use_complement = true;
         bool enable_spatial_calibration = false;
@@ -70,11 +74,18 @@ namespace bolt::vk {
         double flight_gpu_ms = 0.0;
         double diffuse_gpu_ms = 0.0;
         double wavefront_gpu_ms = 0.0;
+        double alpha_gpu_ms = 0.0;
+        double metal_gpu_ms = 0.0;
+        double sharp_gpu_ms = 0.0;
         double spatial_gpu_ms = 0.0;
         double total_read_gpu_ms = 0.0;
         uint64_t shadow_rays_traced = 0;
         uint64_t sharp_segments_traced = 0;
         uint64_t wavefront_pixels = 0;
+        uint64_t alpha_pixels = 0;
+        uint64_t metal_pixels = 0;
+        uint64_t sharp_pixels = 0;
+        uint64_t sharp_fallback_pixels = 0;
     };
 
     struct GpuFlightField {
@@ -121,7 +132,9 @@ namespace bolt::vk {
         const VkContext* ctx_ = nullptr;
         ComputePipeline pipe_diffuse_{};
         ComputePipeline pipe_prepare_{};
-        ComputePipeline pipe_wavefront_{};
+        ComputePipeline pipe_wf_alpha_{};
+        ComputePipeline pipe_wf_metal_{};
+        ComputePipeline pipe_wf_sharp_{};
         ComputePipeline pipe_read_{};
         GpuBuffer out_rgb_buf_{};
         GpuBuffer queue_buf_{};

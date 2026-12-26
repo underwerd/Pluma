@@ -1,0 +1,23 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Pass 2 Q2: Sharp queue — Mirror & Smooth Glass from Pass 1 plus rare fallbacks forwarded by Q0/Q1.
+// Runs full shade_full_pixel (stack capacity set by BOLT_FLIGHT_STACK_CAP).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#define BOLT_FLIGHT_WAVEFRONT
+#define BOLT_FLIGHT_STACK_CAP 8
+#include "flight_common.glsl"
+
+void main() {
+    uint qid = gl_GlobalInvocationID.x;
+    if (qid >= counters[4]) return;
+    uint pixel_stride = pc.cam.dims.x * pc.cam.dims.y;
+    uint pixel_idx = queue_pixels[2u * pixel_stride + qid];
+    uint W = pc.cam.dims.x;
+    uint px = pixel_idx % W;
+    uint py = pixel_idx / W;
+    shade_full_pixel(pixel_idx, px, py);
+}

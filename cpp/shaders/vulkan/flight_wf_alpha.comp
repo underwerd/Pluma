@@ -1,0 +1,99 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Pass 2 Q0: Alpha Pass-Through queue (pure cutout holes + rare fractional blend).
+// Zero RayTask stack, zero mirror/glass/VNDF code.
+// Pure hole (cov0 == 0.0): 1 primary trace_closest through the hole; if the surface behind is
+// diffuse/broad, shade directly in registers (bit-exact with unified bounce 0). Otherwise forward
+// pixel_idx to Q2 (sharp fallback), which runs full shade_full_pixel.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#define BOLT_FLIGHT_NEED_TRACE
+#include "flight_common.glsl"
+
+void push_to_sharp(uint pixel_idx, uint pstride) {
+    uint dst = atomicAdd(counters[4], 1u);
+    queue_pixels[2u * pstride + dst] = pixel_idx;
+}
+
+void main() {
+    uint qid = gl_GlobalInvocationID.x;
+    if (qid >= counters[2]) return;
+
+    uint pixel_stride = pc.cam.dims.x * pc.cam.dims.y;
+    uint pixel_idx = queue_pixels[qid];
+    uint W = pc.cam.dims.x;
+    uint px = pixel_idx % W;
+    uint py = pixel_idx / W;
+
+    vec3 ray_dir = bolt_camera_ray_dir(pc.cam, px, py, 0.5, 0.5);
+    uvec4 vis = imageLoad(vis_img, ivec2(px, py));
+    if (vis.y == BOLT_INVALID_ID || vis.y >= info.counts0.x) {
+        write_out_rgb(pixel_idx, eval_env_sky(ray_dir));
+        return;
+    }
+
+    GpuTriangleMeta tm0 = tris[vis.y];
+    GpuMaterial mat0 = mats[tm0.ids0.x];
+    vec2 buv0 = vec2(uintBitsToFloat(vis.z), uintBitsToFloat(vis.w));
+    vec3 b0 = vec3(1.0 - buv0.x - buv0.y, buv0.x, buv0.y);
+    float cov0 = tri_coverage(mat0, tri_uv_at(tm0, b0));
+
+    // Fractional blend (0 < cov0 < 1) requires outer_iters stochastic blending -> Q2 handles it bit-exactly.
+    if (cov0 != 0.0) {
+        push_to_sharp(pixel_idx, pixel_stride);
+        return;
+    }
+
+    uint64_t stream = (uint64_t(pc.stream_hi) << 32) | uint64_t(pc.stream_lo);
+    uint64_t spath = bolt_key_path(stream, uint64_t(pixel_idx));
+    uint64_t ev = bolt_key_event(spath, uint64_t(1u));
+    uint pass_draw = 0u;
+
+    RayHit rh = trace_closest(pc.cam.eye_tanx.xyz, ray_dir, pc.cam.right_znear.w, BOLT_LAMP_DISTANCE_INF,
+                              -1, -1, ev, pass_draw);
+    if (!rh.hit) {
+        write_out_rgb(pixel_idx, eval_env_sky(ray_dir));
+        return;
+    }
+
+    GpuTriangleMeta tm = tris[rh.tri_id];
+    GpuMaterial mat = mats[tm.ids0.x];
+    int mflags = mat.tex1.z;
+    bool is_mirror = (mflags & MAT_FLAG_MIRROR) != 0;
+    bool is_glass = (mflags & MAT_FLAG_SMOOTH_GLASS) != 0;
+    bool is_rough = (mflags & (MAT_FLAG_ROUGH_LAW | MAT_FLAG_GLTF)) != 0;
+    bool narrow_metal = is_rough && (mat.emitted_roughness.w <= 0.30) && (mat.rho_metallic.w > 0.25);
+
+    if (is_mirror || is_glass || narrow_metal) {
+        push_to_sharp(pixel_idx, pixel_stride);
+        return;
+    }
+
+    vec3 accum = vec3(0.0);
+    if (!(rh.back && (tm.ids0.z & TRI_FLAG_TWO_SIDED) == 0)) {
+        vec3 b = vec3(1.0 - rh.bary.x - rh.bary.y, rh.bary.x, rh.bary.y);
+        vec3 pos = b.x * tm.p0_u0.xyz + b.y * tm.p1_v0.xyz + b.z * tm.p2_u1.xyz;
+        vec2 uv = tri_uv_at(tm, b);
+        vec3 facing = rh.back ? -tm.geo_n_v1.xyz : tm.geo_n_v1.xyz;
+        vec3 wo = -ray_dir;
+
+        vec3 base_rgb = tri_base_colour(tm, mat, uv);
+        BoltShadingNormals sn = tri_shading_normals(tm, mat, facing, b, uv, wo);
+        uint total_samples = max(1u, pc.g * pc.g) * max(1u, pc.reps);
+
+        vec3 L_hit = mat.emitted_roughness.xyz;
+        L_hit += eval_direct_lighting(rh.cell_id, rh.tri_id, tm, mat, base_rgb, uv, pos, facing, sn, wo, ev, total_samples);
+        vec3 E_comp = lookup_complement_irradiance(rh.cell_id, rh.tri_id, pos, facing);
+        vec3 dh_alb = surface_dh_albedo(mat, base_rgb, uv, sn, wo);
+        L_hit += (dh_alb * BOLT_INV_PI) * E_comp;
+        accum = L_hit;
+    }
+
+    if (any(isnan(accum)) || any(isinf(accum))) {
+        accum = vec3(0.0);
+    }
+    write_out_rgb(pixel_idx, max(vec3(0.0), accum));
+}
