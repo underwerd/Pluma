@@ -51,6 +51,40 @@ namespace bolt::vk {
         };
         static_assert(sizeof(TransportPush) == 64, "TransportPush must be 64 bytes (16 uint/float words)");
 
+        struct PackPush {
+            uint32_t mode, rows, fp16, use_b8;
+        };
+        static_assert(sizeof(PackPush) == 16);
+
+        // Prefix of transport_pack_solver.comp's scratch buffer. Ranks stay on the device.
+        struct PackSummary {
+            uint32_t nnz;
+            uint32_t counts[3];
+            uint32_t weights[3];
+            uint32_t row_end;
+        };
+        static_assert(sizeof(PackSummary) == 32);
+
+        RowBuckets solver_buckets(const PackSummary& summary, uint32_t rows) {
+            RowBuckets rb{};
+            rb.total_rows = rows;
+            rb.b1_count = summary.counts[0];
+            rb.b8_count = summary.counts[1];
+            rb.b32_count = summary.counts[2];
+            rb.b8_offset = rb.b1_count;
+            rb.b32_offset = rb.b8_offset + rb.b8_count;
+            rb.non_empty_rows = rb.b32_offset + rb.b32_count;
+            rb.empty_rows = rows - rb.non_empty_rows;
+            rb.b1_nnz = summary.weights[0];
+            rb.b8_nnz = summary.weights[1];
+            rb.b32_nnz = summary.weights[2];
+            rb.total_nnz = rb.b1_nnz + rb.b8_nnz + rb.b32_nnz;
+            if (rb.non_empty_rows > rows || rb.total_nnz != summary.nnz || summary.row_end != summary.nnz) {
+                throw std::runtime_error("TransportBuilderGpu: inconsistent GPU bucket summary");
+            }
+            return rb;
+        }
+
         constexpr VkBufferUsageFlags kSsboUsage =
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 
@@ -391,8 +425,11 @@ namespace bolt::vk {
                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
         row_ptr_buf_ = ctx.create_buffer(VkDeviceSize(row_ptr_len) * sizeof(uint32_t), kSsboUsage,
                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
-        scan_tmp_buf_ = ctx.create_buffer(VkDeviceSize(num_chunks_ + entry_count_) * sizeof(uint32_t), kSsboUsage,
-                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+        const VkDeviceSize prefix = std::max<VkDeviceSize>(num_chunks_ * sizeof(uint32_t), sizeof(PackSummary));
+        scan_tmp_buf_ = ctx.create_buffer(prefix + VkDeviceSize(entry_count_) * sizeof(uint32_t), kSsboUsage,
+                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        summary_buf_ = ctx.create_buffer(sizeof(PackSummary), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         indirect_buf_ = ctx.create_buffer(16, kSsboUsage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
 
@@ -410,9 +447,21 @@ namespace bolt::vk {
             bindings[b].descriptorCount = 1;
             bindings[b].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
         }
-        pipe_ = ctx.create_compute_pipeline(VkContext::shader_path("transport_build_opt.spv"), bindings,
+        pipe_ = ctx.create_compute_pipeline(VkContext::shader_path("transport_build.comp.spv"), bindings,
                                             sizeof(TransportPush));
         write_descriptors();
+        bindings.resize(8);
+        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        pack_pipe_ = ctx.create_compute_pipeline(VkContext::shader_path("transport_pack_solver.comp.spv"), bindings,
+                                                 sizeof(PackPush));
+
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = ctx.command_pool();
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        BOLT_VK_CHECK(vkAllocateCommandBuffers(ctx.device(), &ai, &cmd_));
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        BOLT_VK_CHECK(vkCreateFence(ctx.device(), &fi, nullptr, &fence_));
 
         stats_.exposed_out_count = exposed_out_count_;
         stats_.entry_count = entry_count_;
@@ -420,6 +469,9 @@ namespace bolt::vk {
     }
 
     TransportBuilderGpu::~TransportBuilderGpu() {
+        vkDestroyFence(ctx_->device(), fence_, nullptr);
+        vkFreeCommandBuffers(ctx_->device(), ctx_->command_pool(), 1, &cmd_);
+        ctx_->destroy_compute_pipeline(pack_pipe_);
         ctx_->destroy_compute_pipeline(pipe_);
         const auto d = [this](GpuBuffer& b) { ctx_->destroy_buffer(b); };
         d(out_desc_buf_);
@@ -434,9 +486,26 @@ namespace bolt::vk {
         d(sink_buf_);
         d(row_ptr_buf_);
         d(scan_tmp_buf_);
+        d(summary_buf_);
         d(indirect_buf_);
         d(coo_buf_);
         d(csr_kv_buf_);
+    }
+
+    // Sequential build and pack submissions share one command buffer and fence.
+    void TransportBuilderGpu::submit(const std::function<void(VkCommandBuffer)>& record) {
+        BOLT_VK_CHECK(vkResetCommandBuffer(cmd_, 0));
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        BOLT_VK_CHECK(vkBeginCommandBuffer(cmd_, &begin));
+        record(cmd_);
+        BOLT_VK_CHECK(vkEndCommandBuffer(cmd_));
+        VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        info.commandBufferCount = 1;
+        info.pCommandBuffers = &cmd_;
+        BOLT_VK_CHECK(vkQueueSubmit(ctx_->queue(), 1, &info, fence_));
+        BOLT_VK_CHECK(vkWaitForFences(ctx_->device(), 1, &fence_, VK_TRUE, UINT64_MAX));
+        BOLT_VK_CHECK(vkResetFences(ctx_->device(), 1, &fence_));
     }
 
     void TransportBuilderGpu::ensure_coo_capacity(uint64_t entries) {
@@ -593,6 +662,9 @@ namespace bolt::vk {
             static_cast<uint64_t>(handover_nnz_) + static_cast<uint64_t>(exposed_out_count_) * total_rays;
         ensure_coo_capacity(max_coo);
 
+        stats_ = {};
+        stats_.entry_count = entry_count_;
+        stats_.exposed_out_count = exposed_out_count_;
         stats_.pos_side = pos_side;
         stats_.dir_side = dir_side;
         stats_.rays_per_entry = total_rays;
@@ -600,7 +672,7 @@ namespace bolt::vk {
         stats_.vram_bytes = vram_bytes();
 
         const auto t0 = Clock::now();
-        ctx_->immediate_submit([&](VkCommandBuffer cmd) {
+        submit([&](VkCommandBuffer cmd) {
             profiler_.reset(cmd);
             record_build(cmd, total_rays, pos_side, dir_side, true);
         });
@@ -624,7 +696,7 @@ namespace bolt::vk {
             static_cast<uint64_t>(handover_nnz_) + static_cast<uint64_t>(exposed_out_count_) * total_rays;
         ensure_coo_capacity(max_coo);
 
-        ctx_->immediate_submit([&](VkCommandBuffer cmd) {
+        submit([&](VkCommandBuffer cmd) {
             profiler_.reset(cmd);
             for (uint32_t r = 0; r < repeats; ++r) {
                 record_build(cmd, total_rays, pos_side, dir_side, true);
@@ -637,6 +709,8 @@ namespace bolt::vk {
         std::vector<TransportGpuStats> out(repeats);
         for (uint32_t r = 0; r < repeats; ++r) {
             TransportGpuStats& st = out[r];
+            st.entry_count = entry_count_;
+            st.exposed_out_count = exposed_out_count_;
             st.pos_side = pos_side;
             st.dir_side = dir_side;
             st.rays_per_entry = total_rays;
@@ -648,6 +722,121 @@ namespace bolt::vk {
         }
         stats_ = out.back();
         return out;
+    }
+
+    GpuTransportLinks TransportBuilderGpu::build_solver_links(const AssembledScene& scene,
+                                                              const EntryRelation* relation, bool fp16_weights) {
+        if (stats_.rays_per_entry == 0u) {
+            throw std::logic_error("TransportBuilderGpu: build_solver_links requires run or run_batch");
+        }
+        if (scene.numbering.entry_count != static_cast<int>(entry_count_) ||
+            scene.numbering.unknown_count < scene.numbering.entry_count) {
+            throw std::invalid_argument("TransportBuilderGpu: incompatible solver numbering");
+        }
+
+        // Reuse the canonical G conversion, bucket sort and IN mask. The empty CSR supplies
+        // a correctly sized output row buffer and valid descriptors for the count pass.
+        const auto start = Clock::now();
+        Transport empty;
+        empty.H.start.resize(entry_count_ + 1u);
+        GpuTransportLinks links = upload_transport_links(*ctx_, empty, scene, relation, fp16_weights);
+        try {
+            repack_solver_links(links);
+            links.upload_ms = ms_since(start);
+        } catch (...) {
+            destroy_transport_links(*ctx_, links);
+            throw;
+        }
+        return links;
+    }
+
+    void TransportBuilderGpu::repack_solver_links(GpuTransportLinks& links) {
+        if (stats_.rays_per_entry == 0u || links.entry_count != entry_count_ || !links.h_row_ptr || !links.h_col_idx ||
+            !links.h_vals || !links.h_bucket_info) {
+            throw std::invalid_argument("TransportBuilderGpu: repack requires a build and matching solver links");
+        }
+        const bool fp16_weights = links.fp16_weights;
+        const auto pack_start = Clock::now();
+        const uint32_t sg = ctx_->features().subgroup_size;
+        const bool use_b8 = sg >= 8u && (sg & (sg - 1u)) == 0u;
+        const auto bind_buffers = [&]() {
+            const std::array<const GpuBuffer*, 8> buffers = {&ctrl_buf_,     &row_ptr_buf_,       &csr_kv_buf_,
+                                                             &scan_tmp_buf_, &links.h_row_ptr,    &links.h_col_idx,
+                                                             &links.h_vals,  &links.h_bucket_info};
+            std::array<VkDescriptorBufferInfo, 8> info{};
+            std::array<VkWriteDescriptorSet, 8> writes{};
+            for (uint32_t i = 0; i < buffers.size(); ++i) {
+                info[i] = {buffers[i]->handle, 0, VK_WHOLE_SIZE};
+                auto& w = writes[i];
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.dstSet = pack_pipe_.desc_set;
+                w.dstBinding = i;
+                w.descriptorCount = 1;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                w.pBufferInfo = &info[i];
+            }
+            vkUpdateDescriptorSets(ctx_->device(), writes.size(), writes.data(), 0, nullptr);
+        };
+        const auto dispatch = [&](VkCommandBuffer cmd, uint32_t mode, uint32_t count) {
+            const PackPush push{mode, entry_count_, fp16_weights, use_b8};
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pack_pipe_.pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pack_pipe_.layout, 0, 1, &pack_pipe_.desc_set,
+                                    0, nullptr);
+            vkCmdPushConstants(cmd, pack_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+            vkCmdDispatch(cmd, std::max(1u, (count + 255u) / 256u), 1u, 1u);
+        };
+
+        // Split submissions at the one allowed readback so the returned allocations
+        // scale with the actual CSR, even if nearly all rays escaped.
+        bind_buffers();
+        submit([&](VkCommandBuffer cmd) {
+            profiler_.reset(cmd);
+            const auto scope = profiler_.begin(cmd, "classify");
+            barrier_start(cmd);
+            vkCmdFillBuffer(cmd, scan_tmp_buf_.handle, 0, sizeof(PackSummary), 0u);
+            barrier_transfer_to_compute(cmd);
+            dispatch(cmd, 0u, entry_count_);
+            barrier_compute_to_transfer(cmd);
+            const VkBufferCopy copy{0u, 0u, sizeof(PackSummary)};
+            vkCmdCopyBuffer(cmd, scan_tmp_buf_.handle, summary_buf_.handle, 1, &copy);
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr,
+                                 0, nullptr);
+            profiler_.end(cmd, scope);
+        });
+        PackSummary summary{};
+        std::memcpy(&summary, summary_buf_.mapped, sizeof(summary));
+        if (summary.nnz < handover_nnz_ || summary.nnz > coo_capacity_) {
+            throw std::runtime_error("TransportBuilderGpu: invalid solver CSR size");
+        }
+        links.h_nnz = summary.nnz;
+        links.h_buckets = solver_buckets(summary, entry_count_);
+        const uint32_t words = fp16_weights ? (summary.nnz + 1u) / 2u : summary.nnz;
+        const auto resize = [&](GpuBuffer& buffer, VkDeviceSize bytes) {
+            if (buffer.size < bytes) {
+                links.vram_bytes -= buffer.size;
+                ctx_->destroy_buffer(buffer);
+                buffer = ctx_->create_buffer(bytes, kSsboUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                links.vram_bytes += buffer.size;
+            }
+        };
+        resize(links.h_col_idx, VkDeviceSize(summary.nnz) * sizeof(uint32_t));
+        resize(links.h_vals, VkDeviceSize(words) * sizeof(uint32_t));
+        resize(links.h_bucket_info, VkDeviceSize(links.h_buckets.non_empty_rows) * sizeof(GpuBucketRecord));
+        bind_buffers();
+        submit([&](VkCommandBuffer cmd) {
+            const auto scope = profiler_.begin(cmd, "pack");
+            barrier_start(cmd);
+            dispatch(cmd, 1u, std::max(entry_count_, words));
+            barrier_compute(cmd);
+            profiler_.end(cmd, scope);
+        });
+        const auto scopes = profiler_.resolve();
+        stats_.pack_gpu_ms = scopes.at(0).milliseconds + scopes.at(1).milliseconds;
+        stats_.h_nnz = summary.nnz;
+        stats_.pack_wall_ms = ms_since(pack_start);
     }
 
     uint32_t TransportBuilderGpu::h_nnz() const {
@@ -722,10 +911,10 @@ namespace bolt::vk {
     }
 
     uint64_t TransportBuilderGpu::vram_bytes() const {
-        const std::array<const GpuBuffer*, 15> bufs = {
-            &out_desc_buf_,  &face_buf_,       &piece_buf_,        &tri_buf_,  &poly_buf_,
-            &poly_vert_buf_, &bucket_ptr_buf_, &bucket_piece_buf_, &ctrl_buf_, &sink_buf_,
-            &row_ptr_buf_,   &scan_tmp_buf_,   &indirect_buf_,     &coo_buf_,  &csr_kv_buf_,
+        const std::array<const GpuBuffer*, 16> bufs = {
+            &out_desc_buf_,   &face_buf_,         &piece_buf_,  &tri_buf_,     &poly_buf_,    &poly_vert_buf_,
+            &bucket_ptr_buf_, &bucket_piece_buf_, &ctrl_buf_,   &sink_buf_,    &row_ptr_buf_, &scan_tmp_buf_,
+            &indirect_buf_,   &coo_buf_,          &csr_kv_buf_, &summary_buf_,
         };
         uint64_t total = 0;
         for (const GpuBuffer* b : bufs) {

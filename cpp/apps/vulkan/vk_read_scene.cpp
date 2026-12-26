@@ -1,12 +1,14 @@
-// End-to-end Vulkan 1.3 Phase 2 driver (Bucketed FP16/FP32 Solver + Classic RenderPass Raster
+// End-to-end Vulkan 1.3 driver (Bucketed FP16/FP32 Solver + Classic RenderPass Raster
 // + Conservative Spot Shadow Maps & Per-Cell Area-Light Masks + 2-Pass Wavefront Flight Readout).
 //
 // Usage:
 //   vk_read_scene [--device N] [--g G] [--reps R] [--n N] [--K K] [--out DIR] [--tag TAG]
 //                 [--cpu-ref|--no-cpu-ref] [--1080p] [--no-complement] [--fp16]
+//                 [--gpu-transport] [--transport-samples N] [--verify-transport]
 //                 [--check-interval N] [--no-wavefront] [--no-shadow-cull] [--no-spot-shadow]
 //                 [--no-cell-mask] [--bench-iters N] SCENE WIDTH HEIGHT
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -14,6 +16,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -30,6 +34,11 @@
 #include "bolt/vulkan/raster_gpu.hpp"
 #include "bolt/vulkan/read_gpu.hpp"
 #include "bolt/vulkan/scene_gpu.hpp"
+#include "bolt/vulkan/transport_gpu.hpp"
+
+// Only vk_arch_profile links bolt_vulkan_transport. Build the same implementation
+// into this standalone driver until both executables link the transport target.
+#include "../../src/vulkan/transport_gpu.cpp"
 
 #include "../common/entry.hpp"
 #include "../common/read_frame.hpp"
@@ -50,7 +59,8 @@ namespace {
 
     ImageStats compute_stats(const std::vector<float>& img) {
         ImageStats s{};
-        if (img.empty()) return s;
+        if (img.empty())
+            return s;
         s.min_v = img[0];
         s.max_v = img[0];
         double sum = 0.0;
@@ -59,7 +69,8 @@ namespace {
                 ++s.nan_count;
                 continue;
             }
-            if (v < 0.0f) ++s.neg_count;
+            if (v < 0.0f)
+                ++s.neg_count;
             s.min_v = std::min(s.min_v, v);
             s.max_v = std::max(s.max_v, v);
             sum += static_cast<double>(v);
@@ -69,7 +80,10 @@ namespace {
     }
 
     double rel_l2_colours(const std::vector<Colour>& a, const std::vector<Colour>& b) {
-        const size_t n = std::min(a.size(), b.size());
+        if (a.size() != b.size()) {
+            throw std::runtime_error("Solver result sizes differ");
+        }
+        const size_t n = a.size();
         double diff2 = 0.0, ref2 = 0.0;
         for (size_t i = 0; i < n; ++i) {
             const double dx = static_cast<double>(a[i].x) - static_cast<double>(b[i].x);
@@ -80,6 +94,23 @@ namespace {
                     static_cast<double>(b[i].z) * b[i].z;
         }
         return ref2 > 0.0 ? std::sqrt(diff2 / ref2) : std::sqrt(diff2);
+    }
+
+    bool same_buckets(const RowBuckets& a, const RowBuckets& b) {
+        return a.total_rows == b.total_rows && a.non_empty_rows == b.non_empty_rows && a.empty_rows == b.empty_rows &&
+               a.b1_offset == b.b1_offset && a.b8_offset == b.b8_offset && a.b32_offset == b.b32_offset &&
+               a.b1_count == b.b1_count && a.b8_count == b.b8_count && a.b32_count == b.b32_count &&
+               a.b1_nnz == b.b1_nnz && a.b8_nnz == b.b8_nnz && a.b32_nnz == b.b32_nnz && a.total_nnz == b.total_nnz;
+    }
+
+    size_t nonfinite_count(const GpuSolveResult& result) {
+        size_t count = 0;
+        for (const auto* vec : {&result.u, &result.xu, &result.in_field}) {
+            for (const Colour& v : *vec) {
+                count += !std::isfinite(v.x) + !std::isfinite(v.y) + !std::isfinite(v.z);
+            }
+        }
+        return count;
     }
 
     struct CompareMetrics {
@@ -164,6 +195,9 @@ static int program_main(int argc, char** argv) {
     bool bench_1080p = false;
     bool use_complement = true;
     bool solve_fp16 = false;
+    bool gpu_transport = false;
+    bool verify_transport = false;
+    TransportGpuOptions transport_opts{};
     bool use_wavefront = true;
     bool use_spot_shadow_cull = true;
     bool use_cell_light_mask = true;
@@ -207,6 +241,19 @@ static int program_main(int argc, char** argv) {
             solve_fp16 = true;
         } else if (a == "--no-fp16") {
             solve_fp16 = false;
+        } else if (a == "--gpu-transport") {
+            gpu_transport = true;
+        } else if (a == "--verify-transport") {
+            gpu_transport = true;
+            verify_transport = true;
+        } else if (a == "--transport-samples") {
+            const std::string arg = i + 1 < argc ? argv[++i] : "";
+            const auto end = arg.data() + arg.size();
+            const auto parsed = std::from_chars(arg.data(), end, transport_opts.samples_per_entry);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || transport_opts.samples_per_entry <= 0) {
+                std::fprintf(stderr, "--transport-samples requires a positive integer\n");
+                return 2;
+            }
         } else if (a == "--no-wavefront") {
             use_wavefront = false;
         } else if (a == "--no-shadow-cull") {
@@ -220,7 +267,12 @@ static int program_main(int argc, char** argv) {
             std::printf("Usage: %s [--device N] [--g G] [--reps R] [--n N] [--K K] [--out DIR] [--tag TAG] "
                         "[--cpu-ref|--no-cpu-ref] [--1080p] [--no-complement] [--fp16] [--check-interval N] "
                         "[--no-wavefront] [--no-shadow-cull] [--no-spot-shadow] [--no-cell-mask] "
-                        "[--glass-split N] [--bench-iters N] SCENE WIDTH HEIGHT\n",
+                        "[--gpu-transport] [--transport-samples N] [--verify-transport] "
+                        "[--glass-split N] [--bench-iters N] SCENE WIDTH HEIGHT\n"
+                        "  --gpu-transport builds H on device (default 256 samples per exposed entry).\n"
+                        "  --verify-transport times a separate download and re-upload for solver parity.\n"
+                        "  This check runs with the CPU reference. Use --no-cpu-ref for a resident-only solve.\n"
+                        "  --bench-iters N (N > 1) measures rebuilds with G and solver buffers retained.\n",
                         argv[0]);
             return 0;
         } else {
@@ -242,6 +294,7 @@ static int program_main(int argc, char** argv) {
     if (!explicit_cpu_ref && width * height > 480 * 270) {
         run_cpu_ref = false;
     }
+    verify_transport = gpu_transport && (verify_transport || run_cpu_ref);
 
     std::filesystem::create_directories(out_dir);
 
@@ -262,8 +315,10 @@ static int program_main(int argc, char** argv) {
     keys["g"] = std::to_string(g_samples);
     keys["reps"] = std::to_string(reps);
     keys["out"] = out_dir;
-    if (n_bins > 0) keys["n"] = std::to_string(n_bins);
-    if (k_bins > 0) keys["K"] = std::to_string(k_bins);
+    if (n_bins > 0)
+        keys["n"] = std::to_string(n_bins);
+    if (k_bins > 0)
+        keys["K"] = std::to_string(k_bins);
     const setup::ReadKeys rk = setup::make_read_keys(keys);
     setup::ReadFrame rf;
     setup::build_read_frame(rf, scene_name, width, height, rk, false, true);
@@ -282,17 +337,16 @@ static int program_main(int argc, char** argv) {
                 static_cast<double>(gpu_scene.total_vram_bytes) / (1024.0 * 1024.0), gpu_scene.upload_ms,
                 gpu_scene.blas_build_ms, gpu_scene.tlas_build_ms);
 
-    // 4. Upload Per-Cell Operators + Transport Links & Verify GPU Iterative Solver.
+    // 4. Share the same cell operators, relation and RHS across the solver comparisons.
+    const AssembledScene& scene = rf.frame->scene();
     const EntryRelation* relation = rf.frame->products.has(product::KEPT_RELATION)
                                         ? &rf.frame->products.get<EntryRelation>(product::KEPT_RELATION)
                                         : nullptr;
     const Operators& ops = rf.frame->operators();
-    const Transport transport = make_transport(rf.frame->scene());
     const auto& vec_S = rf.frame->products.get<std::vector<Colour>>(product::S);
     const auto& vec_laid_in = rf.frame->products.get<std::vector<Colour>>(product::LAID_IN);
 
-    GpuCellAssetTable cell_assets = upload_cell_assets(ctx, ops, rf.frame->scene(), relation, solve_fp16);
-    GpuTransportLinks transport_links = upload_transport_links(ctx, transport, rf.frame->scene(), relation, solve_fp16);
+    GpuCellAssetTable cell_assets = upload_cell_assets(ctx, ops, scene, relation, solve_fp16);
 
     GpuSolveOptions solve_opts{};
     solve_opts.max_rounds = static_cast<int>(rk.key("rounds"));
@@ -305,14 +359,14 @@ static int program_main(int argc, char** argv) {
     cpu_solve_opts.max_rounds = solve_opts.max_rounds;
     const auto t_cpu_solve = std::chrono::steady_clock::now();
     const FieldSolution cpu_plain_sol =
-        solve(rf.frame->cells(), ops, rf.frame->scene(), vec_S, vec_laid_in, cpu_solve_opts, relation);
+        solve(rf.frame->cells(), ops, scene, vec_S, vec_laid_in, cpu_solve_opts, relation);
     const double cpu_solve_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu_solve).count();
 
     // 5. Upload Complementary Field for Flight Readout & Build Rasterizer + Shadow Culling Structures.
     const FieldSolution& cpu_sol = rf.frame->solution();
-    GpuFlightField flight_field = upload_flight_field(
-        ctx, *rf.scene, rf.carrier(), rf.frame->scene(), cpu_sol, rf.complement.get(), gpu_scene);
+    GpuFlightField flight_field =
+        upload_flight_field(ctx, *rf.scene, rf.carrier(), scene, cpu_sol, rf.complement.get(), gpu_scene);
     std::printf("[vk_read_scene] Flight Field GPU: patches=%u grid_voxels=%u grid_refs=%u "
                 "VRAM=%.2f MiB (grid=%.2f MiB, complement=%d)\n",
                 flight_field.total_patches, flight_field.total_grid_voxels, flight_field.total_grid_refs,
@@ -354,7 +408,8 @@ static int program_main(int argc, char** argv) {
     read_opts.use_cell_light_mask = use_cell_light_mask && cell_mask.cell_count > 0;
 
     auto median_of = [](std::vector<double> v) -> double {
-        if (v.empty()) return 0.0;
+        if (v.empty())
+            return 0.0;
         std::sort(v.begin(), v.end());
         return v[v.size() / 2];
     };
@@ -371,18 +426,69 @@ static int program_main(int argc, char** argv) {
             (void)flight_reader.read(gpu_scene, wcam, wb, flight_field, wopts);
             const double elapsed =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
-            if (elapsed >= 800.0 && wi >= 8) break;
+            if (elapsed >= 800.0 && wi >= 8)
+                break;
         }
     };
 
     // Persistent multi-frame solver (pipelines + working buffers created once before clock boost).
     SolverGpu solver(ctx);
+    std::optional<TransportBuilderGpu> builder;
+    GpuTransportLinks transport_links{};
+    if (gpu_transport) {
+        builder.emplace(ctx, gpu_scene, scene, transport_opts);
+        builder->run();
+        transport_links = builder->build_solver_links(scene, relation, solve_fp16);
+    } else {
+        transport_links = upload_transport_links(ctx, make_transport(scene), scene, relation, solve_fp16);
+    }
+    const double first_pack_wall_ms = builder ? builder->last_stats().pack_wall_ms : 0.0;
 
     if (bench_iters > 1 || bench_1080p) {
-        boost_gpu_clocks(vis_buf, gpu_cam);
+        if (builder && bench_iters > 1) {
+            // As in vk_arch_profile, use batched builds to keep the GPU busy even for tiny images.
+            const auto start = std::chrono::steady_clock::now();
+            do {
+                builder->run_batch(16);
+            } while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(600));
+        } else {
+            boost_gpu_clocks(vis_buf, gpu_cam);
+        }
         if (spot_maps.spot_count > 0) {
             spot_map_ms = raster.render_spot_shadow_maps(*rf.scene, gpu_scene, spot_maps);
         }
+    }
+
+    double pack_wall_ms = 0.0;
+    double pack_gpu_ms = 0.0;
+    if (builder) {
+        std::vector<double> builds, walls, packs, handoffs;
+        // Benchmark a complete rebuild and handoff with static G and IN flags already on device.
+        // With one iteration, report the first pack including its exact-size H allocations.
+        for (int i = 0; i < bench_iters; ++i) {
+            if (bench_iters > 1) {
+                builder->run();
+                builder->repack_solver_links(transport_links);
+            }
+            const auto stats = builder->last_stats();
+            builds.push_back(stats.gpu_total_ms);
+            walls.push_back(stats.wall_ms);
+            packs.push_back(stats.pack_gpu_ms);
+            handoffs.push_back(stats.pack_wall_ms);
+        }
+        pack_wall_ms = median_of(handoffs);
+        pack_gpu_ms = median_of(packs);
+        const auto stats = builder->last_stats();
+        const RowBuckets& rb = transport_links.h_buckets;
+        std::printf("[vk_read_scene] GPU transport: samples=%u rays=%llu H_nnz=%u G_nnz=%u "
+                    "b1/b8/b32=%u/%u/%u empty=%u | first_links_ms=%.4f (including G and IN) "
+                    "first_pack_wall_ms=%.4f | med/%d build_gpu_ms=%.4f build_wall_ms=%.4f "
+                    "summary_bytes=32 pack_gpu_ms=%.4f pack_wall_ms=%.4f\n",
+                    stats.rays_per_entry, static_cast<unsigned long long>(stats.rays_traced), transport_links.h_nnz,
+                    transport_links.g_nnz, rb.b1_count, rb.b8_count, rb.b32_count, rb.empty_rows,
+                    transport_links.upload_ms, first_pack_wall_ms, bench_iters, median_of(builds), median_of(walls),
+                    pack_gpu_ms, pack_wall_ms);
+        std::fflush(stdout);
     }
 
     // Solve GPU (with optional median over bench_iters using persistent SolverGpu while GPU is boosted).
@@ -404,15 +510,53 @@ static int program_main(int argc, char** argv) {
     }
     const double u_rel = rel_l2_colours(gpu_sol.u, cpu_plain_sol.u);
     const double in_rel = rel_l2_colours(gpu_sol.in_field, cpu_plain_sol.in_field);
+    const size_t nonfinite = nonfinite_count(gpu_sol);
+    bool solve_ok = nonfinite == 0 && std::isfinite(u_rel) && std::isfinite(in_rel);
     std::printf("[vk_read_scene] Solve GPU (%s ci=%d): rounds=%d (cpu=%d) u_rel_L2=%.3e in_rel_L2=%.3e | "
                 "cpu_solve=%.2f ms vs gpu_solve=%.3f ms (med=%.3f ms, %.1fx) "
-                "[transport=%.3f cell=%.3f rel=%.3f reduce=%.3f] | assets_VRAM=%.2f MiB links_VRAM=%.2f MiB\n",
+                "[transport=%.3f cell=%.3f rel=%.3f reduce=%.3f] | assets_VRAM=%.2f MiB links_VRAM=%.2f MiB "
+                "H=%s NaN/Inf=%zu\n",
                 solve_fp16 ? "fp16" : "fp32", check_interval, gpu_sol.rounds, cpu_plain_sol.rounds, u_rel, in_rel,
-                cpu_solve_ms, gpu_sol.total_gpu_ms, solve_med_ms,
-                cpu_solve_ms / std::max<double>(1e-3, solve_med_ms), gpu_sol.transport_gpu_ms,
-                gpu_sol.cell_apply_gpu_ms, gpu_sol.relation_gpu_ms, gpu_sol.reduce_gpu_ms,
+                cpu_solve_ms, gpu_sol.total_gpu_ms, solve_med_ms, cpu_solve_ms / std::max<double>(1e-3, solve_med_ms),
+                gpu_sol.transport_gpu_ms, gpu_sol.cell_apply_gpu_ms, gpu_sol.relation_gpu_ms, gpu_sol.reduce_gpu_ms,
                 static_cast<double>(cell_assets.vram_bytes) / (1024.0 * 1024.0),
-                static_cast<double>(transport_links.vram_bytes) / (1024.0 * 1024.0));
+                static_cast<double>(transport_links.vram_bytes) / (1024.0 * 1024.0), gpu_transport ? "GPU" : "CPU",
+                nonfinite);
+
+    // Diagnostic only. Both reference solves run after the resident solve and outside its timings.
+    if (verify_transport) {
+        for (const bool same_h : {true, false}) {
+            using Timer = std::chrono::steady_clock;
+            const auto start = Timer::now();
+            const Transport reference = same_h ? builder->download_transport() : make_transport(scene);
+            const auto upload_start = Timer::now();
+            GpuTransportLinks ref = upload_transport_links(ctx, reference, scene, relation, solve_fp16);
+            const auto end = Timer::now();
+            const bool buckets_match = same_buckets(transport_links.h_buckets, ref.h_buckets);
+            const auto result = solver.solve(cell_assets, ref, vec_S, vec_laid_in, solve_opts);
+            destroy_transport_links(ctx, ref);
+            const double u = rel_l2_colours(gpu_sol.u, result.u);
+            const double xu = rel_l2_colours(gpu_sol.xu, result.xu);
+            const double in = rel_l2_colours(gpu_sol.in_field, result.in_field);
+            const size_t bad = nonfinite_count(result);
+            const double limit = solve_fp16 ? 1e-4 : 1e-6;
+            const bool ok = bad == 0 && (same_h ? buckets_match && u < limit && xu < limit && in < limit : u <= 0.012);
+            std::printf("[vk_read_scene] GPU H vs %s: rounds=%d/%d u_rel_L2=%.8e xu_rel_L2=%.8e in_rel_L2=%.8e "
+                        "NaN/Inf=%zu gate=%s\n",
+                        same_h ? "re-uploaded GPU H" : "CPU make_transport H", gpu_sol.rounds, result.rounds, u, xu, in,
+                        bad, ok ? "PASS" : "FAIL");
+            if (same_h) {
+                const double download_ms = std::chrono::duration<double, std::milli>(upload_start - start).count();
+                const double upload_ms = std::chrono::duration<double, std::milli>(end - upload_start).count();
+                std::printf("[vk_read_scene] H handoff: buckets=%s download_ms=%.4f reupload_ms=%.4f "
+                            "roundtrip_ms=%.4f vs pack_wall_ms=%.4f pack_gpu_ms=%.4f\n",
+                            buckets_match ? "match" : "mismatch", download_ms, upload_ms, download_ms + upload_ms,
+                            pack_wall_ms, pack_gpu_ms);
+            }
+            solve_ok = solve_ok && ok;
+        }
+    }
+    builder.reset();
 
     // 6. Classic VkRenderPass Camera Visibility Rasterization + GPU Flight Readout.
     std::vector<double> vis_times, flight_times, diff_times, wf_times;
@@ -441,8 +585,8 @@ static int program_main(int argc, char** argv) {
                 read_opts.use_cell_light_mask ? 1 : 0, vis_gpu_ms, flight_gpu_ms, diff_gpu_ms, wf_gpu_ms,
                 vis_gpu_ms + flight_gpu_ms, static_cast<unsigned long long>(gpu_read.shadow_rays_traced),
                 static_cast<unsigned long long>(gpu_read.sharp_segments_traced),
-                static_cast<unsigned long long>(gpu_read.wavefront_pixels), st.mean, st.min_v, st.max_v,
-                st.nan_count, st.neg_count);
+                static_cast<unsigned long long>(gpu_read.wavefront_pixels), st.mean, st.min_v, st.max_v, st.nan_count,
+                st.neg_count);
 
     // Save GPU output (.npy + tone-mapped .ppm).
     std::vector<Real> gpu_rgb_real(gpu_read.rgb.begin(), gpu_read.rgb.end());
@@ -499,18 +643,19 @@ static int program_main(int argc, char** argv) {
         const double wf1080_ms = median_of(w1080);
         const double total_read_1080_ms = vis1080_ms + fl1080_ms;
         const double total_frame_gpu_ms = solve_med_ms + total_read_1080_ms + spot_map_ms;
-        std::printf("[vk_read_scene] 1080p PROFILE (%s, 1920x1080 g=%d reps=%d, %s ci=%d wf=%d spot=%d mask=%d, med/%d): "
-                    "solve_gpu=%.3f ms | spot_map=%.3f ms | cam_vis=%.3f ms | flight_read=%.3f ms (diff=%.3f wf=%.3f) | "
-                    "read_total=%.3f ms (%.1f FPS) | solve+read=%.3f ms (%.1f FPS) | "
-                    "shadow_rays=%llu sharp_segs=%llu wf_px=%llu\n",
-                    scene_name.c_str(), g_samples, reps, solve_fp16 ? "fp16" : "fp32", check_interval,
-                    use_wavefront ? 1 : 0, read_opts.use_spot_shadow_cull ? 1 : 0,
-                    read_opts.use_cell_light_mask ? 1 : 0, iters, solve_med_ms, spot_map_ms, vis1080_ms, fl1080_ms,
-                    diff1080_ms, wf1080_ms, total_read_1080_ms, 1000.0 / std::max<double>(1e-3, total_read_1080_ms),
-                    total_frame_gpu_ms, 1000.0 / std::max<double>(1e-3, total_frame_gpu_ms),
-                    static_cast<unsigned long long>(r1080.shadow_rays_traced),
-                    static_cast<unsigned long long>(r1080.sharp_segments_traced),
-                    static_cast<unsigned long long>(r1080.wavefront_pixels));
+        std::printf(
+            "[vk_read_scene] 1080p PROFILE (%s, 1920x1080 g=%d reps=%d, %s ci=%d wf=%d spot=%d mask=%d, med/%d): "
+            "solve_gpu=%.3f ms | spot_map=%.3f ms | cam_vis=%.3f ms | flight_read=%.3f ms (diff=%.3f wf=%.3f) | "
+            "read_total=%.3f ms (%.1f FPS) | solve+read=%.3f ms (%.1f FPS) | "
+            "shadow_rays=%llu sharp_segs=%llu wf_px=%llu\n",
+            scene_name.c_str(), g_samples, reps, solve_fp16 ? "fp16" : "fp32", check_interval, use_wavefront ? 1 : 0,
+            read_opts.use_spot_shadow_cull ? 1 : 0, read_opts.use_cell_light_mask ? 1 : 0, iters, solve_med_ms,
+            spot_map_ms, vis1080_ms, fl1080_ms, diff1080_ms, wf1080_ms, total_read_1080_ms,
+            1000.0 / std::max<double>(1e-3, total_read_1080_ms), total_frame_gpu_ms,
+            1000.0 / std::max<double>(1e-3, total_frame_gpu_ms),
+            static_cast<unsigned long long>(r1080.shadow_rays_traced),
+            static_cast<unsigned long long>(r1080.sharp_segments_traced),
+            static_cast<unsigned long long>(r1080.wavefront_pixels));
         raster.destroy_visibility_buffer(vb1080);
     }
 
@@ -523,7 +668,7 @@ static int program_main(int argc, char** argv) {
     destroy_cell_assets(ctx, cell_assets);
     destroy_scene(ctx, gpu_scene);
 
-    return (st.nan_count == 0 && st.neg_count == 0) ? 0 : 1;
+    return (solve_ok && st.nan_count == 0 && st.neg_count == 0) ? 0 : 1;
 }
 
 int main(int argc, char** argv) {

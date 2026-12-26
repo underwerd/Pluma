@@ -6,11 +6,13 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "bolt/backend/assembly/assembled.hpp"
 #include "bolt/backend/solve/transport.hpp"
 #include "bolt/vulkan/context.hpp"
+#include "bolt/vulkan/operators_gpu.hpp"
 #include "bolt/vulkan/scene_gpu.hpp"
 
 namespace bolt::vk {
@@ -60,13 +62,15 @@ namespace bolt::vk {
         double gpu_csr_ms = 0.0;      // GPU timestamps: CSR row histogram, scan, scatter
         double wall_ms = 0.0;         // host wall ms including queue fence wait (no download)
         double download_ms = 0.0;     // host wall ms downloading H CSR + sink to CPU
+        double pack_gpu_ms = 0.0;     // GPU timestamps of both H passes, including the summary copy
+        double pack_wall_ms = 0.0;    // H handoff including allocation, submissions, fences and summary readback
         uint64_t rays_traced = 0;     // exposed_out_count * rays_per_entry
         uint32_t rays_per_entry = 0;  // exact stratified tensor-product rays per exposed out-entry
         uint32_t pos_side = 0;        // position stratum grid pos_side x pos_side
         uint32_t dir_side = 0;        // direction stratum grid dir_side x dir_side
         uint32_t exposed_out_count = 0;
         uint32_t entry_count = 0;
-        uint32_t h_nnz = 0;  // populated on download (or last known GPU count after run)
+        uint32_t h_nnz = 0;  // populated by build_solver_links or download_transport
         uint64_t vram_bytes = 0;
     };
 
@@ -84,6 +88,14 @@ namespace bolt::vk {
         // and returns per-build GPU timestamp stats (gpu_total_ms, gpu_trace_ms, gpu_csr_ms) for each.
         std::vector<TransportGpuStats> run_batch(uint32_t repeats);
 
+        // Pack the latest build on device. Only a 32-byte H summary crosses to the host.
+        // The caller owns all buffers independently of the builder. Free with destroy_transport_links().
+        GpuTransportLinks build_solver_links(const AssembledScene& scene, const EntryRelation* relation = nullptr,
+                                             bool fp16_weights = false);
+        // Refresh H after another run with the same numbering, G and precision.
+        // Reuse the caller's allocations while the new CSR fits.
+        void repack_solver_links(GpuTransportLinks& links);
+
         // Downloads the most recently built H CSR and sink as a SPARSE Transport.
         Transport download_transport();
         TransportGpuStats last_stats() const { return stats_; }
@@ -100,6 +112,7 @@ namespace bolt::vk {
 
     private:
         void ensure_coo_capacity(uint64_t entries);
+        void submit(const std::function<void(VkCommandBuffer)>& record);
         void write_descriptors();
         void record_build(VkCommandBuffer cmd, uint32_t total_rays, uint32_t pos_side, uint32_t dir_side,
                           bool with_timestamps);
@@ -118,6 +131,9 @@ namespace bolt::vk {
         float default_tmax_ = 0.0f;
 
         ComputePipeline pipe_{};
+        ComputePipeline pack_pipe_{};
+        VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+        VkFence fence_ = VK_NULL_HANDLE;
         TimestampProfiler profiler_{};
         uint64_t coo_capacity_ = 0;
 
@@ -135,7 +151,8 @@ namespace bolt::vk {
         GpuBuffer ctrl_buf_{};      // uint[4]: [0] COO append cursor
         GpuBuffer sink_buf_{};      // float[entry_count]
         GpuBuffer row_ptr_buf_{};   // uint[entry_count + 1]
-        GpuBuffer scan_tmp_buf_{};  // uint[num_chunks + entry_count]: block sums + row cursors
+        GpuBuffer scan_tmp_buf_{};  // block sums + row cursors, reused for pack summary + row ranks
+        GpuBuffer summary_buf_{};   // mapped readback of the 32-byte solver summary
         GpuBuffer indirect_buf_{};  // VkDispatchIndirectCommand (3 uints)
         GpuBuffer coo_buf_{};       // uvec4[max_coo]: (row, col, floatBits(val), 0)
         GpuBuffer csr_kv_buf_{};    // uvec2[max_coo]: (col, floatBits(val))

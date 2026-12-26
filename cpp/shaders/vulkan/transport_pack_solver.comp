@@ -1,0 +1,125 @@
+#version 460
+
+// Turn transport_build's interleaved CSR into solve_transport's scalar CSR and
+// compact row list. The builder no longer needs its scan scratch after scatter.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Control { uint nnz; } ctrl;
+layout(std430, binding = 1) readonly buffer RowPtr { uint v[]; } row_ptr;
+layout(std430, binding = 2) readonly buffer CsrKv { uvec2 v[]; } csr_kv;
+layout(std430, binding = 3) buffer Scratch {
+    // Only this 32-byte prefix (PackSummary) is copied to the host.
+    uint nnz;
+    uint counts[3];
+    uint weights[3];
+    uint row_end;
+    uint rank[];
+} scratch;
+layout(std430, binding = 4) writeonly buffer SolverRows { uint v[]; } h_row_ptr;
+layout(std430, binding = 5) writeonly buffer SolverCols { uint v[]; } h_col_idx;
+layout(std430, binding = 6) writeonly buffer SolverVals { uint v[]; } h_vals;
+layout(std430, binding = 7) writeonly buffer SolverBuckets { uvec4 v[]; } h_bucket_info;
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint rows;
+    uint fp16;
+    uint use_b8;
+} pc;
+
+uint bucket(uint len) {
+    return len <= 16u ? 0u : (pc.use_b8 != 0u && len <= 128u ? 1u : 2u);
+}
+
+shared uint counts[3];
+shared uint weights[3];
+shared uint bases[3];
+
+// Reserve a contiguous range per workgroup in each bucket. Empty rows take no
+// slots. Row order within a bucket cannot affect the sum within a CSR row.
+void classify(uint r) {
+    uint lane = gl_LocalInvocationID.x;
+    if (lane < 3u) {
+        counts[lane] = 0u;
+        weights[lane] = 0u;
+    }
+    barrier();
+
+    if (r == 0u) {
+        scratch.nnz = ctrl.nnz;
+        scratch.row_end = row_ptr.v[pc.rows];
+        h_row_ptr.v[pc.rows] = scratch.row_end;
+    }
+    uint len = 0u;
+    uint b = 0u;
+    uint slot = 0u;
+    if (r < pc.rows) {
+        uint begin = row_ptr.v[r];
+        h_row_ptr.v[r] = begin;
+        len = row_ptr.v[r + 1u] - begin;
+        if (len != 0u) {
+            b = bucket(len);
+            slot = atomicAdd(counts[b], 1u);
+            atomicAdd(weights[b], len);
+        }
+    }
+    barrier();
+    if (lane < 3u && counts[lane] != 0u) {
+        bases[lane] = atomicAdd(scratch.counts[lane], counts[lane]);
+        atomicAdd(scratch.weights[lane], weights[lane]);
+    }
+    barrier();
+    if (len != 0u) {
+        scratch.rank[r] = bases[b] + slot;
+    }
+}
+
+void pack_rows(uint r) {
+    if (r >= pc.rows) {
+        return;
+    }
+    uint begin = row_ptr.v[r];
+    uint end = row_ptr.v[r + 1u];
+    if (begin != end) {
+        uint b = bucket(end - begin);
+        uint base = (b > 0u ? scratch.counts[0] : 0u) + (b > 1u ? scratch.counts[1] : 0u);
+        h_bucket_info.v[base + scratch.rank[r]] = uvec4(begin, end, r, r);
+    }
+}
+
+// Match upload_transport_links' finite half conversion and odd tail padding.
+float half_input(uint bits) {
+    float f = uintBitsToFloat(bits);
+    return isnan(f) ? 0.0 : clamp(f, -65504.0, 65504.0);
+}
+
+void pack_weights(uint i) {
+    uint j = pc.fp16 != 0u ? 2u * i : i;
+    if (j >= ctrl.nnz) {
+        return;
+    }
+    uvec2 a = csr_kv.v[j];
+    h_col_idx.v[j] = a.x;
+    if (pc.fp16 == 0u) {
+        h_vals.v[i] = a.y;
+    } else {
+        // One invocation owns the whole word, even across a row boundary.
+        vec2 w = vec2(half_input(a.y), 0.0);
+        if (j + 1u < ctrl.nnz) {
+            uvec2 b = csr_kv.v[j + 1u];
+            h_col_idx.v[j + 1u] = b.x;
+            w.y = half_input(b.y);
+        }
+        h_vals.v[i] = packHalf2x16(w);
+    }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (pc.mode == 0u) {
+        classify(i);
+    } else {
+        pack_rows(i);
+        pack_weights(i);
+    }
+}
