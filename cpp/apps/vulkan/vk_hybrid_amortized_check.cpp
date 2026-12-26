@@ -489,9 +489,10 @@ namespace {
             if (!dir.empty())
                 fs::create_directories(dir);
         }
-        Pixels render(const GpuScene& scene, const GpuFlightField& field, int g) {
+        Pixels render(const GpuScene& scene, const GpuFlightField& field, int g, bool download_rgb = true) {
             GpuReadOptions read;
             read.g = g;
+            read.download_rgb = download_rgb;
             read.stream = in.data.stream;
             read.spot_shadow_maps = spots.spot_count ? &spots : nullptr;
             read.cell_light_mask = mask.cell_count ? &mask : nullptr;
@@ -554,6 +555,41 @@ namespace {
                         "patch_ms=%.6f total_ms=%.6f max_ms=%.6f within_budget=%d/30\n",
                         model.input.data.name.c_str(), scenario.c_str(), g, k, first35, first40, median(solve),
                         median(patch), median(total), *std::max_element(total.begin(), total.end()), under);
+        }
+    }
+
+    // Every frame changes the sources. Render between steps but only download
+    // the last off/on pair. Timing never includes Flight or diagnostics.
+    void alternating(AmortizedSolverGpu& solver, View& view, int g, const Model& model, const DynamicLightScale& target,
+                     const GpuSolveResult& ref, const Image& gt, const std::string& scenario) {
+        const auto lit = model.uniform(white);
+        Image original(view.render(model.input.gpu.scene, model.input.gpu.field, g));
+        for (uint32_t k : {2u, 4u}) {
+            solver.step_frame(k, lit);
+            view.render(solver.flight_scene(), solver.flight_field(), g, false);
+            std::vector<double> solve, patch, total;
+            double changed = 0, restored = 0, error = 0;
+            for (int i = 0; i < 30; ++i) {
+                solver.step_frame(k, (i % 2) ? lit : target);
+                auto rgb = view.render(solver.flight_scene(), solver.flight_field(), g, i >= 28);
+                auto t = solver.last_timing();
+                solve.push_back(t.solve_step_gpu_ms);
+                patch.push_back(t.patch_update_gpu_ms);
+                total.push_back(solve.back() + patch.back());
+                if (i == 28) {
+                    changed = Image(std::move(rgb)).psnr(gt);
+                    error = relative(download(model.input.gpu.ctx, solver.u()), ref.u);
+                }
+                if (i == 29)
+                    restored = Image(std::move(rgb)).psnr(original);
+            }
+            const int hits = std::count_if(total.begin(), total.end(), [](double t) { return t <= 2; });
+            std::printf("alternating scene=%s scenario=%s g=%d k=%u solve_ms=%.6f patch_ms=%.6f total_ms=%.6f "
+                        "max_ms=%.6f within_budget=%d/30 change_psnr=%.5f restored_psnr=%.5f u_rel_L2=%.8g\n",
+                        model.input.data.name.c_str(), scenario.c_str(), g, k, median(solve), median(patch),
+                        median(total), *std::max_element(total.begin(), total.end()), hits, changed, restored, error);
+            if (!(restored > 80) || error >= 0.005)
+                throw std::runtime_error("alternating light parity failure");
         }
     }
 
@@ -669,6 +705,8 @@ namespace {
                 }
                 if (test.response)
                     step_response(solver, view, g, model, target, ref, gt, name, full);
+                if (cache && (test.response || name == "off"))
+                    alternating(solver, view, g, model, target, ref, gt, name);
             }
         }
     }
