@@ -129,6 +129,9 @@ namespace bolt::vk {
         // Optional independent queue. Callers own its command pool and resource transfers.
         VkQueue async_queue() const { return async_queue_; }
         uint32_t async_queue_family() const { return async_queue_family_; }
+        // Use existing single-queue executors on the secondary queue with a separate
+        // pool. The parent context must outlive the view and all its submissions.
+        VkContext async_context() const;
         // Device-scope clock (clockRealtimeEXT). Subgroup-only clocks do not qualify.
         bool has_shader_clock() const { return shader_clock_; }
         VkCommandPool command_pool() const { return command_pool_; }
@@ -186,6 +189,9 @@ namespace bolt::vk {
         static std::string shader_path(const std::string& spv_filename);
 
     private:
+        struct AsyncView {};
+        VkContext(const VkContext& parent, AsyncView);
+        bool owns_device_ = true;
         VkInstance instance_ = VK_NULL_HANDLE;
         VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
         VkDevice device_ = VK_NULL_HANDLE;

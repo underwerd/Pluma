@@ -418,7 +418,32 @@ namespace bolt::vk {
         BOLT_VK_CHECK(vkCreateCommandPool(device_, &cpci, nullptr, &command_pool_));
     }
 
+    VkContext VkContext::async_context() const {
+        if (!async_queue_) {
+            throw std::runtime_error("VkContext: secondary compute queue unavailable");
+        }
+        return VkContext(*this, AsyncView{});
+    }
+
+    VkContext::VkContext(const VkContext& parent, AsyncView)
+        : pfn_get_buffer_device_address(parent.pfn_get_buffer_device_address), pfn_create_as(parent.pfn_create_as),
+          pfn_destroy_as(parent.pfn_destroy_as), pfn_get_as_build_sizes(parent.pfn_get_as_build_sizes),
+          pfn_cmd_build_as(parent.pfn_cmd_build_as), pfn_get_as_device_address(parent.pfn_get_as_device_address),
+          owns_device_(false), instance_(parent.instance_), physical_device_(parent.physical_device_),
+          device_(parent.device_), queue_(parent.async_queue_), queue_family_(parent.async_queue_family_),
+          shader_clock_(parent.shader_clock_), features_(parent.features_) {
+        VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pool.queueFamilyIndex = queue_family_;
+        BOLT_VK_CHECK(vkCreateCommandPool(device_, &pool, nullptr, &command_pool_));
+    }
+
     VkContext::~VkContext() {
+        if (!owns_device_) {
+            vkQueueWaitIdle(queue_);
+            vkDestroyCommandPool(device_, command_pool_, nullptr);
+            return;
+        }
         if (device_ != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(device_);
             if (command_pool_ != VK_NULL_HANDLE) {
