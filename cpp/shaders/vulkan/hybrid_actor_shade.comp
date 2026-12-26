@@ -8,6 +8,8 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const uint PASS = 0u; // 0 = static probes, 1 = actor, 2 = room delta, 3 = filter
 
+layout(constant_id = 1) const uint AREA_BUDGET = 0u;
+
 struct Vertex { vec4 position_part; vec4 normal_material; };
 struct Cell { vec4 lo; vec4 hi; };
 layout(binding = 29) uniform accelerationStructureEXT combined_tlas;
@@ -19,6 +21,7 @@ layout(std430, binding = 33) readonly buffer Frame {
     vec4 model[3];
     vec4 prior[3];
     vec4 base_scale;
+    vec4 probe_gain;
 };
 layout(std430, binding = 34) readonly buffer Cells { Cell cells[]; };
 layout(std430, binding = 35) buffer Probes { vec4 irradiance[]; };
@@ -100,7 +103,10 @@ float actor_distance(vec3 p, vec3 d, float limit) {
            rayQueryGetIntersectionTEXT(q, true) : limit;
 }
 
-// One quadrature point per emitting triangle, with projected solid angle and inverse square falloff.
+// Exhaustive by default. A bounded preview uses midpoint quadrature in equal
+// strata of the emitter list. This is a stable approximation, not a PT sampler.
+uint area_count() { return AREA_BUDGET == 0u ? info.counts0.w : min(info.counts0.w, AREA_BUDGET); }
+
 BoltLampDraw lamp(uint i, vec3 p, vec3 b, out int light) {
     light = -1;
     if (i < info.counts1.x) return bolt_eval_point_lamp(point_lamps[i], p);
@@ -109,6 +115,8 @@ BoltLampDraw lamp(uint i, vec3 p, vec3 b, out int light) {
     i -= info.counts1.y;
     if (i < info.counts1.z) return bolt_eval_directional_lamp(dir_lamps[i], vec2(0.5));
     i -= info.counts1.z;
+    float scale = float(info.counts0.w) / float(area_count());
+    i = min(info.counts0.w - 1u, uint((float(i) + 0.5) * scale));
     light = area_lights[i].ids.x;
     GpuTriangleMeta t = tris[light];
     vec3 v = b.x * t.p0_u0.xyz + b.y * t.p1_v0.xyz + b.z * t.p2_u1.xyz - p;
@@ -118,11 +126,11 @@ BoltLampDraw lamp(uint i, vec3 p, vec3 b, out int light) {
     l.direction = v / l.distance;
     float c = dot(-l.direction, t.geo_n_v1.xyz);
     if ((t.ids0.z & TRI_FLAG_TWO_SIDED) != 0) c = abs(c);
-    l.value = mats[t.ids0.x].emitted_roughness.xyz * min(2.0 * BOLT_PI, max(0.0, c) * area_lights[i].metrics.x / r2);
+    l.value = scale * mats[t.ids0.x].emitted_roughness.xyz * min(2.0 * BOLT_PI, max(0.0, c) * area_lights[i].metrics.x / r2);
     return l;
 }
 
-uint lamp_count() { return info.counts0.w + info.counts1.x + info.counts1.y + info.counts1.z; }
+uint lamp_count() { return area_count() + info.counts1.x + info.counts1.y + info.counts1.z; }
 
 vec3 direct(accelerationStructureEXT tree, vec3 p, vec3 n, vec3 view, float gloss) {
     vec3 e = vec3(0);
@@ -223,7 +231,7 @@ uint surface_cell(vec3 p, vec3 n) {
 }
 
 vec4 gather(vec3 p, vec3 n) {
-    vec4 e = interior(p, n);
+    vec4 e = interior(p, n) * probe_gain.x;
     uint cell = surface_cell(p, n);
     if (cell >= info.counts2.z || cell_ranges[cell].patch_count == 0u) return e;
     GpuCellGridDesc gd = grid_descs[cell];

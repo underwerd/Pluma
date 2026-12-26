@@ -198,9 +198,9 @@ namespace bolt::vk {
         struct FrameData {
             GpuCamera previous;
             VkTransformMatrixKHR model, prior;
-            F4 base_scale;
+            F4 base_scale, probe_gain;
         };
-        static_assert(sizeof(FlightPush) == 112 && sizeof(FrameData) == 192);
+        static_assert(sizeof(FlightPush) == 112 && sizeof(FrameData) == 208);
 
         struct DeformPush {
             VkTransformMatrixKHR transform;
@@ -240,7 +240,7 @@ namespace bolt::vk {
         GpuCamera last_camera{};
         VkTransformMatrixKHR last_model{};
 
-        void make_lighting(const GpuFlightField& field, const GpuBuffer& rgb);
+        void make_lighting(const GpuFlightField& field, const GpuBuffer& rgb, uint32_t area_budget);
 
         Impl(const VkContext& c, const GpuScene& s, const GpuVisibilityBuffer& v)
             : ctx(c), scene(s), vis(v), profiler(ctx.create_profiler(8)) {}
@@ -477,8 +477,11 @@ namespace bolt::vk {
         return impl_->prev;
     }
 
-    std::vector<TimestampScope> HybridDynamicActorGpu::render(const GpuCamera& cam, const ActorPose& pose, bool reset) {
+    std::vector<TimestampScope> HybridDynamicActorGpu::render(const GpuCamera& cam, const ActorPose& pose, bool reset,
+                                                             float probe_gain) {
         auto& g = *impl_;
+        if (!(probe_gain >= 0 && std::isfinite(probe_gain)))
+            throw std::invalid_argument("Invalid probe gain");
         if (cam.width != g.vis.width || cam.height != g.vis.height ||
             !(pose.scale > 0 && pose.breadth > 0 && pose.breadth <= 1))
             throw std::invalid_argument("Invalid actor camera dimensions, scale or breadth");
@@ -486,7 +489,8 @@ namespace bolt::vk {
         const bool cut = reset || g.first;
         if (g.frame) {
             FrameData data{
-                cut ? cam : g.last_camera, model, cut ? model : g.last_model, {pose.x, pose.y, pose.z, pose.scale}};
+                cut ? cam : g.last_camera, model, cut ? model : g.last_model,
+                {pose.x, pose.y, pose.z, pose.scale}, {probe_gain, 0, 0, 0}};
             g.ctx.upload_buffer(g.frame, &data, sizeof(data));
         }
         g.ctx.immediate_submit([&](VkCommandBuffer cmd) {
@@ -528,7 +532,8 @@ namespace bolt::vk {
         return g.profiler.resolve();
     }
 
-    void HybridDynamicActorGpu::Impl::make_lighting(const GpuFlightField& field, const GpuBuffer& rgb) {
+    void HybridDynamicActorGpu::Impl::make_lighting(const GpuFlightField& field, const GpuBuffer& rgb,
+                                                     uint32_t area_budget) {
         const VkDeviceSize pixels = VkDeviceSize(vis.width) * vis.height;
         if (frame || !field.grid_descs || !rgb || rgb.size < pixels * 3 * sizeof(float))
             throw std::invalid_argument("Expected one static field and matching RGB buffer");
@@ -599,8 +604,9 @@ namespace bolt::vk {
             add(t.first, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
 
         auto specialize = [&](ComputePipeline& pipe, uint32_t mode) {
-            const VkSpecializationMapEntry entry{0, 0, sizeof(mode)};
-            const VkSpecializationInfo spec{1, &entry, sizeof(mode), &mode};
+            const uint32_t args[] = {mode, area_budget};
+            const VkSpecializationMapEntry entries[] = {{0, 0, sizeof(mode)}, {1, sizeof(mode), sizeof(area_budget)}};
+            const VkSpecializationInfo spec{2, entries, sizeof(args), args};
             pipe = ctx.create_compute_pipeline(ctx.shader_path("hybrid_actor_shade.comp.spv"), bindings,
                                                sizeof(FlightPush), &spec);
             for (const auto& [slot, buf] : buffers)
@@ -636,8 +642,9 @@ namespace bolt::vk {
         ctx.destroy_compute_pipeline(bake);
     }
 
-    void HybridDynamicActorGpu::bind_flight(const GpuFlightField& field, const GpuBuffer& static_rgb) {
-        impl_->make_lighting(field, static_rgb);
+    void HybridDynamicActorGpu::bind_flight(const GpuFlightField& field, const GpuBuffer& static_rgb,
+                                            uint32_t area_budget) {
+        impl_->make_lighting(field, static_rgb, area_budget);
     }
 
     const GpuBuffer& HybridDynamicActorGpu::output() const {

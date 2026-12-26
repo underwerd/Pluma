@@ -39,14 +39,18 @@ namespace bolt::vk {
         // Optional lighting. The field and tightly packed linear float RGB storage buffer
         // remain borrowed until destruction. Update RGB contents after a camera change.
         // Bake once per static field. Without this call render only updates geometry and visibility.
-        void bind_flight(const GpuFlightField&, const GpuBuffer& static_rgb);
+        // An optional area_budget limits actor quadrature on many-light scenes.
+        // The default (zero) preserves exhaustive evaluation.
+        void bind_flight(const GpuFlightField&, const GpuBuffer& static_rgb, uint32_t area_budget = 0);
         const GpuBuffer& output() const;    // vec4 linear RGB, actor field luminance or room contact AO in w
         const GpuBuffer& indirect() const;  // actor pixels only, vec4 incident GI and world normal.x
         const GpuBuffer& motion() const;    // RG16F, previous minus current pixel centres
         VkBufferView motion_view() const;
 
         // Synchronous single-queue submission. Reset history on a camera cut.
-        std::vector<TimestampScope> render(const GpuCamera&, const ActorPose&, bool reset_history = false);
+        // probe_gain is relative to the static field at bind_flight time.
+        std::vector<TimestampScope> render(const GpuCamera&, const ActorPose&, bool reset_history = false,
+                                           float probe_gain = 1.0f);
         const AccelerationStructure& combined_tlas() const;
         uint32_t triangle_count() const;
         const GpuBuffer& curr_verts() const;  // ActorVertex[3 * triangle_count], local
