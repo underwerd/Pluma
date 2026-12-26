@@ -34,7 +34,9 @@ layout(std430, set = 0, binding = 15) readonly buffer CellFieldRangeBuf { GpuCel
 layout(std430, set = 0, binding = 16) readonly buffer PatchFieldBuf { GpuPatchField patches[]; };
 layout(std430, set = 0, binding = 17) readonly buffer TriFieldBuf { vec4 tri_field_irradiance[]; };
 layout(std430, set = 0, binding = 18) writeonly buffer OutRgbBuf { float out_rgb[]; };
-// counters[0] = shadow rays, counters[1] = sharp segments, counters[2] = wavefront pixel count.
+// counters[0] = shadow rays, counters[1] = sharp segments, counters[2] = Q0 alpha count,
+// counters[3] = Q1 narrow-metal count, counters[4] = Q2 sharp count (initial + forwarded),
+// counters[5] = initial Q2 sharp count (set by prepare stage 0).
 layout(std430, set = 0, binding = 19) buffer StatsBuf { uint counters[]; };
 layout(std430, set = 0, binding = 20) readonly buffer GridDescBuf { GpuCellGridDesc grid_descs[]; };
 layout(std430, set = 0, binding = 21) readonly buffer GridVoxelPtrBuf { uint grid_voxel_ptr[]; };
@@ -595,28 +597,11 @@ vec3 eval_direct_lighting(uint cell_id, uint tri_id, GpuTriangleMeta tm, GpuMate
     return direct;
 }
 
-#ifdef BOLT_FLIGHT_WAVEFRONT
+#if defined(BOLT_FLIGHT_WAVEFRONT) || defined(BOLT_FLIGHT_NEED_TRACE)
 
 // ---------------------------------------------------------------------------------------------
-// Unified RayTask stack (mirrors, smooth glass Fresnel split, narrow glossy VNDF, alpha pass-through)
-// Only compiled into flight_wavefront.comp and flight_read.comp, never flight_diffuse.comp.
+// Closest-hit trace with alpha coverage stochastic pass-through (shared by sharp & split queues).
 // ---------------------------------------------------------------------------------------------
-
-const uint TASK_FLAG_USE_VIS0         = 1u;
-const uint TASK_FLAG_SKIP_FIRST_EMIT  = 2u;
-const uint TASK_FLAG_NO_GLOSSY        = 4u;
-const uint TASK_FLAG_ONE_NEE          = 8u;
-
-struct RayTask {
-    vec3 orig;
-    vec3 dir;
-    vec3 thr;
-    int skip_tri;
-    int skip_plane;
-    int inside_mat;
-    uint depth;
-    uint flags;
-};
 
 RayHit trace_closest(vec3 origin, vec3 dir, float t_min, float t_max, int skip_tri, int skip_plane,
                      uint64_t ev_hash, inout uint pass_draw) {
@@ -672,6 +657,35 @@ RayHit trace_closest(vec3 origin, vec3 dir, float t_min, float t_max, int skip_t
     return rh;
 }
 
+#endif  // BOLT_FLIGHT_WAVEFRONT || BOLT_FLIGHT_NEED_TRACE
+
+#ifdef BOLT_FLIGHT_WAVEFRONT
+
+// ---------------------------------------------------------------------------------------------
+// Unified RayTask stack (mirrors, smooth glass Fresnel split, narrow glossy VNDF, alpha pass-through)
+// Only compiled into flight_wavefront.comp, flight_wf_sharp.comp and flight_read.comp.
+// ---------------------------------------------------------------------------------------------
+
+const uint TASK_FLAG_USE_VIS0         = 1u;
+const uint TASK_FLAG_SKIP_FIRST_EMIT  = 2u;
+const uint TASK_FLAG_NO_GLOSSY        = 4u;
+const uint TASK_FLAG_ONE_NEE          = 8u;
+
+struct RayTask {
+    vec3 orig;
+    vec3 dir;
+    vec3 thr;
+    int skip_tri;
+    int skip_plane;
+    int inside_mat;
+    uint depth;
+    uint flags;
+};
+
+#ifndef BOLT_FLIGHT_STACK_CAP
+#define BOLT_FLIGHT_STACK_CAP 8
+#endif
+
 void shade_full_pixel(uint pixel_idx, uint px, uint py) {
     uint64_t stream = (uint64_t(pc.stream_hi) << 32) | uint64_t(pc.stream_lo);
     uint64_t path_hash = bolt_key_path(stream, uint64_t(pixel_idx));
@@ -711,7 +725,7 @@ void shade_full_pixel(uint pixel_idx, uint px, uint py) {
                              : bolt_key_path(stream, uint64_t(pixel_idx) * 257UL + uint64_t(s));
         uint pass_draw = 0u;
 
-        RayTask stack[8];
+        RayTask stack[BOLT_FLIGHT_STACK_CAP];
         int stack_top = 0;
         stack[stack_top++] = RayTask(pc.cam.eye_tanx.xyz, ray_dir, vec3(1.0), -1, -1, -1, 0u,
                                      is_alpha_pass ? 0u : TASK_FLAG_USE_VIS0);
@@ -804,7 +818,8 @@ void shade_full_pixel(uint pixel_idx, uint px, uint py) {
                         continue;
                     }
 
-                    if (stack_top < 8 && bounce < 4u && refl_ok) {
+                    uint glass_split_depth = (pc.flags >> 8u) & 0xFu;
+                    if (stack_top < BOLT_FLIGHT_STACK_CAP && bounce < glass_split_depth && refl_ok) {
                         vec3 w_refl = throughput * di.fresnel;
                         vec3 w_refr = throughput * ((1.0 - di.fresnel) * bolt_refraction_weight(mat.rho_metallic.xyz, n_i, n_t, true));
                         if (bolt_max3(w_refl) > 1e-4) {
@@ -867,7 +882,7 @@ void shade_full_pixel(uint pixel_idx, uint px, uint py) {
 
                     L_hit += (coat_keep * (sc_alb + di_alb) * BOLT_INV_PI) * E_comp;
 
-                    uint n_gloss = min(4u, uint(8 - stack_top));
+                    uint n_gloss = min(4u, uint(BOLT_FLIGHT_STACK_CAP - stack_top));
                     float g1_co = max(1e-6, bolt_smith_g1(co, rp.l.a2));
                     float inv_ng = 1.0 / float(max(1u, n_gloss));
                     for (uint gs = 0u; gs < n_gloss; ++gs) {
@@ -885,7 +900,7 @@ void shade_full_pixel(uint pixel_idx, uint px, uint py) {
                                     (1.0 - rp.l.metallic) * bolt_schlick(rp.l.f0_dielectric, oh);
                         float g2_over_g1 = (4.0 * co * ci * bolt_smith_v(co, ci, rp.l.a2)) / g1_co;
                         vec3 w_spec = throughput * (coat_keep * g2_over_g1 * inv_ng) * fres;
-                        if (bolt_max3(w_spec) > 1e-4 && stack_top < 8) {
+                        if (bolt_max3(w_spec) > 1e-4 && stack_top < BOLT_FLIGHT_STACK_CAP) {
                             stack[stack_top++] = RayTask(
                                 pos + ray_eps * facing, bolt_normalize(wi), w_spec,
                                 int(rh.tri_id), tm.ids1.y, -1, bounce + 1u,

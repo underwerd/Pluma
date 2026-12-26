@@ -1,18 +1,43 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// Tiny 1-thread setup kernel converting the Pass 1 compacted queue count into VkDispatchIndirectCommand.
-
-#include "common.glsl"
+// 1-thread indirect-dispatch argument writer for the 3-queue Flight wavefront split.
+// mode = 0 (after Pass 1): writes Q0 indirect_args[0..2] and Q1 indirect_args[3..5],
+//         stashes initial Q2 count into counters[5] for fallback telemetry.
+// mode = 1 (after Q0 & Q1): writes final Q2 indirect_args[6..8] (includes Q0/Q1 fallbacks).
 
 layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 19) readonly buffer StatsReadBuf { uint counters[]; };
+layout(std430, set = 0, binding = 19) buffer StatsReadWriteBuf { uint counters[]; };
 layout(std430, set = 0, binding = 24) writeonly buffer IndirectWriteBuf { uint indirect_args[]; };
 
+layout(push_constant) uniform PrepPushConstants {
+    uint mode;
+} prep;
+
 void main() {
-    uint count = counters[2];
-    indirect_args[0] = (count + 63u) / 64u;
-    indirect_args[1] = 1u;
-    indirect_args[2] = 1u;
+    if (prep.mode == 0u) {
+        uint c_alpha = counters[2];
+        uint c_metal = counters[3];
+        uint c_sharp_init = counters[4];
+
+        indirect_args[0] = (c_alpha + 63u) / 64u;
+        indirect_args[1] = 1u;
+        indirect_args[2] = 1u;
+
+        indirect_args[3] = (c_metal + 63u) / 64u;
+        indirect_args[4] = 1u;
+        indirect_args[5] = 1u;
+
+        indirect_args[6] = (c_sharp_init + 63u) / 64u;
+        indirect_args[7] = 1u;
+        indirect_args[8] = 1u;
+
+        counters[5] = c_sharp_init;
+    } else {
+        uint c_sharp = counters[4];
+        indirect_args[6] = (c_sharp + 63u) / 64u;
+        indirect_args[7] = 1u;
+        indirect_args[8] = 1u;
+    }
 }
