@@ -31,6 +31,7 @@ namespace bolt {
 
         namespace {
             std::shared_ptr<TauTracer> tau_tracer;
+            std::shared_ptr<TauSynth> tau_synth;
         }
 
         void register_tau_tracer(std::shared_ptr<TauTracer> tracer) {
@@ -38,6 +39,17 @@ namespace bolt {
             if (!tracer || !std::atomic_compare_exchange_strong(&tau_tracer, &empty, std::move(tracer))) {
                 throw std::logic_error("formula: expected a single active Tau tracer");
             }
+        }
+
+        void register_tau_synth(std::shared_ptr<TauSynth> synth) {
+            std::shared_ptr<TauSynth> empty;
+            if (!synth || !std::atomic_compare_exchange_strong(&tau_synth, &empty, std::move(synth))) {
+                throw std::logic_error("formula: expected a single active Tau synthesizer");
+            }
+        }
+
+        void unregister_tau_synth() {
+            std::atomic_store(&tau_synth, std::shared_ptr<TauSynth>{});
         }
 
         void unregister_tau_tracer() {
@@ -109,12 +121,7 @@ namespace bolt {
                 int index = 0;
             };
 
-            struct Triple {
-                int source, destination;
-                Real weight;
-                Moment mom;
-                int gap = -1;  // of Collector::gaps
-            };
+            using Triple = TauSegment;
 
             struct SinkEntry {
                 int source;
@@ -164,6 +171,7 @@ namespace bolt {
                 int gap = -1;
                 // Of an element, until it is taken: its arrivals the law answers, the weights of its response's lines,
                 // and the rounding allowance of each response.
+                std::vector<TauSample> pending;
                 std::vector<Booked> booked;
                 std::vector<Weighed> weighed;
                 std::vector<std::pair<int, Real>> allowances;
@@ -335,8 +343,10 @@ namespace bolt {
 
             // Runs `find(k, collector)` for k below n on all threads and adds up what each found in the order of k.
             // So many at a time that no thread waits long for another and little stands in memory.
-            template <class Find> void in_order(long n, Collector* total, const Standing& kept, const Find& find) {
-                const long together = 32L * omp_get_max_threads();
+            template <class Find, class Finish>
+            void in_order(long n, Collector* total, const Standing& kept, const Find& find, const Finish& finish,
+                          bool batch) {
+                const long together = batch ? 8192L : 32L * omp_get_max_threads();
                 for (long begin = 0; begin < n; begin += together) {
                     const long end = std::min(n, begin + together);
                     std::vector<Collector> found(kept.found != nullptr ? 0 : static_cast<std::size_t>(end - begin));
@@ -353,6 +363,9 @@ namespace bolt {
                         of(k) = Collector{};
                         find(k, of(k));
                     });
+                    if (batch) {
+                        finish(std::span<Collector>(&of(begin), static_cast<std::size_t>(end - begin)));
+                    }
                     for (long k = begin; k < end; ++k) {
                         total->take(of(k));
                     }
@@ -651,6 +664,10 @@ namespace bolt {
                     }
                 }
             }
+            const auto service = std::atomic_load(&tau_synth);
+            auto* synth = service && lobe && *lobe && service->accepts(scene, counts, patches, lines, pieces)
+                              ? service.get()
+                              : nullptr;
             auto tracer = std::atomic_load(&tau_tracer);
             if (members.empty() || patches.sigma() != 0 || !lines.abilities.has(Ability::LENDS_TRIANGLES)) {
                 tracer.reset();
@@ -1012,29 +1029,15 @@ namespace bolt {
                 const Real expected = length(point - begin);
                 return std::abs(out->distance - expected) <= numerics().pencil_distance_round * expected;
             };
-            const auto arrival = [&](Collector& c, int a, int patch, int piece, int side, Vec3 point, Vec3 travel,
-                                     Vec3 other, Real w, const Line* entering, const Answer* known, bool from_entry,
-                                     int start_piece) {
-                c.arrivals += 1;
-                // The arrival weights count only the arrivals the law answers (an arrival it gives no answer for is not
-                // one of those the matrix is the mean over: its weight would stay in the denominator and the column
-                // would lose that light with no entry in the ledger): it is added when the answer is known, never added
-                // and taken out again (the net of the two is rounding, relative to the magnitudes that were added).
-                const auto book = [&]() { c.booked.push_back({a, w, from_entry, c.gap}); };
+            const auto respond_at = [&](Collector& c, const TauSample& sample, const TauProjection* projection) {
+                const auto& [a, patch, piece, side, gap_id, point, w, from_entry, ordinal, handle, law_lines] = sample;
                 const Patch& P = patches.patch(patch);
+                c.gap = gap_id;
                 if (P.uniform) {
-                    book();
-                    c.weighed.push_back({Weighed::Into::ALBEDO, a, 0, w * albedo_at(piece, point), c.gap});
+                    const Colour rho = projection ? projection->albedo : albedo_at(piece, point);
+                    c.weighed.push_back({Weighed::Into::ALBEDO, a, 0, w * rho, c.gap});
                     return;
                 }
-                Answer ans;
-                if (known) {
-                    ans = *known;
-                } else if (!event_at(c, piece, point, other, travel, entering, start_piece, &ans)) {
-                    c.law_lost += 1;
-                    return;
-                }
-                book();
                 // The response's split BY SCALE (5.5): the narrow density lines go by lines where the
                 // light comes from an in-entry (the relation carries them), so B_x holds the wide
                 // density only; light from inside the cell has no lines that start there, so B_z
@@ -1042,10 +1045,17 @@ namespace bolt {
                 // (the response's narrow lines are in `r.narrow`; the bit set the call also gives is
                 // not read: formula_law.cpp writes it through the pointer whatever it is)
                 std::uint32_t narrow_bits = 0;
-                set_fine_reference(counts.report ? counts.fine_reference : 0);
-                const Response r = respond_by_scale(lines.rays, ans.handle, ans.lines, counts.l_u, K, P.frame.m,
-                                                    &c.law_draws, &narrow_bits, nullptr, lobe);
-                set_fine_reference(0);
+                Response local;
+                if (projection) {
+                    c.law_draws += projection->draws;
+                } else {
+                    set_fine_reference(counts.report ? counts.fine_reference : 0);
+                    local = respond_by_scale(lines.rays, handle, law_lines, counts.l_u, K, P.frame.m, &c.law_draws,
+                                             &narrow_bits, nullptr, lobe);
+                    set_fine_reference(0);
+                }
+                const Response& r = projection ? projection->response : local;
+                std::size_t term = 0;
                 const Piece& pc = pieces[static_cast<std::size_t>(piece)];
                 // The response's accounts at this arrival: what was represented on a state, what no
                 // state holds (the line's direction falls in no square of its patch).
@@ -1054,12 +1064,16 @@ namespace bolt {
                     const bool density = set == &r.density;
                     Real& mass = set == &r.branches ? c.mass_branches : density ? c.mass_wide : c.mass_narrow;
                     for (const LawLine& line : *set) {
+                        const int projected = projection ? projection->leaving[term++] : -1;
                         mass += w * (line.weight.x + line.weight.y + line.weight.z) / 3.0;
                         // R leaves by ray, not a patch state. A transmitting branch can
                         // cross a boundary with no opposite-side leaving state at all.
                         if (from_entry && !density) {
                             c.weighed.push_back({Weighed::Into::RAYS, a, 0, w * line.weight, c.gap});
                             represented = represented + line.weight;
+                            if (projection) {
+                                continue;  // only complete same-side projections are accepted
+                            }
                             // (the account only: where the line goes after the first event needs no state of this cell)
                             const int far_side = dot(line.direction, pc.frame.m) >= 0.0 ? 1 : -1;
                             const int far_patch = far_side == side ? patch : patches.find(piece, far_side, point, -1);
@@ -1069,9 +1083,9 @@ namespace bolt {
                             }
                             continue;
                         }
-                        const int out_side = dot(line.direction, pc.frame.m) >= 0.0 ? 1 : -1;
+                        const int out_side = projection ? side : (dot(line.direction, pc.frame.m) >= 0.0 ? 1 : -1);
                         const int q = out_side == side ? patch : patches.find(piece, out_side, point, -1);
-                        const int l = q >= 0 ? patches.leaving_state(q, line.direction) : -1;
+                        const int l = projection ? projected : (q >= 0 ? patches.leaving_state(q, line.direction) : -1);
                         const Real line_mean = (line.weight.x + line.weight.y + line.weight.z) / 3.0;
                         if (l >= 0) {
                             (from_entry ? c.x_to_states : c.z_to_states) += w * line_mean;
@@ -1110,10 +1124,10 @@ namespace bolt {
                     // arrivals and the totals compared.
                     const bool whole = !(r.dropped.x > 0.0 || r.dropped.y > 0.0 || r.dropped.z > 0.0 || lost.x > 0.0 ||
                                          lost.y > 0.0 || lost.z > 0.0);
-                    if (whole && ((a + c.arrivals) % MATERIAL_SHIFT_TEST_EVERY) == 0 && c.response_fault.empty()) {
+                    if (whole && ((a + ordinal) % MATERIAL_SHIFT_TEST_EVERY) == 0 && c.response_fault.empty()) {
                         const Vec2 other{Real(1.0) - NUMBER_SHIFT.x, Real(1.0) - NUMBER_SHIFT.y};
                         std::uint32_t bits = 0;
-                        const Response second = respond_by_scale(lines.rays, ans.handle, ans.lines, counts.l_u, K,
+                        const Response second = respond_by_scale(lines.rays, handle, law_lines, counts.l_u, K,
                                                                  P.frame.m, nullptr, &bits, nullptr, lobe, &other);
                         const Colour total_second = stored_total(second);
                         const Colour expected_whole = r.branch_sum + r.budget;
@@ -1181,6 +1195,57 @@ namespace bolt {
                         }
                     }
                 }
+            };
+
+            const auto arrival = [&](Collector& c, int a, int patch, int piece, int side, Vec3 point, Vec3 travel,
+                                     Vec3 other, Real w, const Line* entering, const Answer* known, bool from_entry,
+                                     int start_piece) {
+                c.arrivals += 1;
+                // The arrival weights count only the arrivals the law answers (an arrival it gives no answer for is not
+                // one of those the matrix is the mean over: its weight would stay in the denominator and the column
+                // would lose that light with no entry in the ledger): it is added when the answer is known, never added
+                // and taken out again (the net of the two is rounding, relative to the magnitudes that were added).
+                const auto book = [&]() { c.booked.push_back({a, w, from_entry, c.gap}); };
+                const Patch& P = patches.patch(patch);
+                Answer ans;
+                if (!P.uniform) {
+                    if (known) {
+                        ans = *known;
+                    } else if (!event_at(c, piece, point, other, travel, entering, start_piece, &ans)) {
+                        c.law_lost += 1;
+                        return;
+                    }
+                }
+                book();
+                const TauSample sample{a, patch,      piece,      side,       c.gap,    point,
+                                       w, from_entry, c.arrivals, ans.handle, ans.lines};
+                if (synth) {
+                    c.pending.push_back(sample);
+                } else {
+                    respond_at(c, sample, nullptr);
+                }
+            };
+            const auto finish = [&](std::span<Collector> group) {
+                std::vector<std::size_t> begin{0};
+                for (const auto& c : group) {
+                    begin.push_back(begin.back() + c.pending.size());
+                }
+                if (begin.back() == 0) {
+                    return;
+                }
+                std::vector<TauSample> samples;
+                samples.reserve(begin.back());
+                for (auto& c : group) {
+                    samples.insert(samples.end(), c.pending.begin(), c.pending.end());
+                    std::vector<TauSample>().swap(c.pending);
+                }
+                std::vector<std::unique_ptr<TauProjection>> projections(samples.size());
+                synth->project(lines, patches, pieces, counts.l_u, samples, projections);
+                for_all(group.size(), 8, [&](std::size_t k) {
+                    for (auto i = begin[k]; i < begin[k + 1]; ++i) {
+                        respond_at(group[k], samples[i], projections[i].get());
+                    }
+                });
             };
 
             // THE TWO-ENDED QUADRATURE. Every element has lines of its own: an in-entry's regular
@@ -1805,12 +1870,17 @@ namespace bolt {
                         from_state(e - nin, nullptr);
                     }
                 });
+                std::unique_lock<std::mutex> guard;
+                if (service) {
+                    guard = std::unique_lock(service->queue);
+                }
                 if (!tracer->trace(scene, world_origin, pieces, cpu_tree, rays, ray_layers)) {
                     cpu_tree();
                     rays.clear();
                 }
             }
-            in_order(nin, &total, entry_lines, [&](long i, Collector& c) { from_entry(i, &c); });
+            in_order(
+                nin, &total, entry_lines, [&](long i, Collector& c) { from_entry(i, &c); }, finish, synth != nullptr);
             std::vector<char> reached_by_entries(static_cast<std::size_t>(nA), 0);
             {
                 const std::vector<Real>& reached = total.arrived;
@@ -1823,7 +1893,8 @@ namespace bolt {
                     }
                 }
             }
-            in_order(nA, &total, state_lines, [&](long a, Collector& c) { from_state(a, &c); });
+            in_order(
+                nA, &total, state_lines, [&](long a, Collector& c) { from_state(a, &c); }, finish, synth != nullptr);
 
             // The sums G[d, s], by source, in the order of the source and the destination.
             std::vector<Triple> all;
@@ -1935,6 +2006,9 @@ namespace bolt {
             std::sort(all.begin(), all.end(), [](const Triple& a, const Triple& b) {
                 return a.source != b.source ? a.source < b.source : a.destination < b.destination;
             });
+            if (synth && !counts.report) {
+                synth->reduce(all);
+            }
             tau.in_columns.resize(static_cast<std::size_t>(nin));
             tau.leave_columns.resize(static_cast<std::size_t>(nL));
             const auto column_of = [&](int source) -> Column& {
@@ -2219,9 +2293,36 @@ namespace bolt {
             std::vector<Real> best_j = log_j, best_s = log_s, best_loss;
             std::vector<int> best_at(static_cast<std::size_t>(component_count), 0);
             loss_pass(log_j, &best_loss);
+            // Two nearly equal losses can refer to quite different distributions. A
+            // change of winner then matters more than the rounding of the sweeps.
+            // Only test rows in such components, and retry just this balance if needed.
+            const bool can_batch = synth && counts.balance_sweeps > formula_constants::LOSS_LOOK;
+            const auto initial_sink = can_batch ? log_s : std::vector<Real>{};
+            bool batched = false, retry = false;
+            const auto ambiguous = [&](int c) {
+                Real measure = 0;
+                for (const int s : comp_members[c]) {
+                    measure += exact[s];
+                }
+                if (std::abs(candidate_loss[c] - best_loss[c]) > 8 * std::numeric_limits<Real>::epsilon() * measure) {
+                    return false;
+                }
+                for (const int s : comp_members[c]) {
+                    const Real r = log_row(best_j, best_s, s);
+                    for (int k = graph.start[s]; k < graph.start[s + 1]; ++k) {
+                        if (std::abs(std::exp(log_j[k] - log_r[s]) - std::exp(best_j[k] - r)) > 1e-5) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
             const auto keep = [&](int sweeps) {
                 loss_pass(log_j, &candidate_loss);
                 for (int c = 0; c < component_count; ++c) {
+                    if (batched && !retry && ambiguous(c)) {
+                        retry = true;
+                    }
                     if (candidate_loss[static_cast<std::size_t>(c)] < best_loss[static_cast<std::size_t>(c)]) {
                         best_loss[static_cast<std::size_t>(c)] = candidate_loss[static_cast<std::size_t>(c)];
                         best_at[static_cast<std::size_t>(c)] = sweeps;
@@ -2235,7 +2336,7 @@ namespace bolt {
                     }
                 }
             };
-            {
+            const auto balance = [&] {
                 std::vector<Real> u(static_cast<std::size_t>(nodes), 0.0);
                 const int limit = std::max(0, counts.balance_sweeps);
                 int sweeps = 0;
@@ -2246,31 +2347,44 @@ namespace bolt {
                         active[static_cast<std::size_t>(s)] ? exact[static_cast<std::size_t>(s)] : Real(0.0);
                 }
                 bool kept_last = true;
+                // Keep the adaptive look and every stopping/least-loss decision on the
+                // reference path. Only advance complete stretches between checkpoints.
                 while (sweeps < limit && worst > BALANCE_TOLERANCE) {
-                    const Span moves = span_of_nodes(NODES_TOGETHER, [&](std::size_t s) {
-                        const Real v = active[s] ? Real(0.5) * (log_e[s] - log_r[s]) : Real(0.0);
-                        u[s] = std::isfinite(v) ? v : Real(0.0);
-                        return v;
-                    });
-                    const bool bad = std::isnan(moves.least);
-                    if (bad) {
-                        tau.balance_stop = 3;
-                        tau.balance_note = tau.balance_note.empty() ? "a row left the finite range after " +
-                                                                          std::to_string(sweeps) + " sweeps"
-                                                                    : tau.balance_note;
-                        break;
+                    int advanced = 0;
+                    if (can_batch && !retry && sweeps >= BALANCE_FIRST_CHECK &&
+                        (sweeps & (sweeps - 1)) == 0 && sweeps <= limit / 2 &&
+                        synth->sweep(graph.start, graph.to, active, log_e, log_r, log_j, log_s, sweeps)) {
+                        advanced = sweeps;
+                        batched = true;
                     }
-                    for_all(static_cast<std::size_t>(nodes), NODES_TOGETHER, [&](std::size_t number) {
-                        const int s = static_cast<int>(number);
-                        log_s[static_cast<std::size_t>(s)] += u[static_cast<std::size_t>(s)];
-                        for (int slot = graph.start[static_cast<std::size_t>(s)];
-                             slot < graph.start[static_cast<std::size_t>(s) + 1]; ++slot) {
-                            log_j[static_cast<std::size_t>(slot)] +=
-                                u[static_cast<std::size_t>(s)] +
-                                u[static_cast<std::size_t>(graph.to[static_cast<std::size_t>(slot)])];
+                    Span moves;
+                    if (!advanced) {
+                        // A scalar step also checks whether all factors have settled.
+                        moves = span_of_nodes(NODES_TOGETHER, [&](std::size_t s) {
+                            const Real v = active[s] ? Real(0.5) * (log_e[s] - log_r[s]) : Real(0.0);
+                            u[s] = std::isfinite(v) ? v : Real(0.0);
+                            return v;
+                        });
+                        const bool bad = std::isnan(moves.least);
+                        if (bad) {
+                            tau.balance_stop = 3;
+                            tau.balance_note = tau.balance_note.empty() ? "a row left the finite range after " +
+                                                                              std::to_string(sweeps) + " sweeps"
+                                                                        : tau.balance_note;
+                            break;
                         }
-                    });
-                    ++sweeps;
+                        for_all(static_cast<std::size_t>(nodes), NODES_TOGETHER, [&](std::size_t number) {
+                            const int s = static_cast<int>(number);
+                            log_s[static_cast<std::size_t>(s)] += u[static_cast<std::size_t>(s)];
+                            for (int slot = graph.start[static_cast<std::size_t>(s)];
+                                 slot < graph.start[static_cast<std::size_t>(s) + 1]; ++slot) {
+                                log_j[static_cast<std::size_t>(slot)] +=
+                                    u[static_cast<std::size_t>(s)] +
+                                    u[static_cast<std::size_t>(graph.to[static_cast<std::size_t>(slot)])];
+                            }
+                        });
+                    }
+                    sweeps += advanced ? advanced : 1;
                     rows_pass(log_j, log_s);
                     kept_last = false;
                     if (!std::isfinite(worst)) {
@@ -2280,12 +2394,15 @@ namespace bolt {
                     if (worst <= BALANCE_TOLERANCE) {
                         break;
                     }
-                    if (moves.factor() <= numerics().solve_stop) {
+                    if (!advanced && moves.factor() <= numerics().solve_stop) {
                         tau.balance_stop = 1;  // settled: no factor moves
                         break;
                     }
                     if (sweeps >= BALANCE_FIRST_CHECK && (sweeps & (sweeps - 1)) == 0) {
                         keep(sweeps);
+                        if (batched && retry) {
+                            return;
+                        }
                         kept_last = true;
                         if (!(worst < tau.balance_residual_before)) {
                             tau.balance_stop = 3;  // not decreasing: the candidates stand
@@ -2313,6 +2430,16 @@ namespace bolt {
                 }
                 tau.balance_sweeps = sweeps;
                 tau.balance_residual = worst;
+            };
+            balance();
+            if (retry) {
+                batched = false;
+                log_j = best_j = log_j0;
+                log_s = best_s = initial_sink;
+                rows_pass(log_j, log_s);
+                loss_pass(log_j, &best_loss);
+                std::fill(best_at.begin(), best_at.end(), 0);
+                balance();
             }
             // THE HAND-OUT from the kept candidates.
             {
