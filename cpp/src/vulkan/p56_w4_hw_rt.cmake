@@ -55,6 +55,7 @@ endfunction()
 
 set(hw_spv "")
 hw_shader(hw_s4 "${hw_dir}/s4.comp")
+hw_shader(hw_spill "${hw_src}/bench_q2_midbounce.comp" -DREPLAY)
 foreach(q SHARP METAL DIFFUSE)
     hw_shader(hw_${q} "${hw_src}/bench_rt_diag.comp" -DPROFILE -D${q})
     hw_shader(clock_${q} "${hw_src}/bench_rt_diag.comp" -DPROFILE -D${q} -DDEVICE_CLOCK)
