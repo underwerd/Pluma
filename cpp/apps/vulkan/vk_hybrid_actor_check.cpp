@@ -118,15 +118,15 @@ namespace {
 
     GpuCamera camera(const Room& r, bool shop, float dx = 0) {
         Camera c = shop ? look_at({-.32f + dx, 1.34f, 1.91f}, {-.22f, .76f, -.77f}, 80, width, height)
-                        : look_at({dx, 1.15f, 2.13f}, {0, .56f, .26f}, 86, width, height);
+                        : look_at({dx, 1.15f, 2.13f}, {0, .56f, .26f}, 94, width, height);
         return make_gpu_camera(c, r.scene.info.scene_radius);
     }
 
     ActorPose walk(bool shop, float t) {
-        const float x = shop ? -1.68f + 3.04f * t : -1.19f + 2.38f * t;
+        const float x = shop ? -1.68f + 3.04f * t : -1.09f + 2.18f * t;
         const float phase = t * (shop ? 13.f : 9.f) * std::numbers::pi_v<float>;
         if (!shop)
-            return {x, 0, .43f, .71f, .055f, phase};
+            return {x, 0, .39f, .71f, .055f, phase};
         // Cross the light cone between the stools and the bench, then turn toward the skylight.
         const float u = std::clamp((x - .39f) / .94f, 0.f, 1.f);
         return {x, 0, -.989f + .98f * u * u * (3 - 2 * u), .64f, std::atan(6.26f * u * (1 - u)), phase};
@@ -311,6 +311,7 @@ namespace {
             const auto vertices = readback<ActorVertex>(r.ctx, layer.curr_verts());
             const auto gi = readback<F4>(r.ctx, layer.indirect());
             int x0 = width, y0 = height, x1 = 0, y1 = 0;
+            Side frame_warm, frame_away;
             int prev_count = actor_pixels;
             double prev_before = before, prev_after = after;
             for (int i = 0; i < pixels; ++i) {
@@ -332,7 +333,7 @@ namespace {
                     // Workshop brick is on the left. The orange enclosure is toward the centre.
                     const bool shop = o.scene == "workshop";
                     if (v.normal_material[3] == 0 && std::abs(e[3]) > .55f && (shop || std::abs(pose.x) > .48f)) {
-                        Side& side = (shop ? e[3] < 0 : e[3] * pose.x < 0) ? warm : away;
+                        Side& side = (shop ? e[3] < 0 : e[3] * pose.x < 0) ? frame_warm : frame_away;
                         ++side.count;
                         side.red += e[0];
                         side.blue += e[2];
@@ -358,7 +359,15 @@ namespace {
                 if (lit < base * (1 - .65 * pixel[3]) - 1e-5)
                     ++shadow;
             }
-            std::printf("frame=%d visible=%d floor_loss=%.3f%%\n", frame, actor_pixels - prev_count,
+            warm.count += frame_warm.count;
+            warm.red += frame_warm.red;
+            warm.blue += frame_warm.blue;
+            away.count += frame_away.count;
+            away.red += frame_away.red;
+            away.blue += frame_away.blue;
+            std::printf("frame=%d visible=%d warm_n=%d away_n=%d warm_rb=%.5f away_rb=%.5f floor_loss=%.3f%%\n", frame,
+                        actor_pixels - prev_count, frame_warm.count, frame_away.count, frame_warm.ratio(),
+                        frame_away.ratio(),
                         100 * (1 - (after - prev_after) / std::max<double>(1e-12, before - prev_before)));
             if (actor_pixels == prev_count)
                 ++invalid;
