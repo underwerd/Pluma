@@ -1,0 +1,95 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// Option 2 Gaze face look-transfer ray query on Region-TLAS (docs/gaze.md 4).
+// Region-TLAS layout (GpuScene):
+//   instanceCustomIndex = cell_id, primitiveIndex = cell-local face-triangle index,
+//   face = region_faces[region_face_of_tri[cell_region_tri_offset[cell_id] + primitiveIndex]].
+// Each invocation traces one Gaze look ray (origin on cell face, direction in entry's square),
+// skips the origin cell (self-face and origin region interior), confirms the nearest remaining
+// convex region boundary face (out face), and returns (hit_cell, hit_face, hit_pos, hit_t, hit_sky).
+
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GazeLookQuery {
+    vec4 origin;      // xyz = world origin on origin cell's face
+    vec4 dir_weight;  // xyz = unit world direction in entry's square, w = ray weight
+    ivec4 ids;        // x = origin_cell_id (skipped), y = origin_face, z = tag (slot), w = pad
+    vec4 bounds;      // x = t_min, y = t_max
+};
+
+struct GazeLookHit {
+    vec4 pos_t;  // xyz = world hit position (0 on sky), w = hit_t (-1 on sky)
+    ivec4 ids;   // x = hit_cell (-1 on sky), y = hit_face (-1 on sky), z = face_idx (-1 on sky), w = hit_sky (1/0)
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT region_tlas;
+layout(set = 0, binding = 1) readonly buffer CellRegionTriOffsetBuf { int cell_region_tri_offset[]; };
+layout(set = 0, binding = 2) readonly buffer RegionFaceOfTriBuf { int region_face_of_tri[]; };
+layout(set = 0, binding = 3) readonly buffer RegionFacesBuf { GpuRegionFace region_faces[]; };
+layout(set = 0, binding = 4) readonly buffer GazeLookQueryBuf { GazeLookQuery queries[]; };
+layout(set = 0, binding = 5) writeonly buffer GazeLookHitBuf { GazeLookHit hits[]; };
+
+layout(push_constant) uniform GazeLookPush {
+    uint count;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    GazeLookQuery q = queries[idx];
+    vec3 origin = q.origin.xyz;
+    vec3 dir = q.dir_weight.xyz;
+    int skip_cell = q.ids.x;
+    float t_min = q.bounds.x;
+    float t_max = q.bounds.y;
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, region_tlas, gl_RayFlagsNoneEXT, 0xFFu, origin, t_min, dir, t_max);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
+            continue;
+        }
+        int cell_id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+        if (cell_id == skip_cell) {
+            continue;
+        }
+        rayQueryConfirmIntersectionEXT(rq);
+    }
+
+    GazeLookHit h;
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        int cell_id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        int prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        float t = rayQueryGetIntersectionTEXT(rq, true);
+        int face_idx = -1;
+        int hit_face = -1;
+        if (cell_id >= 0 && (cell_id + 1) < cell_region_tri_offset.length()) {
+            int global_tri = cell_region_tri_offset[cell_id] + prim;
+            if (global_tri >= 0 && global_tri < region_face_of_tri.length()) {
+                face_idx = region_face_of_tri[global_tri];
+            }
+        }
+        if (face_idx >= 0 && face_idx < region_faces.length()) {
+            GpuRegionFace rf = region_faces[face_idx];
+            cell_id = rf.ids.x;
+            hit_face = rf.ids.y;
+            h.pos_t = vec4(origin + t * dir, t);
+            h.ids = ivec4(cell_id, hit_face, face_idx, 0);
+        } else {
+            h.pos_t = vec4(origin + t * dir, t);
+            h.ids = ivec4(-1, -1, -1, 1);
+        }
+    } else {
+        h.pos_t = vec4(0.0, 0.0, 0.0, -1.0);
+        h.ids = ivec4(-1, -1, -1, 1);
+    }
+    hits[idx] = h;
+}
