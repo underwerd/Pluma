@@ -214,11 +214,13 @@ namespace bolt::vk {
                 !std::isfinite(o.sigma_n + o.sigma_l + o.taa_gamma))
                 throw std::invalid_argument("invalid denoiser options");
             resize(v.width, v.height);
-            reset = scene_key != s.tri_meta.handle || o.reset_history || camera_cut(in) ||
-                    in.previous_camera.width != width || in.previous_camera.height != height;
+            const bool has_previous = in.previous_camera.width == width && in.previous_camera.height == height;
+            reset = !has_previous || scene_key != s.tri_meta.handle || o.reset_history || camera_cut(in);
             scene_key = s.tri_meta.handle;
-            Frame data{reset ? in.camera : in.previous_camera, in.jitter, reset ? in.jitter : in.previous_jitter,
-                       in.motion != nullptr};
+            // Invalidate history independently of motion extraction. Consumers
+            // still need the supplied projection on a lighting edit or cut.
+            Frame data{has_previous ? in.previous_camera : in.camera, in.jitter,
+                       has_previous ? in.previous_jitter : in.jitter, in.motion != nullptr};
             std::memcpy(frame.mapped, &data, sizeof(data));
             current ^= 1u;
             const auto& h = history[current];
