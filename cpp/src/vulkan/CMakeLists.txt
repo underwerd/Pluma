@@ -146,7 +146,6 @@ if(EXISTS "${BOLT_ROOT}/src/vulkan/pathtrace_gpu.cpp" AND TARGET bolt_vulkan_sce
         add_dependencies(vk_pathtrace bolt_vk_pathtrace_shader)
     endif()
 endif()
-
 # ---- P3-W3: Gaze Option 2 GPU Region-TLAS Look + End-to-End render_gaze --------------------------
 if(EXISTS "${BOLT_ROOT}/src/vulkan/gaze_gpu.cpp" AND TARGET bolt_vulkan_scene)
     add_library(bolt_vulkan_gaze STATIC "${BOLT_ROOT}/src/vulkan/gaze_gpu.cpp")
@@ -170,3 +169,5 @@ if(EXISTS "${BOLT_ROOT}/apps/vulkan/vk_render_gaze.cpp" AND TARGET bolt_vulkan_g
                           bolt_frontend_handmade_fp32 bolt_frontend_empty_fp32
                           bolt_scene_fp32 bolt_material_fp32 bolt_geometry_fp32 bolt_io_fp32 bolt_core_fp32)
 endif()
+
+include("${BOLT_ROOT}/src/vulkan/p3_w4_arch.cmake")
