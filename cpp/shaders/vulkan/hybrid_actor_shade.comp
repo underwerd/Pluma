@@ -265,13 +265,12 @@ vec4 gather(vec3 p, vec3 n) {
     return e;
 }
 
-const vec3 albedo[8] = vec3[8](vec3(.83), vec3(.24,.29,.36), vec3(.88,.49,.14), vec3(.045,.08,.125),
-                               vec3(.08,.7,.84), vec3(.032,.27,.42), vec3(.98,.53,.08), vec3(.038,.047,.058));
+#include "hybrid_actor_palette.glsl"
 
 vec3 reflected(vec3 p, vec3 d, vec3 fallback) {
     RayHit h = closest(combined_tlas, p, d);
     if (!h.hit) return eval_env_sky(d);
-    if (h.cell_id == ACTOR_ID) return albedo[int(curr_verts[3u*h.tri_id].normal_material.w)] * fallback;
+    if (h.cell_id == ACTOR_ID) return actor_albedo[int(curr_verts[3u*h.tri_id].normal_material.w)] * fallback;
     GpuTriangleMeta t = tris[h.tri_id];
     GpuMaterial m = mats[t.ids0.x];
     vec3 rho = tri_base_colour(t, m, tri_uv_at(t, barycentric(h.bary)));
@@ -296,11 +295,11 @@ void shade_actor(uint idx, vec2 pixel, uint tri, vec3 b) {
     bool metal = finish >= 1 && finish <= 3;
     vec4 e = gather(p, n);
     indirect[idx] = vec4(e.rgb, n.x);
-    vec3 L = BOLT_INV_PI * albedo[finish] * (e.rgb + direct(combined_tlas, p, n, view, metal ? .72 : 0.0));
+    vec3 L = BOLT_INV_PI * actor_albedo[finish] * (e.rgb + direct(combined_tlas, p, n, view, metal ? .72 : 0.0));
     if (metal) {
         vec3 r = reflect(-view, n);
         vec3 spec = reflected(p + n * EPS, r, e.rgb * BOLT_INV_PI);
-        vec3 f = mix(albedo[finish], vec3(1), pow(1.0 - clamp(dot(view,n), 0.0, 1.0), 5.0));
+        vec3 f = mix(actor_albedo[finish], vec3(1), pow(1.0 - clamp(dot(view,n), 0.0, 1.0), 5.0));
         L = 0.56 * L + 0.62 * f * spec;
     }
     if (finish == 4) L += vec3(.08, 2.4, 3.6);
