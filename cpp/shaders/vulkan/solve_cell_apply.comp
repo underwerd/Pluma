@@ -7,10 +7,12 @@
 //   wg <  g1_end          : 1 lane per row   (1 <= nnz <= 16)
 //   g1_end <= wg < g8_end : 8 lanes per row  (17 <= nnz <= 128), subgroupShuffleDown reduction
 //   wg >= g8_end          : subgroup per row (nnz > 128), subgroupAdd reduction
-// Bucket records are uvec4(begin, end, target_unknown, row_r); rows were ordered by (nnz, target) within each
+// Bucket records are uvec4(begin, end, target_unknown, cell_id); rows were ordered by (nnz, target) within each
 // cell at upload, so contiguous equal-length rows form contiguous CSR segments. b1 uses a subgroup-uniform
 // shared-memory coalesced transpose when a subgroup's rows have uniform length and contiguous CSR segments
 // (falling back to direct per-row loads otherwise), avoiding uncoalesced stride-L sector fetches.
+// flags bit 1 (2u): check active_cell_mask[bucket_info.w] (uint32 0 = skip, nonzero = active). Compact active
+// bucket lists bind their own subset in binding 7 with flags bit 1 clear, achieving O(active_nnz) dispatch.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) buffer NextU {
@@ -37,6 +39,9 @@ layout(std430, set = 0, binding = 6) readonly buffer ValRgbF16 {
 layout(std430, set = 0, binding = 7) readonly buffer BucketInfo {
     uvec4 v[];
 } bucket_info;
+layout(std430, set = 0, binding = 8) readonly buffer ActiveCellMask {
+    uint v[];
+} active_cell_mask;
 
 layout(push_constant) uniform Push {
     uint g1_end;
@@ -47,7 +52,7 @@ layout(push_constant) uniform Push {
     uint b1_count;
     uint b8_count;
     uint b32_count;
-    uint flags;        // bit 0: packed fp16 weights in val_rgb_f16
+    uint flags;        // bit 0: packed fp16 weights in val_rgb_f16; bit 1: active_cell_mask enable
     uint pad0;
 } pc;
 
@@ -63,6 +68,7 @@ vec3 weight_f16(uvec2 p) {
 
 void main() {
     const bool fp16_w = (pc.flags & 1u) != 0u;
+    const bool use_mask = (pc.flags & 2u) != 0u;
     const uint wg = gl_WorkGroupID.x;
     const uint lid = gl_LocalInvocationID.x;
     const uint wgs = gl_WorkGroupSize.x;
@@ -73,12 +79,13 @@ void main() {
         const uint sg_id = lid / sg_size;
         const uint sg_base = sg_id * (sg_size * 16u);
         const uint idx = wg * wgs + lid;
-        const bool row_active = (idx < pc.b1_count);
+        const bool in_range = (idx < pc.b1_count);
         uvec4 info = uvec4(0u);
-        if (row_active) {
+        if (in_range) {
             info = bucket_info.v[pc.b1_offset + idx];
         }
-        const uint len = row_active ? (info.y - info.x) : 0u;
+        const bool row_active = in_range && (!use_mask || active_cell_mask.v[info.w] != 0u);
+        const uint len = in_range ? (info.y - info.x) : 0u;
 
         const uint sg_first_idx = wg * wgs + lid - sg_lane;
         uint first_begin = 0u, first_len = 0u;
@@ -141,13 +148,14 @@ void main() {
     } else if (wg < pc.g8_end) {
         uint r_idx = (wg - pc.g1_end) * (wgs / 8u) + (lid / 8u);
         uint lane_in_row = lid % 8u;
-        bool row_active = (r_idx < pc.b8_count);
+        bool in_range = (r_idx < pc.b8_count);
         uvec4 info = uvec4(0u);
-        if (row_active) {
+        if (in_range) {
             info = bucket_info.v[pc.b8_offset + r_idx];
         }
-        uint begin = info.x;
-        uint end = info.y;
+        bool row_active = in_range && (!use_mask || active_cell_mask.v[info.w] != 0u);
+        uint begin = row_active ? info.x : 0u;
+        uint end = row_active ? info.y : 0u;
         vec3 acc = vec3(0.0);
         if (fp16_w) {
             for (uint k = begin + lane_in_row; k < end; k += 8u) {
@@ -169,13 +177,14 @@ void main() {
         uint sg_lane = gl_SubgroupInvocationID;
         uint rows_per_wg = max(1u, wgs / min(sg_size, wgs));
         uint r_idx = (wg - pc.g8_end) * rows_per_wg + (lid / min(sg_size, wgs));
-        bool row_active = (r_idx < pc.b32_count);
+        bool in_range = (r_idx < pc.b32_count);
         uvec4 info = uvec4(0u);
-        if (row_active) {
+        if (in_range) {
             info = bucket_info.v[pc.b32_offset + r_idx];
         }
-        uint begin = info.x;
-        uint end = info.y;
+        bool row_active = in_range && (!use_mask || active_cell_mask.v[info.w] != 0u);
+        uint begin = row_active ? info.x : 0u;
+        uint end = row_active ? info.y : 0u;
         vec3 acc = vec3(0.0);
         if (fp16_w) {
             for (uint k = begin + sg_lane; k < end; k += sg_size) {

@@ -29,11 +29,6 @@ namespace bolt::vk {
         };
         static_assert(sizeof(Uvec2) == 8, "Uvec2 must match GLSL uvec2");
 
-        struct alignas(16) Uvec4 {
-            uint32_t x = 0, y = 0, z = 0, w = 0;
-        };
-        static_assert(sizeof(Uvec4) == 16, "Uvec4 must match GLSL uvec4");
-
         // IEEE-754 binary16 round-to-nearest-even encoding matching GLSL packHalf2x16.
         uint16_t float_to_half_bits(float f) {
             if (std::isnan(f)) {
@@ -82,8 +77,8 @@ namespace bolt::vk {
         }
 
         void build_row_buckets(const std::vector<uint32_t>& row_ptr, uint32_t row_count, uint32_t subgroup_size,
-                               const std::vector<uint32_t>* row_target, std::vector<Uvec4>& out_info,
-                               RowBuckets& rb) {
+                               const std::vector<uint32_t>* row_target, const std::vector<uint32_t>* row_cell,
+                               std::vector<GpuBucketRecord>& out_info, RowBuckets& rb) {
             const bool can_b8 = subgroup_size >= 8u && (subgroup_size & (subgroup_size - 1u)) == 0u;
             std::vector<uint32_t> b1, b8, b32;
             b1.reserve(row_count);
@@ -134,7 +129,8 @@ namespace bolt::vk {
                     const uint32_t begin = row_ptr[r];
                     const uint32_t end = row_ptr[r + 1];
                     const uint32_t target = row_target != nullptr ? (*row_target)[r] : r;
-                    out_info.push_back(Uvec4{begin, end, target, r});
+                    const uint32_t tag = row_cell != nullptr ? (*row_cell)[r] : r;
+                    out_info.push_back(GpuBucketRecord{begin, end, target, tag});
                     nnz_sum += static_cast<uint64_t>(end - begin);
                 }
             };
@@ -230,7 +226,7 @@ namespace bolt::vk {
         }
 
         std::vector<GpuCellDesc> descs(cell_count);
-        std::vector<uint32_t> row_target_all, row_ptr_all;
+        std::vector<uint32_t> row_target_all, row_ptr_all, row_cell_all;
         std::vector<uint32_t> col_idx_all;
         std::vector<Vec4f> val_rgb_all;
         std::vector<Uvec2> val_rgb_f16_all;
@@ -343,6 +339,7 @@ namespace bolt::vk {
             });
             for (uint32_t r : row_order) {
                 row_target_all.push_back(cell_target[r]);
+                row_cell_all.push_back(static_cast<uint32_t>(c));
                 for (uint32_t k = cell_off[r]; k < cell_off[r + 1]; ++k) {
                     col_idx_all.push_back(cell_col[k]);
                     if (pack_fp16) {
@@ -382,8 +379,8 @@ namespace bolt::vk {
 
         const VkBufferUsageFlags ssbo = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         table.fp16_weights = pack_fp16;
-        std::vector<Uvec4> bucket_info_vec;
-        build_row_buckets(row_ptr_all, table.total_rows, ctx.features().subgroup_size, &row_target_all,
+        std::vector<GpuBucketRecord> bucket_info_vec;
+        build_row_buckets(row_ptr_all, table.total_rows, ctx.features().subgroup_size, &row_target_all, &row_cell_all,
                           bucket_info_vec, table.buckets);
 
         table.cell_descs = ctx.create_device_buffer(descs, ssbo);
@@ -395,7 +392,12 @@ namespace bolt::vk {
         } else {
             table.val_rgb = ctx.create_device_buffer(val_rgb_all, ssbo);
         }
-        table.bucket_info = ctx.create_device_buffer(bucket_info_vec, ssbo);
+        table.bucket_info = ctx.create_device_buffer(bucket_info_vec, ssbo | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+
+        table.host_row_ptr = std::move(row_ptr_all);
+        table.host_row_target = std::move(row_target_all);
+        table.host_cell_of_row = std::move(row_cell_all);
+        table.host_bucket_info = std::move(bucket_info_vec);
 
         table.vram_bytes = static_cast<uint64_t>(
             table.cell_descs.size + table.row_target.size + table.row_ptr.size + table.col_idx.size +
@@ -480,10 +482,10 @@ namespace bolt::vk {
             }
         }
 
-        std::vector<Uvec4> h_bucket_info_vec, g_bucket_info_vec;
-        build_row_buckets(h_row_ptr, entry_count, ctx.features().subgroup_size, nullptr, h_bucket_info_vec,
+        std::vector<GpuBucketRecord> h_bucket_info_vec, g_bucket_info_vec;
+        build_row_buckets(h_row_ptr, entry_count, ctx.features().subgroup_size, nullptr, nullptr, h_bucket_info_vec,
                           links.h_buckets);
-        build_row_buckets(g_row_ptr, unknown_count, ctx.features().subgroup_size, nullptr, g_bucket_info_vec,
+        build_row_buckets(g_row_ptr, unknown_count, ctx.features().subgroup_size, nullptr, nullptr, g_bucket_info_vec,
                           links.g_buckets);
 
         const VkBufferUsageFlags ssbo = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -509,6 +511,141 @@ namespace bolt::vk {
         return links;
     }
 
+    namespace detail {
+
+        void filter_active_bucket_records(const GpuCellAssetTable& assets, const std::vector<uint8_t>& active_mask,
+                                          GpuBucketRecord* out_records, RowBuckets& out_buckets,
+                                          uint32_t& active_cell_count) {
+            if (!active_mask.empty() && active_mask.size() != static_cast<std::size_t>(assets.cell_count)) {
+                throw std::invalid_argument("filter_active_bucket_records: active_mask size must equal cell_count");
+            }
+            if (assets.host_bucket_info.size() != static_cast<std::size_t>(assets.buckets.non_empty_rows)) {
+                throw std::invalid_argument("filter_active_bucket_records: assets host_bucket_info missing or stale");
+            }
+            const auto& src = assets.host_bucket_info;
+            const std::size_t n = src.size();
+            const std::size_t b8_begin = assets.buckets.b8_offset;
+            const std::size_t b32_begin = assets.buckets.b32_offset;
+            if (b8_begin > b32_begin || b32_begin > n) {
+                throw std::runtime_error("filter_active_bucket_records: inconsistent RowBuckets offsets");
+            }
+
+            out_buckets = RowBuckets{};
+            out_buckets.total_rows = assets.total_rows;
+            if (active_mask.empty()) {
+                active_cell_count = assets.cell_count;
+                if (n > 0) {
+                    std::memcpy(out_records, src.data(), n * sizeof(GpuBucketRecord));
+                }
+                out_buckets = assets.buckets;
+                return;
+            }
+
+            uint32_t active_cells = 0;
+            for (uint8_t v : active_mask) {
+                active_cells += v != 0u ? 1u : 0u;
+            }
+            active_cell_count = active_cells;
+
+            // Branchless compaction: out_records has capacity >= src.size(), so unconditional slot writes are
+            // always in-bounds and avoid 50% branch mispredicts on interleaved cell masks.
+            const std::size_t cell_count = static_cast<std::size_t>(assets.cell_count);
+            auto keep_row = [&](const GpuBucketRecord& r) -> std::size_t {
+                const std::size_t cid = r.cell < cell_count ? static_cast<std::size_t>(r.cell) : 0u;
+                const std::size_t in_bounds = r.cell < cell_count ? 1u : 0u;
+                return (active_mask[cid] != 0u ? in_bounds : 0u);
+            };
+            std::size_t out_count = 0;
+            uint64_t b1_nnz = 0, b8_nnz = 0, b32_nnz = 0;
+            for (std::size_t i = 0; i < b8_begin; ++i) {
+                const GpuBucketRecord& r = src[i];
+                const std::size_t k = keep_row(r);
+                out_records[out_count] = r;
+                out_count += k;
+                b1_nnz += k != 0u ? static_cast<uint64_t>(r.end - r.begin) : 0u;
+            }
+            out_buckets.b1_offset = 0u;
+            out_buckets.b1_count = static_cast<uint32_t>(out_count);
+            out_buckets.b8_offset = static_cast<uint32_t>(out_count);
+
+            for (std::size_t i = b8_begin; i < b32_begin; ++i) {
+                const GpuBucketRecord& r = src[i];
+                const std::size_t k = keep_row(r);
+                out_records[out_count] = r;
+                out_count += k;
+                b8_nnz += k != 0u ? static_cast<uint64_t>(r.end - r.begin) : 0u;
+            }
+            out_buckets.b8_count = static_cast<uint32_t>(out_count) - out_buckets.b8_offset;
+            out_buckets.b32_offset = static_cast<uint32_t>(out_count);
+
+            for (std::size_t i = b32_begin; i < n; ++i) {
+                const GpuBucketRecord& r = src[i];
+                const std::size_t k = keep_row(r);
+                out_records[out_count] = r;
+                out_count += k;
+                b32_nnz += k != 0u ? static_cast<uint64_t>(r.end - r.begin) : 0u;
+            }
+            out_buckets.b32_count = static_cast<uint32_t>(out_count) - out_buckets.b32_offset;
+            out_buckets.non_empty_rows = static_cast<uint32_t>(out_count);
+            out_buckets.empty_rows = assets.total_rows >= out_buckets.non_empty_rows
+                                         ? assets.total_rows - out_buckets.non_empty_rows
+                                         : 0u;
+            out_buckets.b1_nnz = b1_nnz;
+            out_buckets.b8_nnz = b8_nnz;
+            out_buckets.b32_nnz = b32_nnz;
+            out_buckets.total_nnz = b1_nnz + b8_nnz + b32_nnz;
+        }
+
+    }  // namespace detail
+
+    GpuActiveBuckets build_active_cell_buckets(const VkContext& ctx, const GpuCellAssetTable& assets,
+                                               const std::vector<uint8_t>& active_mask) {
+        const auto t0 = Clock::now();
+        if (!active_mask.empty() && active_mask.size() != static_cast<std::size_t>(assets.cell_count)) {
+            throw std::invalid_argument("build_active_cell_buckets: active_mask size must equal cell_count");
+        }
+        const std::size_t cap = std::max<std::size_t>(1u, assets.buckets.non_empty_rows);
+        thread_local std::vector<GpuBucketRecord> scratch;
+        if (scratch.size() < cap) {
+            scratch.resize(cap);
+        }
+        RowBuckets rb{};
+        uint32_t active_cells = 0;
+        const auto h0 = Clock::now();
+        detail::filter_active_bucket_records(assets, active_mask, scratch.data(), rb, active_cells);
+        const auto t1 = Clock::now();
+
+        GpuActiveBuckets out;
+        out.active_cell_count = active_cells;
+        out.cell_count = assets.cell_count;
+        out.buckets = rb;
+        out.active_nnz = rb.total_nnz;
+        if (rb.non_empty_rows == 0) {
+            scratch[0] = GpuBucketRecord{};
+        }
+        const VkDeviceSize bytes =
+            static_cast<VkDeviceSize>(std::max<std::size_t>(1u, rb.non_empty_rows)) * sizeof(GpuBucketRecord);
+        out.bucket_info = ctx.create_device_buffer_from_data(
+            scratch.data(), bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        const auto t2 = Clock::now();
+
+        out.host_build_ms = std::chrono::duration<double, std::milli>(t1 - h0).count();
+        out.upload_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        out.build_ms = std::chrono::duration<double, std::milli>(t2 - t0).count();
+        return out;
+    }
+
+    void destroy_active_buckets(const VkContext& ctx, GpuActiveBuckets& active) {
+        ctx.destroy_buffer(active.bucket_info);
+        active.active_cell_count = 0;
+        active.cell_count = 0;
+        active.buckets = RowBuckets{};
+        active.active_nnz = 0;
+        active.host_build_ms = 0.0;
+        active.upload_ms = 0.0;
+        active.build_ms = 0.0;
+    }
+
     void destroy_cell_assets(const VkContext& ctx, GpuCellAssetTable& table) {
         ctx.destroy_buffer(table.cell_descs);
         ctx.destroy_buffer(table.row_target);
@@ -524,6 +661,10 @@ namespace bolt::vk {
         table.total_nnz = 0;
         table.fp16_weights = false;
         table.buckets = RowBuckets{};
+        table.host_row_ptr.clear();
+        table.host_row_target.clear();
+        table.host_cell_of_row.clear();
+        table.host_bucket_info.clear();
         table.vram_bytes = 0;
         table.upload_ms = 0.0;
     }
