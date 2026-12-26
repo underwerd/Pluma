@@ -1,0 +1,55 @@
+#version 460
+// One dispatch performs a same-camera wipe, HDR display transform, finite check
+// and tight RGB8 packing. Four pixels fit exactly in three little-endian words.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Resolved { vec4 resolved[]; };
+layout(std430, binding = 1) readonly buffer Noisy { float noisy[]; };
+layout(std430, binding = 2) readonly buffer Direct { float direct_rgb[]; };
+layout(std430, binding = 3) readonly buffer Traced { float summed[]; };
+layout(std430, binding = 4) readonly buffer Geometry { uvec4 normal_depth[]; };
+layout(std430, binding = 5) readonly buffer Materials { vec4 albedo[]; };
+layout(std430, binding = 6) buffer Output { uint bad; uint rgb[]; };
+layout(push_constant) uniform Display {
+    uint width, height, mode_left, mode_right;
+    uint split_at;
+    float exposure, inv_spp;
+} pc;
+
+uint display_pixel(uint i) {
+    uint mode = (i % pc.width < pc.split_at) ? pc.mode_left : pc.mode_right;
+    vec3 c;
+    uint k = 3u * i;
+    switch (mode) {
+        case 0u: c = resolved[i].rgb; break;
+        case 1u: c = vec3(noisy[k], noisy[k+1], noisy[k+2]); break;
+        case 2u: c = vec3(direct_rgb[k], direct_rgb[k+1], direct_rgb[k+2]); break;
+        case 3u: c = vec3(summed[k], summed[k+1], summed[k+2]) * pc.inv_spp; break;
+        case 4u: {
+            uvec2 n = normal_depth[i].xy;
+            c = 0.5 + 0.5 * vec3(unpackHalf2x16(n.x), unpackHalf2x16(n.y).x);
+            break;
+        }
+        default: c = albedo[i].rgb; break;
+    }
+    if (any(isnan(c)) || any(isinf(c))) {
+        atomicAdd(bad, 1u);
+        return 0xff00ffu;
+    }
+    c = max(c, vec3(0));
+    if (mode < 4u) {
+        c *= pc.exposure;
+        c /= 1.0 + c;
+    }
+    if (mode != 4u) c = pow(c, vec3(1.0/2.2));
+    return packUnorm4x8(vec4(c, 0));
+}
+
+void main() {
+    uint i = 4u * gl_GlobalInvocationID.x;
+    if (i >= pc.width * pc.height) return;
+    uint a = display_pixel(i), b = display_pixel(i+1), c = display_pixel(i+2), d = display_pixel(i+3);
+    uint k = 3u * gl_GlobalInvocationID.x;
+    rgb[k]   = a | (b << 24);
+    rgb[k+1] = (b >> 8) | (c << 16);
+    rgb[k+2] = (c >> 16) | (d << 8);
+}
