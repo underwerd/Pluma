@@ -1,0 +1,89 @@
+#version 460
+layout(local_size_x = 128) in;
+
+struct Vertex { vec4 position_part; vec4 normal_material; };
+layout(std430, binding = 0) readonly buffer Rest { Vertex rest[]; };
+layout(std430, binding = 1) buffer Current { Vertex curr_verts[]; };
+layout(std430, binding = 2) writeonly buffer Previous { vec4 prev_verts[]; };
+// Only write the three transform rows of the last VkAccelerationStructureInstanceKHR.
+layout(std430, binding = 3) writeonly buffer Instances { vec4 rows[]; };
+layout(push_constant) uniform Pose {
+    vec4 transform[3];
+    float phase;
+    uint vertex_count;
+    uint actor_id;
+    uint reset;
+    float breadth;
+};
+
+mat2 rotate(float a) {
+    return mat2(cos(a), sin(a), -sin(a), cos(a));
+}
+
+void hinge(inout vec3 p, inout vec3 n, vec2 pivot, float a) {
+    mat2 m = rotate(a);
+    p.xy = pivot + m * (p.xy - pivot);
+    n.xy = m * n.xy;
+}
+
+// A parametric pleated cape. The top edge follows the shoulder yoke.
+vec3 cloth(vec2 uv) {
+    float u = uv.x, v = uv.y;
+    float wave = sin(8.0 * v - 2.0 * phase + 1.6 * u);
+    float folds = sin(9.0 * u + 2.5 * v + phase);
+    return vec3(-0.125 - 0.47 * v + v * (0.065 * wave + 0.032 * folds),
+                1.175 - 0.62 * v + v * (0.044 * wave - 0.035 * u * u),
+                (0.185 + 0.115 * v) * u + 0.055 * v * sin(phase + 6.0 * v));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < 3u) rows[4u * actor_id + i] = transform[i];
+    if (i >= vertex_count) return;
+
+    Vertex r = rest[i];
+    uint part = uint(r.position_part.w);
+    vec3 p = r.position_part.xyz, n = r.normal_material.xyz;
+    float bob = 0.022 * cos(2.0 * phase);
+    if (part == 2u) {
+        // Head glances toward the viewer.
+        mat2 m = rotate(0.68 + 0.24 * sin(phase * 0.5));
+        p.xz = m * p.xz;
+        n.xz = m * n.xz;
+        p.y += 0.009 * sin(phase);
+    } else if (part == 3u || part == 4u) {
+        float side = part == 3u ? 1.0 : -1.0;
+        if (p.y < 0.89 && r.normal_material.w != 7.0) hinge(p, n, vec2(0.0, 0.89), 0.33 - 0.14 * side * cos(phase));
+        hinge(p, n, vec2(0.0, 1.125), -0.54 * side * sin(phase));
+    } else if (part >= 5u && part <= 10u) {
+        // Two equal links with a forward knee. The stance foot stays at floor height.
+        float side = part <= 7u ? 1.0 : -1.0;
+        uint link = (part - 5u) % 3u;
+        float lift = max(0.0, side * cos(phase));
+        vec2 hip = vec2(0.0, 0.715 + bob);
+        vec2 ankle = vec2(0.18 * side * sin(phase), 0.09 + 0.105 * lift * lift);
+        vec2 d = ankle - hip;
+        vec2 knee = 0.5 * (hip + ankle) + normalize(vec2(-d.y, d.x)) *
+                    sqrt(max(0.0, 0.34 * 0.34 - 0.25 * dot(d, d)));
+        if (link < 2u) {
+            vec2 top = link == 0u ? hip : knee;
+            vec2 axis = (link == 0u ? knee : ankle) - top;
+            vec2 pivot = vec2(0.0, link == 0u ? 0.715 : 0.375);
+            hinge(p, n, pivot, atan(axis.x, -axis.y));
+            p.xy += top - pivot;
+        } else {
+            p.xy += ankle - vec2(0.0, 0.09);
+        }
+        bob = 0.0;
+    } else if (part == 11u) {
+        vec2 uv = p.xy;
+        p = cloth(uv);
+        n = normalize(cross(cloth(uv + vec2(0.001, 0)) - p, cloth(uv + vec2(0, 0.001)) - p));
+    }
+    p.y += bob;
+    // Apply the same lateral proportion to the shells and the cape, with inverse-transpose normals.
+    p.z *= breadth;
+    n = normalize(vec3(n.xy, n.z / breadth));
+    prev_verts[i] = reset != 0u ? vec4(p, 1) : vec4(curr_verts[i].position_part.xyz, 1);
+    curr_verts[i] = Vertex(vec4(p, float(part)), vec4(n, r.normal_material.w));
+}
