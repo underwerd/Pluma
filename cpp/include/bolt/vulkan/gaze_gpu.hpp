@@ -1,8 +1,9 @@
-// GPU Region-TLAS Gaze look-transfer kernel (GazeLookGpu) and CPU look visibility / look_seen
-// parity and speedup benchmark for Option 2 (render_gaze). Uses GpuScene::region_tlas directly.
+// Live Option 2 gaze::solve_from hooks and a standalone Region-TLAS parity benchmark.
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <vector>
 
 #include "bolt/backend/gaze/gaze.hpp"
@@ -18,7 +19,7 @@ namespace bolt::vk {
         float origin[4];      // xyz = world origin on origin cell's face, w = 0
         float dir_weight[4];  // xyz = unit world direction in entry's square, w = ray weight (measure)
         int32_t ids[4];       // x = origin_cell_id (skipped), y = origin_face, z = tag (entry slot), w = 0
-        float bounds[4];      // x = t_min, y = t_max, z = 0, w = 0
+        float bounds[4];      // x = t_min, y = t_max, zw = host-only source face coordinates
     };
     static_assert(sizeof(GpuGazeLookQuery) == 64, "GpuGazeLookQuery must match gaze_look.comp (64 B)");
 
@@ -46,6 +47,10 @@ namespace bolt::vk {
         std::vector<double> trace(const GpuScene& scene, const std::vector<GpuGazeLookQuery>& queries,
                                   std::vector<GpuGazeLookHit>* hits, int iters = 1, double* wall_ms = nullptr);
 
+        // Write the batch straight into staging. Results remain valid until the next batch.
+        std::span<GpuGazeLookQuery> begin_batch(uint32_t count);
+        std::span<const GpuGazeLookHit> trace_batch(const GpuScene& scene, double& dispatch_ms);
+
         uint32_t capacity() const { return capacity_; }
         uint64_t vram_bytes() const;
 
@@ -53,6 +58,7 @@ namespace bolt::vk {
         void ensure_capacity(uint32_t count);
         void bind_scene(const GpuScene& scene);
         void update_io_descriptors();
+        std::vector<double> dispatch(const GpuScene& scene, int iters);
         void destroy() noexcept;
 
         const VkContext* ctx_ = nullptr;
@@ -62,8 +68,31 @@ namespace bolt::vk {
         GpuBuffer query_staging_{};
         GpuBuffer hit_staging_{};
         uint32_t capacity_ = 0;
+        uint32_t batch_size_ = 0;
         TimestampProfiler profiler_{};
         const GpuScene* bound_scene_ = nullptr;
+    };
+
+    struct GazeGpuStats {
+        uint64_t rays = 0, batches = 0, reused = 0, shared = 0, retried = 0;
+        double trace_ms = 0, look_wall_ms = 0, build_ms = 0, solve_ms = 0;
+        uint64_t cell_nnz = 0, link_nnz = 0;
+        int rounds = 0;
+        bool reused_operators = false;
+    };
+
+    // Both callbacks are bound to one static world and its matching region TLAS. The context, world and
+    // scene must outlive the driver. Call begin_view before each solve, including the first.
+    class GazeGpu {
+    public:
+        GazeGpu(const VkContext& ctx, const GpuScene& scene, gaze::World& world);
+        ~GazeGpu();
+        const gaze::Hooks* begin_view();
+        const GazeGpuStats& stats() const;
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
     };
 
     struct GazeLookBenchOptions {

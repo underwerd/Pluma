@@ -1,5 +1,4 @@
-// GPU Region-TLAS Gaze look-transfer host wrapper and Pluma CPU visibility / look_seen
-// verification. Uses GpuScene::region_tlas with existing region face lookup buffers.
+// Live Gaze transport on the region TLAS and the active cells' sparse operators.
 
 #include "bolt/vulkan/gaze_gpu.hpp"
 
@@ -11,10 +10,13 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -22,12 +24,32 @@
 #include "bolt/core/numerics.hpp"
 #include "bolt/core/squares.hpp"
 #include "bolt/geometry/polygon.hpp"
+#include "bolt/vulkan/operators_gpu.hpp"
+#include "../backend/gaze/in_parallel.hpp"
+#include "../backend/gaze/look/look_gather.hpp"
+#include "../backend/gaze/look/look_lines.hpp"
+#include "../backend/gaze/sources/piece_points.hpp"
+#include "../backend/gaze/world/world_pieces.hpp"
+#include "../backend/gaze/world/world_rings.hpp"
 
 namespace bolt::vk {
 
     namespace {
 
         using Clock = std::chrono::steady_clock;
+
+        VkMemoryPropertyFlags staging_flags(const VkContext& ctx) {
+            constexpr auto host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            constexpr auto cached = host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            VkPhysicalDeviceMemoryProperties mp{};
+            vkGetPhysicalDeviceMemoryProperties(ctx.physical_device(), &mp);
+            for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+                if ((mp.memoryTypes[i].propertyFlags & cached) == cached) {
+                    return cached;
+                }
+            }
+            return host;
+        }
 
         constexpr VkBufferUsageFlags BUF_USAGE =
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -148,104 +170,74 @@ namespace bolt::vk {
             return info;
         }
 
-        // Public-header equivalent of PieceGrid::at built from CellEntries.
+        // The same lookup serves live and diagnostic rays. Whole squares are already O(1).
+        // For cut squares reject polygons by their bounds before evaluating edge distances.
+        // PieceGrid retains ownership of all edge, gap and nearest-piece decisions.
         struct HitLookup {
+            struct Patch {
+                Vec2 lo, hi;
+                const Polygon* polygon;
+                int piece;
+            };
             const UnifiedCell* cell = nullptr;
             const CellEntries* entries = nullptr;
+            const gaze::PieceGrid* grid = nullptr;
             std::vector<char> piece_shared;
-            std::vector<int32_t> out_face;
-            std::vector<int32_t> face_grid_base;
-            std::vector<int32_t> grid_offsets;
-            std::vector<int32_t> grid_whole;
-            std::vector<int32_t> grid_pieces;
+            std::vector<int> out_face, base;
+            std::vector<std::vector<Patch>> patches;
 
             void build(gaze::World& world, int c) {
                 cell = &world.cell(c);
-                const gaze::Asset& asset = world.asset(c);
-                entries = &asset.entries;
-                const size_t np = entries->pieces.size();
-                piece_shared.resize(np, 0);
-                for (size_t p = 0; p < np; ++p) {
-                    piece_shared[p] = world.piece_across(c, static_cast<int>(p)).cell >= 0 ? 1 : 0;
+                entries = &world.asset(c).entries;
+                grid = &world.pieces_by_place(c);
+                for (const auto& f : cell->geometry.faces) {
+                    base.push_back(static_cast<int>(patches.size()));
+                    patches.resize(patches.size() + f.grid.nu * f.grid.nv);
                 }
-                out_face.resize(static_cast<size_t>(entries->out_count()));
-                for (int e = 0; e < entries->out_count(); ++e) {
-                    const EntryRef ref = entries->out_ref[static_cast<size_t>(e)];
-                    out_face[static_cast<size_t>(e)] = entries->pieces[static_cast<size_t>(ref.piece)].face;
-                }
-                const int nf = static_cast<int>(cell->geometry.faces.size());
-                face_grid_base.assign(static_cast<size_t>(nf), 0);
-                int32_t total_cells = 0;
-                for (int f = 0; f < nf; ++f) {
-                    face_grid_base[static_cast<size_t>(f)] = total_cells;
-                    const FaceGeometry& fg = cell->geometry.faces[static_cast<size_t>(f)];
-                    total_cells += std::max(1, fg.grid.nu) * std::max(1, fg.grid.nv);
-                }
-                grid_offsets.assign(static_cast<size_t>(total_cells) + 1, 0);
-                grid_whole.assign(static_cast<size_t>(total_cells), -1);
-                grid_pieces.resize(np);
-                for (size_t p = 0; p < np; ++p) {
-                    const EntryPiece& ep = entries->pieces[p];
-                    const int nu = std::max(1, cell->geometry.faces[static_cast<size_t>(ep.face)].grid.nu);
-                    const int g = face_grid_base[static_cast<size_t>(ep.face)] + ep.iu + nu * ep.iv;
-                    ++grid_offsets[static_cast<size_t>(g + 1)];
-                }
-                for (int32_t g = 0; g < total_cells; ++g) {
-                    grid_offsets[static_cast<size_t>(g + 1)] += grid_offsets[static_cast<size_t>(g)];
-                }
-                std::vector<int32_t> cursor(grid_offsets.begin(), grid_offsets.end() - 1);
-                for (size_t p = 0; p < np; ++p) {
-                    const EntryPiece& ep = entries->pieces[p];
-                    const int nu = std::max(1, cell->geometry.faces[static_cast<size_t>(ep.face)].grid.nu);
-                    const int g = face_grid_base[static_cast<size_t>(ep.face)] + ep.iu + nu * ep.iv;
-                    grid_pieces[static_cast<size_t>(cursor[static_cast<size_t>(g)]++)] = static_cast<int32_t>(p);
-                }
-                for (int f = 0; f < nf; ++f) {
-                    const FaceGeometry& fg = cell->geometry.faces[static_cast<size_t>(f)];
-                    const int nu = std::max(1, fg.grid.nu), nv = std::max(1, fg.grid.nv);
-                    const int base = face_grid_base[static_cast<size_t>(f)];
-                    for (int g_local = 0; g_local < nu * nv; ++g_local) {
-                        const int g = base + g_local;
-                        const int32_t b = grid_offsets[static_cast<size_t>(g)];
-                        const int32_t e = grid_offsets[static_cast<size_t>(g + 1)];
-                        if (e - b == 1) {
-                            const int p = grid_pieces[static_cast<size_t>(b)];
-                            const Real a = area(entries->pieces[static_cast<size_t>(p)].polygons);
-                            if (a * static_cast<Real>(nu * nv) >= Real(1) - numerics().piece_sliver) {
-                                grid_whole[static_cast<size_t>(g)] = p;
-                            }
-                        }
+                for (int p = 0; p < int(entries->pieces.size()); ++p) {
+                    const auto& ep = entries->pieces[p];
+                    piece_shared.push_back(grid->shared(p) && world.piece_across(c, p).cell >= 0);
+                    if (grid->whole(ep.face, ep.iu, ep.iv) >= 0) {
+                        continue;
                     }
+                    const int nu = cell->geometry.faces[ep.face].grid.nu;
+                    auto& square = patches[base[ep.face] + ep.iu + nu * ep.iv];
+                    for (const auto& polygon : ep.polygons) {
+                        Patch patch{{1, 1}, {0, 0}, &polygon, p};
+                        for (auto st : polygon) {
+                            patch.lo = {std::min(st.x, patch.lo.x), std::min(st.y, patch.lo.y)};
+                            patch.hi = {std::max(st.x, patch.hi.x), std::max(st.y, patch.hi.y)};
+                        }
+                        square.push_back(patch);
+                    }
+                }
+                for (const auto& ref : entries->out_ref) {
+                    out_face.push_back(entries->pieces[ref.piece].face);
                 }
             }
 
             int at(int face, Vec2 st) const {
-                if (face < 0 || face >= static_cast<int>(cell->geometry.faces.size())) {
-                    return -1;
+                const auto& fg = cell->geometry.faces[face].grid;
+                const int iu = std::clamp(int(st.x * fg.nu), 0, fg.nu - 1);
+                const int iv = std::clamp(int(st.y * fg.nv), 0, fg.nv - 1);
+                const int whole = grid->whole(face, iu, iv);
+                if (whole >= 0) {
+                    return whole;
                 }
-                const FaceGeometry& fg = cell->geometry.faces[static_cast<size_t>(face)];
-                const int nu = std::max(1, fg.grid.nu), nv = std::max(1, fg.grid.nv);
-                const int iu = std::clamp(static_cast<int>(st.x * static_cast<Real>(nu)), 0, nu - 1);
-                const int iv = std::clamp(static_cast<int>(st.y * static_cast<Real>(nv)), 0, nv - 1);
-                const int g = face_grid_base[static_cast<size_t>(face)] + iu + nu * iv;
-                const int32_t w = grid_whole[static_cast<size_t>(g)];
-                if (w >= 0) {
-                    return w;
-                }
-                Real best = -std::numeric_limits<Real>::infinity();
+                const auto& square = patches[base[face] + iu + fg.nu * iv];
+                Real best = 0;
                 int found = -1;
-                for (int32_t k = grid_offsets[static_cast<size_t>(g)]; k < grid_offsets[static_cast<size_t>(g + 1)];
-                     ++k) {
-                    const int p = grid_pieces[static_cast<size_t>(k)];
-                    for (const Polygon& poly : entries->pieces[static_cast<size_t>(p)].polygons) {
-                        const Real margin = inside_margin(poly, st);
-                        if (margin > best) {
-                            best = margin;
-                            found = p;
-                        }
+                for (const Patch& p : square) {
+                    if (st.x < p.lo.x || st.x > p.hi.x || st.y < p.lo.y || st.y > p.hi.y) {
+                        continue;
+                    }
+                    const Real margin = inside_margin(*p.polygon, st);
+                    if (margin > best) {
+                        best = margin;
+                        found = p.piece;
                     }
                 }
-                return best >= -numerics().entry_settle / static_cast<Real>(std::max(nu, nv)) ? found : -1;
+                return found >= 0 ? found : grid->at(face, st);
             }
         };
 
@@ -375,19 +367,7 @@ namespace bolt::vk {
                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
         hit_buf_ = ctx_->create_buffer(static_cast<VkDeviceSize>(capacity_) * sizeof(GpuGazeLookHit), BUF_USAGE,
                                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
-        const VkMemoryPropertyFlags base_host =
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        VkPhysicalDeviceMemoryProperties mp{};
-        vkGetPhysicalDeviceMemoryProperties(ctx_->physical_device(), &mp);
-        const VkMemoryPropertyFlags want_cached = base_host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-        bool has_cached = false;
-        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
-            if ((mp.memoryTypes[i].propertyFlags & want_cached) == want_cached) {
-                has_cached = true;
-                break;
-            }
-        }
-        const VkMemoryPropertyFlags host_props = has_cached ? want_cached : base_host;
+        const auto host_props = staging_flags(*ctx_);
         query_staging_ = ctx_->create_buffer(static_cast<VkDeviceSize>(capacity_) * sizeof(GpuGazeLookQuery),
                                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_props);
         hit_staging_ = ctx_->create_buffer(static_cast<VkDeviceSize>(capacity_) * sizeof(GpuGazeLookHit),
@@ -460,15 +440,36 @@ namespace bolt::vk {
             }
             return {};
         }
-        const int n_iter = std::clamp(iters, 1, 200);
-        ensure_capacity(static_cast<uint32_t>(queries.size()));
-        bind_scene(scene);
-
         const auto t0 = Clock::now();
-        const uint32_t count = static_cast<uint32_t>(queries.size());
+        auto input = begin_batch(static_cast<uint32_t>(queries.size()));
+        std::copy(queries.begin(), queries.end(), input.begin());
+        auto ms = dispatch(scene, std::clamp(iters, 1, 200));
+        if (hits) {
+            const auto* first = static_cast<const GpuGazeLookHit*>(hit_staging_.mapped);
+            hits->assign(first, first + queries.size());
+        }
+        if (wall_ms) {
+            *wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        }
+        return ms;
+    }
+
+    std::span<GpuGazeLookQuery> GazeLookGpu::begin_batch(uint32_t count) {
+        ensure_capacity(count);
+        batch_size_ = count;
+        return {static_cast<GpuGazeLookQuery*>(query_staging_.mapped), count};
+    }
+
+    std::span<const GpuGazeLookHit> GazeLookGpu::trace_batch(const GpuScene& scene, double& dispatch_ms) {
+        dispatch_ms = batch_size_ ? dispatch(scene, 1).front() : 0;
+        return {static_cast<const GpuGazeLookHit*>(hit_staging_.mapped), batch_size_};
+    }
+
+    std::vector<double> GazeLookGpu::dispatch(const GpuScene& scene, int n_iter) {
+        bind_scene(scene);
+        const uint32_t count = batch_size_;
         const VkDeviceSize q_bytes = static_cast<VkDeviceSize>(count) * sizeof(GpuGazeLookQuery);
         const VkDeviceSize h_bytes = static_cast<VkDeviceSize>(count) * sizeof(GpuGazeLookHit);
-        std::memcpy(query_staging_.mapped, queries.data(), static_cast<size_t>(q_bytes));
 
         GazeLookPush pc{};
         pc.count = count;
@@ -516,14 +517,1020 @@ namespace bolt::vk {
         for (const TimestampScope& s : scopes) {
             ms.push_back(s.milliseconds);
         }
-        if (hits != nullptr) {
-            hits->resize(queries.size());
-            std::memcpy(hits->data(), hit_staging_.mapped, static_cast<size_t>(h_bytes));
-        }
-        if (wall_ms != nullptr) {
-            *wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        }
         return ms;
+    }
+
+    namespace {
+
+        double elapsed_ms(Clock::time_point start) {
+            return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        }
+
+        // The driver's 4 x 4 stratification, including FaceLook's permutation of the point shifts.
+        // These keys only depend on the face, square and stream, never on the view or batch order.
+        constexpr int SIDE = 4;
+        constexpr int POINTS = 2;
+        constexpr int RAYS = SIDE * SIDE * POINTS * POINTS;
+
+        struct Direction {
+            Vec3 d;
+            Vec2 shift;
+        };
+
+        struct Square {
+            Vec3 origin, eu, ev;
+            std::array<Direction, SIDE * SIDE> directions;
+
+            Square(const UnifiedCell& cell, gaze::Face face, int square, uint64_t stream) {
+                const FaceGeometry& f = cell.geometry.faces[face.face];
+                origin = cell.placement.to_world(f.origin);
+                eu = cell.placement.to_world_direction(f.eu);
+                ev = cell.placement.to_world_direction(f.ev);
+                const int K = cell.geometry.K;
+                const Real step = Real(1) / (K * SIDE);
+                const uint64_t key = mix64(mix64(mix64(0x666163655f6c6f6bULL ^ stream) ^ mix64(face.cell + 1)) ^
+                                           mix64((uint64_t(face.face) << 32) + square + 1));
+                for (int i = 0; i < SIDE * SIDE; ++i) {
+                    const int a = i % SIDE, b = i / SIDE;
+                    const uint64_t own = mix64(key ^ mix64(i + 1));
+                    const auto u = [&](int purpose) { return keyed_uniform(own, 0, 0, purpose); };
+                    const auto shift = [&](int at, int purpose) {
+                        const int turn = int(keyed_uniform(key, 0, 0, purpose) * SIDE);
+                        return ((at + turn) % SIDE + u(purpose)) / SIDE;
+                    };
+                    const int twice = (b << 1) ^ (b >= 2 ? 7 : 0);
+                    const Vec2 base{(square % K * SIDE + a) * step, (square / K * SIDE + b) * step};
+                    const Vec3 out = -face_square_direction(f.frame(), base + step * Vec2{u(3), u(4)}, false);
+                    directions[i] = {cell.placement.to_world_direction(out), {shift(a ^ b, 1), shift(a ^ twice, 2)}};
+                }
+            }
+        };
+
+        struct SavedLook {
+            int budget = -1;
+            bool field_available = false;
+            gaze::Relation row;
+            gaze::LookCounts counts;
+
+            bool matches(int lines) const {
+                // Free passage replaces line trials only below the price. Otherwise the budget
+                // affects a row only if some trial succeeded and the line resampling ran.
+                if (budget < 0 || (field_available && (lines == 0) != (budget == 0))) {
+                    return false;
+                }
+                return !row.went_on || row.went_on == std::max(1, lines);
+            }
+        };
+
+        struct Request {
+            gaze::Port port;
+            int face;
+            int budget;
+            Real demand;
+            const Square* square;
+            gaze::World::PieceAcross across;
+            gaze::Relation* result;
+            SavedLook* saved;
+            int first = -1;
+            bool retry = false;
+        };
+
+        // A row may be used again exactly when settle() makes the same field decision and draw_lines()
+        // draws the same number of lines. At the price itself one line is mandatory.
+        int line_budget(Real demand, Real price) {
+            constexpr Real MOST = static_cast<Real>(std::numeric_limits<int>::max() / 2);
+            return demand < price ? 0 : int(std::clamp(std::ceil(demand / price), Real(1), MOST));
+        }
+
+        void emit_queries(gaze::World& world, const Request& r, std::span<GpuGazeLookQuery> queries) {
+            const auto& entries = world.asset(r.port.cell).entries;
+            const int piece = entries.in_ref[r.port.entry].piece;
+            const auto& p = entries.pieces[piece];
+            const auto& grid = world.cell(r.port.cell).geometry.faces[r.face].grid;
+            const bool whole = world.pieces_by_place(r.port.cell).whole(r.face, p.iu, p.iv) == piece;
+            std::optional<gaze::PiecePoints> partial;
+            if (!whole) {
+                partial.emplace(p.polygons);
+                if (!(partial->area() > 0)) {
+                    throw std::runtime_error("gaze: asked piece has no area");
+                }
+            }
+            const Square& s = *r.square;
+            int next = r.first;
+            for (const auto& [d, shift] : s.directions) {
+                for (int j = 0; j < POINTS; ++j) {
+                    for (int i = 0; i < POINTS; ++i) {
+                        Vec2 st;
+                        if (whole) {
+                            st = {(p.iu * POINTS + i + shift.x) / (grid.nu * POINTS),
+                                  (p.iv * POINTS + j + shift.y) / (grid.nv * POINTS)};
+                        } else {
+                            st = partial->at((i + shift.x) / POINTS, (j + shift.y) / POINTS);
+                        }
+                        const Vec3 origin = s.origin + st.x * s.eu + st.y * s.ev;
+                        auto& q = queries[next++];
+                        q = make_query(origin, d, 0, r.port.cell, r.face, r.port.entry,
+                                       std::numeric_limits<float>::min(), std::numeric_limits<float>::max());
+                        // Unused by the shader. Keep the exact lattice point for the affine landing depth.
+                        q.bounds[2] = st.x;
+                        q.bounds[3] = st.y;
+                    }
+                }
+            }
+        }
+
+        // Same B1 accounting and line policy as look_out. Keep the cell's own ray callbacks for all
+        // material-dependent passage, sharp turns, row reduction and source history.
+        void finish_row(gaze::World& world, const Request& req, const gaze::GazeCounts& counts, Real nu,
+                        std::span<const gaze::Opening> openings, SavedLook& saved) {
+            using namespace gaze;
+            Relation& row = saved.row;
+            LookCounts& done = saved.counts;
+            Real all = row.lost, passes = 0;
+            bool free = true, open = true;
+            for (const auto& s : row.sky) {
+                all += s.measure;
+            }
+            int cell = -1;
+            const Asset* asset = nullptr;
+            for (const auto& s : row.seen) {
+                if (cell != s.out.cell) {
+                    cell = s.out.cell;
+                    asset = &world.asset(cell);
+                }
+                const int e = s.out.entry;
+                all += s.measure;
+                row.through += s.measure * asset->through_share[e];
+                passes += s.measure * asset->passing_share[e];
+                free = free && asset->passing_share[e] <= 1 + numerics().gaze_row_excess;
+                open = open && !(asset->turns[e] && asset->through_share[e] > 0);
+            }
+            done.measure = nu;
+            done.lost = row.lost;
+            done.largest_row = std::abs(all - nu) / nu;
+            if (!(done.largest_row <= numerics().gaze_row_excess)) {
+                throw std::runtime_error("GPU gaze: B1 failed on cell " + std::to_string(req.port.cell) + " entry " +
+                                         std::to_string(req.port.entry));
+            }
+            if (!free) {
+                passes = 0;
+            }
+            saved.field_available = passes > 0 && open;
+            if (saved.field_available && req.budget == 0) {
+                row.by = Through::FIELD;
+                row.through = passes;
+            } else if (row.through > numerics().gaze_row_excess * nu) {
+                draw_lines(world, row.in, openings, std::max(1, req.budget), counts, &row, &done);
+                row.by = Through::LINES;
+                if (!row.went_on) {
+                    row.by = passes > 0 ? Through::FIELD : Through::NONE;
+                    done.unknown = std::max(Real(0), row.through - passes);
+                    row.through = passes;
+                }
+            } else {
+                done.unknown = row.through;
+                row.through = 0;
+            }
+            done.through = row.through + done.unknown;
+        }
+
+        // Resolve the GPU's winning plane in the same arithmetic as FaceRaster::locate. This matters
+        // at clipped pieces and for the initial point of a glass path. Ambiguous edges go back to the
+        // CPU raster as complete rows, preserving its cell-order tie break and line numbering.
+        bool resolve_row(gaze::World& world, const std::vector<HitLookup>& lookup, const Request& req,
+                         const gaze::GazeCounts& counts, std::span<const GpuGazeLookQuery> queries,
+                         std::span<const GpuGazeLookHit> hits) {
+            const auto& entries = world.asset(req.port.cell).entries;
+            const Real nu = entries.in_measure[req.port.entry];
+            const Real weight = nu / RAYS;
+            const Square& s = *req.square;
+            std::vector<gaze::Relation> rows(1);
+            gaze::Relation& row = rows.front();
+            row.in = req.port;
+            std::vector<gaze::Found> found;
+            found.reserve(RAYS);
+            std::vector<gaze::Opening> openings;
+            int last_cell = -1, last_face = -1, held_count = 0;
+            std::pair<int, Real> held[4];
+            const bool shared = req.across.cell >= 0;
+            for (int k = 0; k < RAYS; ++k) {
+                const int j = req.first + k;
+                const auto& q = queries[j];
+                const Vec3 d = query_dir(q);
+                const int c = shared ? req.across.cell : hits[j].ids[0];
+                if (k % (POINTS * POINTS) == 0) {
+                    last_cell = -1;
+                }
+                if (c < 0) {
+                    if (row.sky.empty() || row.sky.back().direction.x != d.x || row.sky.back().direction.y != d.y ||
+                        row.sky.back().direction.z != d.z) {
+                        row.sky.push_back({d, 0});
+                    }
+                    row.sky.back().measure += weight;
+                    continue;
+                }
+                const auto& cell = world.cell(c);
+                const auto& asset = world.asset(c);
+                int piece = req.across.piece;
+                const int face = shared ? asset.entries.pieces[piece].face : hits[j].ids[1];
+                if (c == req.port.cell) {
+                    return false;
+                }
+                const auto& fg = cell.geometry.faces.at(face);
+                Vec2 st{};
+                if (!shared) {
+                    const auto& shape = world.shape(c);
+                    const Vec3 n = shape.normals[face];
+                    const Real along = dot(n, d);
+                    if (!(along < 0)) {
+                        return false;
+                    }
+                    const Real depth = dot(n, shape.points[face] - s.origin) / along +
+                                       (-dot(n, s.eu) / along) * q.bounds[2] + (-dot(n, s.ev) / along) * q.bounds[3];
+                    if (depth < 0) {
+                        return false;
+                    }
+                    const Vec3 pos = query_origin(q) + depth * d;
+                    st = fg.coords(cell.placement.to_local(pos));
+                    if (std::min({st.x, st.y, 1 - st.x, 1 - st.y}) <= numerics().owner_face_plane) {
+                        return false;
+                    }
+                    const auto& hit = lookup[c];
+                    if (hit.grid) {
+                        piece = hit.at(face, st);
+                        if (piece >= 0 && hit.piece_shared[piece]) {
+                            piece = -1;
+                        }
+                    } else {
+                        // The first hit can itself cause an asset to be made in World::in_parallel.
+                        const auto& grid = world.pieces_by_place(c);
+                        piece = grid.at(face, st);
+                        if (piece >= 0 && grid.shared(piece) && world.piece_across(c, piece).cell >= 0) {
+                            piece = -1;
+                        }
+                    }
+                    if (piece < 0) {
+                        row.lost += weight;
+                        continue;
+                    }
+                }
+                if (last_cell != c || last_face != face) {
+                    held_count =
+                        squares_holding_into(fg.frame(), -cell.placement.to_local_direction(d), cell.geometry.K, held);
+                    last_cell = c;
+                    last_face = face;
+                }
+                const int first = asset.entries.out_group[piece].first;
+                bool opens = false;
+                for (int i = 0; i < held_count; ++i) {
+                    const int out = first + held[i].first;
+                    found.push_back({0, {c, out}, weight * held[i].second, shared ? POINTS * POINTS : 1});
+                    opens = opens || asset.through_share[out] > 0;
+                }
+                // A shared piece has the same out-entry at all four points, but distinct openings.
+                const int points = shared ? POINTS * POINTS : 1;
+                for (int i = 0; opens && i < points; ++i) {
+                    if (shared) {
+                        st = fg.coords(cell.placement.to_local(query_origin(queries[j + i])));
+                    }
+                    auto& o = openings.emplace_back();
+                    o.line.at = gaze::LineStart::At::ENTER;
+                    o.line.cell = c;
+                    o.line.face = face;
+                    o.line.st = st;
+                    o.line.direction = d;
+                    o.line.point = cell.placement.to_world(fg.point(st));
+                    o.measure = weight;
+                }
+                k += points - 1;
+            }
+            gaze::gather(found, &rows);
+            SavedLook made;
+            made.budget = req.budget;
+            made.row = std::move(row);
+            made.counts.looks = 1;
+            made.counts.points = RAYS;
+            finish_row(world, req, counts, nu, openings, made);
+            *req.saved = std::move(made);
+            return true;
+        }
+
+        class LiveLook {
+        public:
+            LiveLook(const VkContext& ctx, const GpuScene& scene, gaze::World& world)
+                : runner_(ctx), scene_(scene), world_(world), cache_(world.carrier().count()), lookup_(cache_.size()) {}
+
+            bool run(gaze::World& world, const std::vector<gaze::Looking>& asked, const gaze::GazeCounts& counts,
+                     gaze::LookCounts& done, std::vector<std::vector<gaze::Relation>>& result, GazeGpuStats& stats) {
+                if (&world != &world_ || world.tree() || counts.look_side != SIDE || counts.look_points != POINTS ||
+                    !(counts.line_price > 0) || counts.line_steps < 1 || counts.max_tries < 1 || !scene_.region_tlas ||
+                    !scene_.cell_region_tri_offset || !scene_.region_face_of_tri || !scene_.region_faces) {
+                    return false;
+                }
+                if (asked.empty()) {
+                    return true;
+                }
+                const auto start = Clock::now();
+                const auto key = std::tuple(counts.stream, counts.max_tries, counts.line_steps, counts.branch_target,
+                                            counts.line_price, numerics_text());
+                if (key != key_) {
+                    key_ = key;
+                    for (auto& cell : cache_) {
+                        cell.clear();
+                    }
+                }
+                // Use only assets already made by the demand. A look never populates inactive cells
+                // merely to build an index.
+                for (int c : world.held()) {
+                    if (!lookup_[c].grid && world.cell(c).geometry.has_region()) {
+                        lookup_[c].build(world, c);
+                    }
+                }
+                result.resize(asked.size());
+                std::vector<Square> squares;
+                squares.reserve(asked.size());
+                std::vector<Request> requests;
+                for (size_t n = 0; n < asked.size(); ++n) {
+                    const auto& look = asked[n];
+                    if (look.level || look.in.empty() || look.in.size() != look.demand.size()) {
+                        return false;
+                    }
+                    const auto& entries = world.asset(look.face.cell).entries;
+                    auto& kept = cache_.at(look.face.cell);
+                    if (kept.empty()) {
+                        kept.resize(entries.in_count());
+                    }
+                    result[n].resize(look.in.size());
+                    const int square = entries.in_ref.at(look.in.front().entry).square;
+                    const Square* sample = nullptr;
+                    for (size_t i = 0; i < look.in.size(); ++i) {
+                        const auto port = look.in[i];
+                        const auto ref = entries.in_ref.at(port.entry);
+                        if (ref.square != square || port.cell != look.face.cell ||
+                            entries.pieces[ref.piece].face != look.face.face) {
+                            return false;
+                        }
+                        const int budget = line_budget(look.demand[i], counts.line_price);
+                        auto& saved = kept[port.entry];
+                        if (saved && saved->matches(budget)) {
+                            ++stats.reused;
+                            result[n][i] = saved->row;
+                            done.add(saved->counts);
+                            continue;
+                        }
+                        if (!sample) {
+                            sample = &squares.emplace_back(world.cell(port.cell), look.face, square, counts.stream);
+                        }
+                        if (!saved) {
+                            saved = std::make_unique<SavedLook>();
+                        }
+                        requests.push_back({port, look.face.face, budget, look.demand[i], sample,
+                                            world.piece_across(port.cell, ref.piece), &result[n][i], saved.get()});
+                    }
+                }
+                done.directions += static_cast<long>(asked.size()) * SIDE * SIDE;
+                // Bounded staging, including on devices with the minimum 65535 workgroups per dispatch.
+                constexpr size_t BATCH = (1u << 19) / RAYS;
+                for (size_t begin = 0; begin < requests.size(); begin += BATCH) {
+                    auto batch = std::span(requests).subspan(begin, std::min(BATCH, requests.size() - begin));
+                    uint32_t rays = 0;
+                    for (auto& r : batch) {
+                        if (r.across.cell < 0) {
+                            r.first = int(rays);
+                            rays += RAYS;
+                        } else {
+                            ++stats.shared;
+                            r.first = 0;
+                        }
+                    }
+                    const auto queries = runner_.begin_batch(rays);
+                    if (rays) {
+                        gaze::in_parallel(batch.size(), [&](size_t i) {
+                            if (batch[i].across.cell < 0) {
+                                emit_queries(world, batch[i], queries);
+                            }
+                        });
+                    }
+                    double ms = 0;
+                    auto hits = runner_.trace_batch(scene_, ms);
+                    stats.batches += rays > 0;
+                    stats.rays += rays;
+                    stats.trace_ms += ms;
+                    // Opaque region triangles can be committed without invoking the shader's candidate
+                    // filter. Exclude just the reported self-intersection, retaining the original origin
+                    // and every other ray's lower bound. Shared pieces bypass tracing entirely.
+                    int self = 0;
+#pragma omp parallel for reduction(+ : self) schedule(static) if (rays >= 8192)
+                    for (uint32_t k = 0; k < rays; ++k) {
+                        if (hits[k].ids[0] == queries[k].ids[0]) {
+                            queries[k].bounds[0] =
+                                std::max(std::numeric_limits<float>::min(),
+                                         std::nextafter(hits[k].pos_t[3], std::numeric_limits<float>::infinity()));
+                            ++self;
+                        }
+                    }
+                    if (self) {
+                        hits = runner_.trace_batch(scene_, ms);
+                        ++stats.batches;
+                        stats.rays += rays;
+                        stats.trace_ms += ms;
+                    }
+                    world.in_parallel(batch.size(), [&](size_t i) {
+                        auto& r = batch[i];
+                        if (r.across.cell >= 0) {
+                            // A shared piece names its neighbour at zero distance, including at seams.
+                            std::array<GpuGazeLookQuery, RAYS> local;
+                            emit_queries(world, r, local);
+                            r.retry = !resolve_row(world, lookup_, r, counts, local, {});
+                        } else {
+                            r.retry = !resolve_row(world, lookup_, r, counts, queries, hits);
+                        }
+                    });
+                }
+                std::vector<gaze::Looking> retry;
+                std::vector<Request*> places;
+                for (auto& r : requests) {
+                    if (r.retry) {
+                        retry.push_back({{r.port.cell, r.face}, {r.port}, {r.demand}});
+                        places.push_back(&r);
+                    } else {
+                        done.add(r.saved->counts);
+                        *r.result = r.saved->row;
+                    }
+                }
+                if (!retry.empty()) {
+                    stats.retried += retry.size();
+                    gaze::LookCounts extra;
+                    auto rows = gaze::look_out(world, retry, counts, &extra);
+                    extra.directions = 0;
+                    done.add(extra);
+                    for (size_t k = 0; k < rows.size(); ++k) {
+                        *places[k]->result = std::move(rows[k].front());
+                    }
+                }
+                stats.look_wall_ms += elapsed_ms(start);
+                return true;
+            }
+
+        private:
+            GazeLookGpu runner_;
+            const GpuScene& scene_;
+            gaze::World& world_;
+            std::tuple<uint64_t, int, int, Real, Real, std::string> key_;
+            std::vector<std::vector<std::unique_ptr<SavedLook>>> cache_;
+            std::vector<HitLookup> lookup_;
+        };
+
+        // Unknowns of one asset. x (total) is followed by three copies for the history of the light
+        // passed on. K has separate outputs for those copies, since only source.onward can pass.
+        struct Slice {
+            const gaze::Asset* asset = nullptr;
+            uint32_t x = 0, y = 0, through = 0, end = 0;
+            std::vector<uint32_t> sets;
+
+            uint32_t in(int h) const { return x + (1 + h) * asset->entries.in_count(); }
+            uint32_t pass(int h) const { return through + (1 + h) * asset->entries.out_count(); }
+        };
+
+        using Rgb = std::array<float, 4>;
+
+        // Count then scatter, keeping the order of the entries in every row. Different cells always
+        // write disjoint rows. The records use exactly the three lane widths of SolverGpu.
+        template <class Weight> struct Rows {
+            std::vector<uint32_t> ptr, next, col;
+            std::vector<Weight> val;
+            std::vector<GpuBucketRecord> records;
+            RowBuckets buckets{};
+
+            explicit Rows(uint32_t n) : ptr(size_t(n) + 1) {}
+            void count(uint32_t row) { ++ptr[row + 1]; }
+
+            void allocate() {
+                for (size_t i = 1; i < ptr.size(); ++i) {
+                    ptr[i] += ptr[i - 1];
+                }
+                next = ptr;
+                col.resize(ptr.back());
+                val.resize(ptr.back());
+            }
+
+            void put(uint32_t row, uint32_t column, Weight weight) {
+                const auto i = next[row]++;
+                col[i] = column;
+                val[i] = weight;
+            }
+
+            bool pack(const VkContext& ctx, const std::vector<uint32_t>* owner = nullptr) {
+                const uint32_t sg = ctx.features().subgroup_size;
+                buckets.total_rows = static_cast<uint32_t>(ptr.size() - 1);
+                std::array<std::vector<GpuBucketRecord>, 3> by_width;
+                for (uint32_t r = 0; r < buckets.total_rows; ++r) {
+                    const auto n = ptr[r + 1] - ptr[r];
+                    if (n == 0) {
+                        continue;
+                    }
+                    const int b = n <= 16 ? 0 : n <= 128 && sg >= 8 ? 1 : 2;
+                    by_width[b].push_back({ptr[r], ptr[r + 1], r, owner ? (*owner)[r] : r});
+                }
+                const auto append = [&](int b, uint32_t& offset, uint32_t& count, uint64_t& nnz) {
+                    offset = static_cast<uint32_t>(records.size());
+                    count = static_cast<uint32_t>(by_width[b].size());
+                    for (const auto& record : by_width[b]) {
+                        records.push_back(record);
+                        nnz += record.end - record.begin;
+                    }
+                };
+                records.reserve(by_width[0].size() + by_width[1].size() + by_width[2].size());
+                append(0, buckets.b1_offset, buckets.b1_count, buckets.b1_nnz);
+                append(1, buckets.b8_offset, buckets.b8_count, buckets.b8_nnz);
+                append(2, buckets.b32_offset, buckets.b32_count, buckets.b32_nnz);
+                buckets.non_empty_rows = static_cast<uint32_t>(records.size());
+                buckets.empty_rows = buckets.total_rows - buckets.non_empty_rows;
+                buckets.total_nnz = col.size();
+                VkPhysicalDeviceProperties props{};
+                vkGetPhysicalDeviceProperties(ctx.physical_device(), &props);
+                const uint32_t local = owner ? 128 : 256;
+                const auto groups = [](uint32_t rows, uint32_t per) { return (rows + per - 1) / per; };
+                return groups(buckets.b1_count, local) + groups(buckets.b8_count, local / 8) +
+                               groups(buckets.b32_count, std::max(1u, local / std::max(1u, sg))) <=
+                           props.limits.maxComputeWorkGroupCount[0] &&
+                       std::max({val.size() * sizeof(Weight), records.size() * sizeof(GpuBucketRecord),
+                                 ptr.size() * sizeof(uint32_t)}) <= props.limits.maxStorageBufferRange;
+            }
+        };
+
+        Rgb rgb(Colour v) {
+            return {v.x, v.y, v.z, 0};
+        }
+
+        // Forward fixed point of the gaze waves (docs/gaze.md 2, 5, 7, 11). H gathers the scalar
+        // look links. G gathers the RGB rows of line ends into u[x]. The argument of F is u + H u.
+        // At x this is every arrival except the sources, which SolverGpu applies once at initialisation.
+        // At x[h] it is the analogous history, including G only in SCATTERED. Each source thus feeds
+        // the broad operator in full, but feeds the three forwarding copies of K only with onward[h].
+        class LiveDrive {
+        public:
+            LiveDrive(const VkContext& ctx, gaze::World& world)
+                : ctx_(ctx), world_(world), solver_(ctx), cells_(world.carrier().count()) {}
+            ~LiveDrive() {
+                destroy_transport_links(ctx_, links_);
+                destroy_cell_assets(ctx_, assets_);
+                ctx_.destroy_buffer(staging_);
+            }
+
+            bool run(gaze::World& world, const gaze::Region& region, const gaze::Sources& sources,
+                     const gaze::GazeCounts& counts, gaze::Light& light, GazeGpuStats& stats) {
+                if (&world != &world_ || world.tree() || !region.cuts.empty() || !region.first_of_group.empty() ||
+                    region.cells.empty() || !counts.history || counts.max_waves < 1) {
+                    return false;
+                }
+                const auto start = Clock::now();
+                GpuSolveOptions options;
+                options.active_cell_mask.resize(cells_.size());
+                bool rebuild = !assets_.unknown_count;
+                for (int c : region.cells) {
+                    options.active_cell_mask[c] = 1;
+                    if (!cells_[c].asset) {
+                        const auto& a = world.asset(c);
+                        for (const auto& block : a.broad.blocks) {
+                            if (block.format() != BlockFormat::SPARSE ||
+                                (block.from.kind != SetKind::IN && block.from.kind != SetKind::PRIVATE) ||
+                                (block.to.kind != SetKind::OUT && block.to.kind != SetKind::PRIVATE)) {
+                                return false;
+                            }
+                        }
+                        rebuild = true;
+                    }
+                }
+                if (rebuild && !build_assets(region.cells)) {
+                    return false;
+                }
+                stats.reused_operators = !rebuild;
+                std::vector<Colour> rhs(assets_.unknown_count), laid(assets_.unknown_count);
+                if (!build_links(region, sources, options.active_cell_mask, rhs, laid)) {
+                    return false;
+                }
+                // A table containing precisely this view needs no bucket compaction.
+                if (std::count_if(cells_.begin(), cells_.end(), [](const Slice& s) { return s.asset != nullptr; }) ==
+                    std::ssize(region.cells)) {
+                    options.active_cell_mask.clear();
+                }
+                stats.build_ms = elapsed_ms(start);
+                stats.link_nnz = uint64_t(links_.h_nnz) + links_.g_nnz;
+                options.max_rounds = counts.max_waves;
+                // A global relative change cannot certify the CPU's per-unknown window bound. Iterate
+                // to a stationary fp32 vector, falling back to the bounded waves if the budget runs out.
+                options.stop_tol = std::numeric_limits<float>::min();
+                options.check_interval = 16;
+                options.keep_gpu_buffers = false;
+                options.download_vectors = false;
+                const auto solved = solver_.solve(assets_, links_, rhs, laid, options);
+                stats.solve_ms = solved.total_gpu_ms;
+                stats.cell_nnz = solved.active_nnz;
+                if (solved.last_change != 0) {
+                    return false;
+                }
+                stats.rounds = solved.rounds;
+                light.waves = solved.rounds;
+                light.multiply_adds = static_cast<long>((stats.cell_nnz + stats.link_nnz) * solved.rounds +
+                                                        stats.cell_nnz + links_.g_nnz);
+                publish(region, sources, laid, light);
+                return true;
+            }
+
+        private:
+            const VkContext& ctx_;
+            gaze::World& world_;
+            SolverGpu solver_;
+            std::vector<Slice> cells_;
+            GpuCellAssetTable assets_;
+            GpuTransportLinks links_;
+            GpuBuffer staging_;
+            static constexpr auto SSBO = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+
+            // All copies complete before the next batch. The same cached mapping can hold the
+            // next view's link upload and both result vectors without extra host copies.
+            void reserve_staging(VkDeviceSize bytes) {
+                if (staging_.size < bytes) {
+                    ctx_.destroy_buffer(staging_);
+                    staging_ =
+                        ctx_.create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                           staging_flags(ctx_));
+                }
+            }
+
+            // Build only when a view introduces a new cell. Slices persist when cells drop out or
+            // join in another order. SolverGpu compacts the active buckets for this view.
+            bool build_assets(const std::vector<int>& active) {
+                destroy_cell_assets(ctx_, assets_);
+                for (int c : active) {
+                    cells_[c].asset = &world_.asset(c);
+                }
+                uint64_t n = 0, nnz = 0;
+                std::vector<int> held;
+                for (size_t c = 0; c < cells_.size(); ++c) {
+                    auto& s = cells_[c];
+                    if (!s.asset) {
+                        continue;
+                    }
+                    held.push_back(int(c));
+                    s.x = static_cast<uint32_t>(n);
+                    n += (1 + gaze::SOLVED) * uint64_t(s.asset->entries.in_count());
+                }
+                const auto entries = static_cast<uint32_t>(n);
+                for (int c : held) {
+                    auto& s = cells_[c];
+                    const auto& a = *s.asset;
+                    s.y = static_cast<uint32_t>(n);
+                    n += a.entries.out_count();
+                    s.through = static_cast<uint32_t>(n);
+                    if (!a.through.vals.empty()) {
+                        n += (1 + gaze::SOLVED) * uint64_t(a.entries.out_count());
+                        nnz += (1 + gaze::SOLVED) * a.through.vals.size();
+                    }
+                    s.sets.clear();
+                    for (const auto& set : a.broad.sets) {
+                        s.sets.push_back(static_cast<uint32_t>(n));
+                        n += set.count;
+                    }
+                    s.end = static_cast<uint32_t>(n);
+                    for (const auto& block : a.broad.blocks) {
+                        nnz += std::get<SparseBlock>(block.payload).vals.size();
+                    }
+                }
+                VkPhysicalDeviceProperties props{};
+                vkGetPhysicalDeviceProperties(ctx_.physical_device(), &props);
+                if (!n || n * sizeof(Rgb) > props.limits.maxStorageBufferRange ||
+                    nnz * sizeof(Rgb) > props.limits.maxStorageBufferRange ||
+                    (n + 255) / 256 > props.limits.maxComputeWorkGroupCount[0]) {
+                    return false;
+                }
+                Rows<Rgb> f(static_cast<uint32_t>(n));
+                std::vector<uint32_t> owner(n);
+                // A row of a private set can take entries from several blocks.
+                const auto visit = [&](int c, auto&& add) {
+                    const auto& s = cells_[c];
+                    const auto block = [&](const SparseBlock& b, uint32_t dst, uint32_t src) {
+                        for (size_t k = 0; k < b.vals.size(); ++k) {
+                            add(dst + b.rows[k], src + b.cols[k], b.vals[k]);
+                        }
+                    };
+                    for (const auto& b : s.asset->broad.blocks) {
+                        block(std::get<SparseBlock>(b.payload), b.to.kind == SetKind::OUT ? s.y : s.sets.at(b.to.index),
+                              b.from.kind == SetKind::IN ? s.x : s.sets.at(b.from.index));
+                    }
+                    block(s.asset->through, s.through, s.x);
+                    for (int h = 0; h < gaze::SOLVED; ++h) {
+                        block(s.asset->through, s.pass(h), s.in(h));
+                    }
+                };
+                gaze::in_parallel(held.size(), [&](size_t k) {
+                    const int c = held[k];
+                    std::fill(owner.begin() + cells_[c].y, owner.begin() + cells_[c].end, c);
+                    visit(c, [&](uint32_t row, uint32_t, Colour) { f.count(row); });
+                });
+                f.allocate();
+                gaze::in_parallel(held.size(), [&](size_t k) {
+                    visit(held[k], [&](uint32_t row, uint32_t col, Colour w) { f.put(row, col, rgb(w)); });
+                });
+                if (!f.pack(ctx_, &owner)) {
+                    return false;
+                }
+                assets_.cell_count = static_cast<uint32_t>(cells_.size());
+                assets_.entry_count = entries;
+                assets_.total_rows = f.buckets.total_rows;
+                assets_.total_nnz = static_cast<uint32_t>(f.col.size());
+                assets_.buckets = f.buckets;
+                assets_.host_bucket_info = std::move(f.records);
+                assets_.col_idx = ctx_.create_device_buffer(f.col, SSBO);
+                assets_.val_rgb = ctx_.create_device_buffer(f.val, SSBO);
+                // Only the compact bucket descriptor is consumed by the masked solver.
+                assets_.bucket_info = ctx_.create_device_buffer(assets_.host_bucket_info, SSBO);
+                assets_.unknown_count = static_cast<uint32_t>(n);
+                return true;
+            }
+
+            // One permanently deposited source and one matrix row per asked in-entry. Read a line's
+            // extra incident light exactly once (met or laid), independently of the iterative row.
+            bool build_links(const gaze::Region& region, const gaze::Sources& sources,
+                             const std::vector<uint8_t>& active, std::vector<Colour>& rhs, std::vector<Colour>& laid) {
+                const uint32_t n = assets_.unknown_count;
+                Rows<Real> h(assets_.entry_count);
+                Rows<Rgb> g(n);
+                std::vector<const gaze::CellSource*> src(cells_.size());
+                for (const auto& [id, value] : sources.laid) {
+                    src[id] = &value;
+                }
+                gaze::in_parallel(region.cells.size(), [&](size_t k) {
+                    const int id = region.cells[k];
+                    const Slice& s = cells_[id];
+                    if (src[id]) {
+                        const auto& from = *src[id];
+                        std::copy(from.in.begin(), from.in.end(), laid.begin() + s.x);
+                        std::copy(from.out.begin(), from.out.end(), rhs.begin() + s.y);
+                        auto sets = from.sets;
+                        sets.resize(s.sets.size());
+                        gaze::sum_rings(s.asset->rings, &sets);
+                        for (size_t p = 0; p < sets.size(); ++p) {
+                            std::copy(sets[p].begin(), sets[p].end(), rhs.begin() + s.sets[p]);
+                        }
+                    }
+                    for (int i = 0; i < gaze::SOLVED; ++i) {
+                        const auto it = sources.apart[i].find(id);
+                        if (it != sources.apart[i].end()) {
+                            const auto& a = it->second;
+                            const auto& forward = a.onward.empty() ? a.in : a.onward;
+                            std::copy(forward.begin(), forward.end(), laid.begin() + s.in(i));
+                        }
+                    }
+                });
+                const auto visit = [&](size_t k, auto&& scalar, auto&& row, bool deposit) {
+                    const int c = region.cells[k];
+                    const Slice& dst = cells_[c];
+                    const auto end = region.relations.lower_bound({c + 1, 0});
+                    for (auto it = region.relations.lower_bound({c, 0}); it != end; ++it) {
+                        const auto& [port, r] = *it;
+                        const int e = port.entry;
+                        const uint32_t x = dst.x + e, scattered = dst.in(gaze::SCATTERED) + e;
+                        for (const auto& seen : r.seen) {
+                            if (!active[seen.out.cell] || !(seen.measure > 0)) {
+                                continue;
+                            }
+                            const Slice& from = cells_[seen.out.cell];
+                            const int j = seen.out.entry;
+                            const Real w = seen.measure / from.asset->entries.out_measure[j];
+                            scalar(x, from.y + j, w);
+                            scalar(scattered, from.y + j, w);
+                            if (r.by == gaze::Through::FIELD && !from.asset->through.vals.empty()) {
+                                for (int i = 0; i < gaze::SOLVED; ++i) {
+                                    scalar(x, from.pass(i) + j, w);
+                                    scalar(dst.in(i) + e, from.pass(i) + j, w);
+                                }
+                            }
+                        }
+                        if (!r.ends.empty()) {
+                            // G and the incident term live at u[x]. Every line end is scattered.
+                            scalar(scattered, x, Real(1));
+                        }
+                        for (const auto& line : r.ends) {
+                            if (!active[line.cell]) {
+                                continue;
+                            }
+                            const Slice& from = cells_[line.cell];
+                            const auto* source = src[line.cell];
+                            for (const auto& [u, w] : line.row) {
+                                const bool on_in = u.set.kind == SetKind::IN;
+                                const uint32_t first = on_in ? from.x : from.sets.at(u.set.index);
+                                row(x, first + u.index, rgb(w));
+                                if (deposit && on_in && line.laid.empty() && source && !source->met.empty()) {
+                                    rhs[x] = rhs[x] + w * source->met[u.index];
+                                }
+                            }
+                            if (deposit && source) {
+                                for (const auto& [u, w] : line.laid) {
+                                    const auto set = size_t(u.set.index);
+                                    if (set < source->incident.size() && !source->incident[set].empty()) {
+                                        rhs[x] = rhs[x] + w * source->incident[set][u.index];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                gaze::in_parallel(region.cells.size(), [&](size_t k) {
+                    visit(
+                        k, [&](uint32_t r, uint32_t, Real) { h.count(r); },
+                        [&](uint32_t r, uint32_t, Rgb) { g.count(r); }, true);
+                });
+                h.allocate();
+                g.allocate();
+                gaze::in_parallel(region.cells.size(), [&](size_t k) {
+                    visit(
+                        k, [&](uint32_t r, uint32_t j, Real w) { h.put(r, j, w); },
+                        [&](uint32_t r, uint32_t j, Rgb w) { g.put(r, j, w); }, false);
+                });
+                if (!h.pack(ctx_) || !g.pack(ctx_)) {
+                    return false;
+                }
+                links_.entry_count = assets_.entry_count;
+                links_.unknown_count = n;
+                links_.has_relation = !g.col.empty();
+                links_.h_nnz = static_cast<uint32_t>(h.col.size());
+                links_.h_buckets = h.buckets;
+                links_.g_nnz = static_cast<uint32_t>(g.col.size());
+                links_.g_buckets = g.buckets;
+
+                // Preserve u[x] at publication. The scattered H row also reads it.
+                if (links_.is_in_entry.size < n * sizeof(uint32_t)) {
+                    ctx_.destroy_buffer(links_.is_in_entry);
+                    links_.is_in_entry = ctx_.create_device_buffer(std::vector<uint32_t>(n), SSBO);
+                }
+                struct Upload {
+                    VkBuffer dst;
+                    const void* data;
+                    VkBufferCopy copy;
+                };
+                std::vector<Upload> copies;
+                VkDeviceSize bytes = 0;
+                const auto stage = [&](GpuBuffer& dst, const auto& values) {
+                    const VkDeviceSize size = values.size() * sizeof(values[0]);
+                    if (!dst.handle || dst.size < size) {
+                        // Allocate before releasing, so the solver sees a changed descriptor handle.
+                        auto bigger = ctx_.create_buffer(std::max<VkDeviceSize>(size, 16),
+                                                         SSBO | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                        ctx_.destroy_buffer(dst);
+                        dst = bigger;
+                    }
+                    if (size) {
+                        copies.push_back({dst.handle, values.data(), {bytes, 0, size}});
+                        bytes += size;
+                    }
+                };
+                stage(links_.h_row_ptr, h.ptr);
+                stage(links_.h_col_idx, h.col);
+                stage(links_.h_vals, h.val);
+                stage(links_.h_bucket_info, h.records);
+                stage(links_.g_row_ptr, g.ptr);
+                stage(links_.g_col_idx, g.col);
+                stage(links_.g_val_rgb, g.val);
+                stage(links_.g_bucket_info, g.records);
+                reserve_staging(std::max(bytes, (VkDeviceSize(n) + assets_.entry_count) * sizeof(Rgb)));
+                for (const auto& upload : copies) {
+                    std::memcpy(static_cast<char*>(staging_.mapped) + upload.copy.srcOffset, upload.data,
+                                upload.copy.size);
+                }
+                ctx_.immediate_submit([&](VkCommandBuffer cmd) {
+                    cmd_barrier(cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+                    for (const auto& upload : copies) {
+                        vkCmdCopyBuffer(cmd, staging_.handle, upload.dst, 1, &upload.copy);
+                    }
+                    cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+                });
+                return true;
+            }
+
+            void publish(const gaze::Region& region, const gaze::Sources& sources, const std::vector<Colour>& laid,
+                         gaze::Light& light) const {
+                const auto& work = solver_.working_buffers();
+                const VkDeviceSize bytes = assets_.unknown_count * sizeof(Rgb);
+                ctx_.immediate_submit([&](VkCommandBuffer cmd) {
+                    cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+                    const VkBufferCopy a{0, 0, bytes}, b{0, bytes, assets_.entry_count * sizeof(Rgb)};
+                    vkCmdCopyBuffer(cmd, work.u.handle, staging_.handle, 1, &a);
+                    vkCmdCopyBuffer(cmd, work.xu.handle, staging_.handle, 1, &b);
+                    cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+                });
+                const auto* u = static_cast<const Rgb*>(staging_.mapped);
+                const auto* hu = u + assets_.unknown_count;
+                const auto colour = [](const Rgb& v) { return Colour{v[0], v[1], v[2]}; };
+                std::vector<gaze::CellLight> solved(region.cells.size());
+                std::vector<long> lit(cells_.size());
+                gaze::in_parallel(region.cells.size(), [&](size_t k) {
+                    const int id = region.cells[k];
+                    const Slice& s = cells_[id];
+                    const auto& a = *s.asset;
+                    auto& dst = solved[k];
+                    const auto set = [&](Colour& target, Colour v) {
+                        target = v;
+                        lit[id] += v.x != 0 || v.y != 0 || v.z != 0;
+                    };
+                    dst.in.resize(a.entries.in_count());
+                    for (size_t i = 0; i < dst.in.size(); ++i) {
+                        set(dst.in[i], laid[s.x + i] + colour(hu[s.x + i]) + colour(u[s.x + i]));
+                    }
+                    for (int h = 0; h < gaze::SOLVED; ++h) {
+                        const auto source = sources.apart[h].find(id);
+                        auto& part = dst.apart[h];
+                        if (source != sources.apart[h].end()) {
+                            part = source->second.in;
+                        }
+                        part.resize(dst.in.size());
+                        for (size_t i = 0; i < part.size(); ++i) {
+                            part[i] = part[i] + colour(hu[s.in(h) + i]);
+                        }
+                    }
+                    const auto copy = [&](uint32_t first, int count, std::vector<Colour>& values) {
+                        values.resize(count);
+                        for (int i = 0; i < count; ++i) {
+                            set(values[i], colour(u[first + i]));
+                        }
+                    };
+                    copy(s.y, a.entries.out_count(), dst.out);
+                    if (a.through.vals.empty()) {
+                        dst.through.resize(dst.out.size());
+                    } else {
+                        copy(s.through, a.entries.out_count(), dst.through);
+                    }
+                    dst.sets.resize(s.sets.size());
+                    for (size_t i = 0; i < s.sets.size(); ++i) {
+                        copy(s.sets[i], a.broad.sets[i].count, dst.sets[i]);
+                    }
+                });
+                // As in drive(), an unlit receiver is touched if any of its linked senders was lit.
+                const auto sends = [&](int c) {
+                    const auto it = sources.laid.find(c);
+                    return lit[c] ||
+                           (it != sources.laid.end() && (!it->second.met.empty() || !it->second.incident.empty()));
+                };
+                for (size_t k = 0; k < region.cells.size(); ++k) {
+                    const int c = region.cells[k];
+                    bool touched = lit[c] || sources.laid.count(c);
+                    for (auto it = region.relations.lower_bound({c, 0});
+                         !touched && it != region.relations.end() && it->first.cell == c; ++it) {
+                        const auto& r = it->second;
+                        touched =
+                            std::any_of(r.seen.begin(), r.seen.end(),
+                                        [&](const auto& seen) { return seen.measure > 0 && sends(seen.out.cell); }) ||
+                            std::any_of(r.ends.begin(), r.ends.end(), [&](const auto& end) { return sends(end.cell); });
+                    }
+                    if (touched) {
+                        light.unknowns_touched += lit[c];
+                        light.cells.emplace(c, std::move(solved[k]));
+                    }
+                }
+            }
+        };
+
+    }  // namespace
+
+    struct GazeGpu::Impl {
+        LiveLook look;
+        LiveDrive drive;
+        GazeGpuStats stats;
+        gaze::Hooks hooks;
+
+        Impl(const VkContext& ctx, const GpuScene& scene, gaze::World& world)
+            : look(ctx, scene, world), drive(ctx, world) {
+            hooks.look_out = [this](auto& w, const auto& asked, const auto& counts, auto& done, auto& result) {
+                return look.run(w, asked, counts, done, result, stats);
+            };
+            hooks.drive = [this](auto& w, const auto& region, const auto& sources, const auto& counts, auto& light) {
+                return drive.run(w, region, sources, counts, light, stats);
+            };
+        }
+    };
+
+    GazeGpu::GazeGpu(const VkContext& ctx, const GpuScene& scene, gaze::World& world)
+        : impl_(std::make_unique<Impl>(ctx, scene, world)) {
+    }
+
+    GazeGpu::~GazeGpu() = default;
+
+    const gaze::Hooks* GazeGpu::begin_view() {
+        impl_->stats = {};
+        return &impl_->hooks;
+    }
+
+    const GazeGpuStats& GazeGpu::stats() const {
+        return impl_->stats;
     }
 
     GazeLookParityReport benchmark_gaze_look(GazeLookGpu& runner, const GpuScene& gpu_scene, gaze::World& world,

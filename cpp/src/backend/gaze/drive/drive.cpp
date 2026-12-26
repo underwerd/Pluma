@@ -677,6 +677,12 @@ namespace bolt::gaze {
     }
 
     Light drive(World& world, const Region& region, const Sources& sources, const GazeCounts& counts) {
+        if (counts.hooks && counts.hooks->drive) {
+            Light light;
+            if (counts.hooks->drive(world, region, sources, counts, light)) {
+                return light;
+            }
+        }
         return drive([&](int cell) -> const Asset& { return world.asset(cell); }, region, sources, counts.max_waves,
                      counts.history);
     }

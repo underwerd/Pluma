@@ -1,12 +1,13 @@
-// End-to-end Option 2 (render_gaze) Vulkan 1.3 driver: Gaze solve from camera -> hand_to_read ->
-// Region-TLAS GazeLookGpu benchmark -> Handed::complement Flight field upload -> Classic VkRenderPass
-// Camera Visibility Buffer + GPU Flight Readout (+ Spot Shadow Maps & Cell Light Masks), with
-// multi-view incremental flythrough on the same gaze::World and optional CPU Flight reference.
+// Option 2 on Vulkan 1.3. Each camera drives the region TLAS and active-cell solver
+// on the same gaze::World. hand_to_read supplies the complement for GPU Flight.
+// --cpu-gaze selects the reference solve. --cpu-ref also runs the reference Flight reader.
+// Give each run a different --tag with --dump-gaze to compare coverage and fields.
 //
 // Usage:
 //   vk_render_gaze [--device N] [--quality fast|normal|fine] [--g G] [--reps R] [--out DIR] [--cpu-ref]
 //                  [--then-cam EX,EY,EZ,TX,TY,TZ,FOV]... [--validation] [--bench-iters N] [--tag TAG]
-//                  [--n N] [--K K] [--no-spot-shadow] [--no-cell-mask] SCENE WIDTH HEIGHT
+//                  [--n N] [--K K] [--no-spot-shadow] [--no-cell-mask] [--cpu-gaze] [--bench-look]
+//                  [--dump-gaze] SCENE WIDTH HEIGHT
 
 #include <algorithm>
 #include <chrono>
@@ -52,7 +53,7 @@ namespace {
     constexpr const char* USAGE =
         "vk_render_gaze [--device N] [--quality fast|normal|fine] [--g G] [--reps R] [--out DIR] [--cpu-ref] "
         "[--then-cam EX,EY,EZ,TX,TY,TZ,FOV]... [--validation] [--bench-iters N] [--tag TAG] [--n N] [--K K] "
-        "[--no-spot-shadow] [--no-cell-mask] SCENE WIDTH HEIGHT";
+        "[--no-spot-shadow] [--no-cell-mask] [--cpu-gaze] [--bench-look] [--dump-gaze] SCENE WIDTH HEIGHT";
 
     double ms_since(Clock::time_point t0) {
         return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -66,6 +67,7 @@ namespace {
         std::string out_dir = BOLT_OUT_DIR;
         std::string tag;
         bool cpu_ref = false;
+        bool cpu_gaze = false, bench_look = false, dump_gaze = false;
         bool validation = false;
         bool spot_shadow = true;
         bool cell_mask = true;
@@ -150,6 +152,12 @@ namespace {
                     return false;
                 }
                 cli.then_cams.push_back(spec);
+            } else if (a == "--cpu-gaze") {
+                cli.cpu_gaze = true;
+            } else if (a == "--bench-look") {
+                cli.bench_look = true;
+            } else if (a == "--dump-gaze") {
+                cli.dump_gaze = true;
             } else if (a == "--cpu-ref") {
                 cli.cpu_ref = true;
             } else if (a == "--validation") {
@@ -356,6 +364,55 @@ namespace {
         return tmp.camera;
     }
 
+    // Stable order across independent runs, even if cells joined in different waves. Include the
+    // open mask so that a missing complement and a zero irradiance cannot compare equal.
+    void dump_gaze(const std::string& base, const gaze::Frame& frame, const gaze::Handed& handed) {
+        std::vector<int32_t> cells, faces, ports, layout;
+        std::vector<Real> light, apart, complement;
+        for (const auto& f : frame.region.asked) {
+            faces.insert(faces.end(), {f.cell, f.face});
+        }
+        for (const auto& [p, row] : frame.region.relations) {
+            ports.insert(ports.end(), {p.cell, p.entry});
+        }
+        const auto append = [&](auto& dest, const auto& values) {
+            layout.push_back(static_cast<int32_t>(values.size()));
+            for (const auto& v : values) {
+                dest.insert(dest.end(), {v.x, v.y, v.z});
+            }
+        };
+        for (const auto& [id, wave] : frame.region.joined) {
+            cells.push_back(id);
+            const auto at = frame.light.cells.find(id);
+            layout.push_back(at != frame.light.cells.end());
+            if (at != frame.light.cells.end()) {
+                const auto& l = at->second;
+                append(light, l.in);
+                append(light, l.out);
+                append(light, l.through);
+                for (const auto& set : l.sets) {
+                    append(light, set);
+                }
+                for (const auto& h : l.apart) {
+                    append(apart, h);
+                }
+            }
+            const auto& c = handed.complement.cells.at(id);
+            append(complement, c.arriving);
+            append(complement, c.slopes);
+            append(complement, c.leaving);
+            layout.push_back(c.given);
+            layout.insert(layout.end(), c.open.begin(), c.open.end());
+        }
+        write_npy(base + "_cells.npy", cells);
+        write_npy(base + "_faces.npy", faces);
+        write_npy(base + "_ports.npy", ports);
+        write_npy(base + "_layout.npy", layout);
+        write_npy(base + "_light.npy", light);
+        write_npy(base + "_apart.npy", apart);
+        write_npy(base + "_complement.npy", complement);
+    }
+
     void print_look_report(int view, const vk::GazeLookParityReport& r) {
         std::printf("[vk_render_gaze] GazeLookGpu Region-TLAS (view %d): active_cells=%llu active_faces=%llu "
                     "(sampled=%llu, asked_faces=%llu) rays=%llu (gpu hit=%llu sky=%llu | cpu hit=%llu sky=%llu)\n",
@@ -456,7 +513,7 @@ static int program_main(int argc, char** argv) {
     }
     const Carrier carrier(cell_ptrs);
 
-    const gaze::GazeCounts gaze_counts = make_gaze_counts(cli.quality, rf.stream);
+    gaze::GazeCounts gaze_counts = make_gaze_counts(cli.quality, rf.stream);
     gaze::AssetStore store;
     const auto t_world0 = Clock::now();
     gaze::World world(carrier, builder, store);
@@ -475,7 +532,10 @@ static int program_main(int argc, char** argv) {
 
     vk::RasterizerGpu raster(ctx);
     vk::FlightReaderGpu flight_reader(ctx);
-    vk::GazeLookGpu gaze_look(ctx);
+    std::unique_ptr<vk::GazeGpu> live;
+    if (!cli.cpu_gaze) {
+        live = std::make_unique<vk::GazeGpu>(ctx, gpu_scene, world);
+    }
     vk::GpuVisibilityBuffer vis_buf =
         raster.create_visibility_buffer(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
 
@@ -520,6 +580,7 @@ static int program_main(int argc, char** argv) {
         const long assets_before = world.counts().assets;
 
         // (b) Gaze solve_from on the SAME gaze::World (reusing already-built cell assets).
+        gaze_counts.hooks = live ? live->begin_view() : nullptr;
         const auto t_solve0 = Clock::now();
         gaze::Frame frame = gaze::solve_from(world, carry_cam, gaze_counts);
         const double solve_ms = ms_since(t_solve0);
@@ -558,6 +619,18 @@ static int program_main(int argc, char** argv) {
                 : 100.0 * static_cast<double>(assets_reused_active) / static_cast<double>(frame.region.cells.size()),
             overlap_prev, static_cast<long>(world.counts().assets - assets_before), held_before.size(),
             frame.region.waves, frame.region.relations.size(), hand_ms, solve_ms + hand_ms);
+        if (live) {
+            const auto& s = live->stats();
+            std::printf("[vk_render_gaze] %s live look: rays=%llu batches=%llu shared_rows=%llu reused_rows=%llu "
+                        "CPU_edge_rows=%llu dispatch=%.3f ms wall=%.2f ms | drive=%s rounds=%d F_nnz=%llu "
+                        "links_nnz=%llu reused_F=%d build=%.2f ms solve_gpu=%.3f ms\n",
+                        view_label.c_str(), static_cast<unsigned long long>(s.rays),
+                        static_cast<unsigned long long>(s.batches), static_cast<unsigned long long>(s.shared),
+                        static_cast<unsigned long long>(s.reused), static_cast<unsigned long long>(s.retried),
+                        s.trace_ms, s.look_wall_ms, s.rounds ? "GPU" : "CPU", s.rounds,
+                        static_cast<unsigned long long>(s.cell_nnz), static_cast<unsigned long long>(s.link_nnz),
+                        int(s.reused_operators), s.build_ms, s.solve_ms);
+        }
         if (view == 0) {
             std::printf("%s", gaze::report(world, frame).c_str());
         }
@@ -572,12 +645,14 @@ static int program_main(int argc, char** argv) {
         }
         Carrier read_carrier(given);
 
-        // (d) GazeLookGpu on Region-TLAS vs CPU face visibility / look_seen across active Gaze faces.
-        const vk::GazeLookParityReport look_rep =
-            vk::benchmark_gaze_look(gaze_look, gpu_scene, world, frame, gaze_counts, look_opts);
-        print_look_report(static_cast<int>(view), look_rep);
-        if (look_rep.rays > 0 && look_rep.face_sky_parity_pct < 99.9) {
-            any_low_look_parity = true;
+        // Keep the synthetic microbenchmark out of both paths unless explicitly requested.
+        if (cli.bench_look) {
+            vk::GazeLookGpu gaze_look(ctx);
+            const auto look_rep = vk::benchmark_gaze_look(gaze_look, gpu_scene, world, frame, gaze_counts, look_opts);
+            print_look_report(static_cast<int>(view), look_rep);
+            if (look_rep.rays > 0 && look_rep.face_sky_parity_pct < 99.9) {
+                any_low_look_parity = true;
+            }
         }
 
         // (e) Upload Gaze Handed::complement + active-cell field, Classic VkRenderPass Vis + GPU Flight Readout.
@@ -621,6 +696,13 @@ static int program_main(int argc, char** argv) {
         const double flight_gpu_ms = median_of(flight_times);
         const double total_read_gpu_ms = median_of(total_read_times);
         view_flight_read_ms.push_back(vis_gpu_ms + total_read_gpu_ms);
+        std::printf("[vk_render_gaze] stages_ms mode=%s view=%zu measure=%.2f region=%.2f sources=%.2f "
+                    "light=%.2f solve_from=%.2f hand_to_read=%.2f upload=%.2f vis=%.3f flight=%.3f vis+read=%.3f "
+                    "cells=%zu faces=%zu rows=%zu\n",
+                    cli.cpu_gaze ? "cpu" : "gpu", view, 1000 * frame.seconds.measure, 1000 * frame.seconds.region,
+                    1000 * frame.seconds.sources, 1000 * frame.seconds.light, solve_ms, hand_ms, ff_upload_ms,
+                    vis_gpu_ms, flight_gpu_ms, vis_gpu_ms + total_read_gpu_ms, frame.region.cells.size(),
+                    frame.region.asked.size(), frame.region.relations.size());
 
         const ImageStats st = compute_stats_f(gpu_read.rgb);
         std::printf(
@@ -642,6 +724,9 @@ static int program_main(int argc, char** argv) {
         const std::string base = cli.out_dir + "/" + stem + "_vk_gaze" + tag_part + view_part;
         const std::vector<Real> gpu_real(gpu_read.rgb.begin(), gpu_read.rgb.end());
         write_picture(base, width, height, gpu_real);
+        if (cli.dump_gaze) {
+            dump_gaze(base, frame, handed);
+        }
         std::printf("[vk_render_gaze] Wrote %s.npy and %s.ppm\n", base.c_str(), base.c_str());
 
         if (st.nan_count > 0 || st.inf_count > 0 || st.neg_count > 0) {
@@ -700,6 +785,7 @@ static int program_main(int argc, char** argv) {
         std::printf("\n");
     }
 
+    live.reset();
     raster.destroy_cell_light_mask(cell_mask);
     raster.destroy_spot_shadow_maps(spot_maps);
     raster.destroy_visibility_buffer(vis_buf);

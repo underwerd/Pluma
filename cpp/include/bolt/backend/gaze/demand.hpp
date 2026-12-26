@@ -72,6 +72,18 @@ namespace bolt::gaze {
         const Relation* relation_of(Port in) const;
     };
 
+    struct Sources;
+    struct Light;
+
+    // Optional replacements for a whole batch of looks or a whole light solve. Return false to use the
+    // ordinary implementation. Each result belongs to the caller, in the same order and numbering as its input.
+    struct Hooks {
+        std::function<bool(World&, const std::vector<Looking>&, const GazeCounts&, LookCounts&,
+                           std::vector<std::vector<Relation>>&)>
+            look_out;
+        std::function<bool(World&, const Region&, const Sources&, const GazeCounts&, Light&)> drive;
+    };
+
     // Throws std::runtime_error, with the last ratios, where the waves do not end within
     // `counts.max_waves`. `Region::looks` is filled where the transport is a world's.
     Region find_region(const Transport& transport, const Measurement& measurement, const GazeCounts& counts);
