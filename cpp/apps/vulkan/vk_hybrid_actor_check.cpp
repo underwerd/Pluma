@@ -128,8 +128,9 @@ namespace {
         if (!shop)
             return {x, 0, .39f, .71f, .055f, phase};
         // Cross the light cone between the stools and the bench, then turn toward the skylight.
-        const float u = std::clamp((x - .39f) / .94f, 0.f, 1.f);
-        return {x, 0, -.989f + .98f * u * u * (3 - 2 * u), .64f, std::atan(6.26f * u * (1 - u)), phase};
+        // Leave the entire cape clear of the end of the bench before making the turn.
+        const float u = std::clamp((x - .91f) / .45f, 0.f, 1.f);
+        return {x, 0, -1.035f + .46f * u * u * (3 - 2 * u), .64f, std::atan(6.13f * u * (1 - u)), phase, .68f};
     }
 
     struct Visibility {
@@ -156,8 +157,8 @@ namespace {
         const Visibility background(r);
         int mismatch = 0, front = 0, behind = 0;
         for (bool near : {false, true}) {
-            ActorPose pose =
-                shop ? ActorPose{-.9f, 0, near ? -.17f : -.989f, .64f} : ActorPose{0, 0, near ? .45f : -1.08f, .71f};
+            ActorPose pose = shop ? ActorPose{-.9f, 0, near ? -.17f : -1.035f, .64f, 0, 0, .68f}
+                                  : ActorPose{0, 0, near ? .45f : -1.08f, .71f};
             r.raster.render_camera_visibility(empty, cam, r.vis);
             layer.render(cam, pose, true);
             const Visibility solo(r);
@@ -307,10 +308,30 @@ namespace {
             double ratio() const { return red / std::max<double>(blue, 1e-12); }
         } warm, away;
 
-        void inspect(const Room& r, const HybridDynamicActorGpu& layer, const std::vector<F4>& image,
-                     const std::vector<float>& original, const ActorPose& pose, const Options& o, int frame) {
+        float clearance = INFINITY, stance_error = 0;
+
+        // Conservative separating planes from the room definitions. Use one half-space for the
+        // whole mesh (including hidden corners) to cover every point of each triangle.
+        void placement(const std::vector<ActorVertex>& vertices, const ActorPose& pose, bool shop) {
+            const auto matrix = pose.transform();
+            float bottom = INFINITY;
+            for (const auto& vertex : vertices) {
+                const Vec3 p = world(matrix, xyz(vertex.position_part.data()));
+                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+                    ++invalid;
+                bottom = std::min(bottom, p.y);
+                const float gap = !shop            ? p.z - .05f
+                                  : pose.x <= .91f ? std::min(p.z + 1.2f, -.87f - p.z)
+                                                   : std::min(p.x - .4f, 2.f - p.x);
+                clearance = std::min(clearance, gap);
+            }
+            stance_error = std::max(stance_error, std::abs(bottom));
+        }
+
+        void inspect(const Room& r, const HybridDynamicActorGpu& layer, const std::vector<ActorVertex>& vertices,
+                     const std::vector<F4>& image, const std::vector<float>& original, const ActorPose& pose,
+                     const Options& o, int frame) {
             Visibility vis(r);
-            const auto vertices = readback<ActorVertex>(r.ctx, layer.curr_verts());
             const auto gi = readback<F4>(r.ctx, layer.indirect());
             int x0 = width, y0 = height, x1 = 0, y1 = 0;
             Side frame_warm, frame_away;
@@ -392,6 +413,7 @@ namespace {
         }
 
         bool passed() const {
+            std::printf("minimum_clearance=%.7f max_stance_error=%.8f\n", clearance, stance_error);
             const double contrast = paired_contrast / std::max(1, paired_poses);
             std::printf("paired_poses=%d paired_contrast=%.6f\n", paired_poses, contrast);
             std::printf("invalid=%d actor_black=%d inspected_actor=%d field_luma=%.6f "
@@ -401,8 +423,8 @@ namespace {
             std::printf("floor_n=%d floor_before=%.6f floor_after=%.6f floor_loss=%.3f%% shadow_hits=%d ao_hits=%d\n",
                         floor_pixels, before / std::max(1, floor_pixels), after / std::max(1, floor_pixels),
                         100 * (1 - after / std::max<double>(1e-12, before)), shadow, ao);
-            return !invalid && !black && field > 0 && paired_poses && std::isfinite(contrast) && contrast > 1.01 &&
-                   before > 0 && after < .99 * before && shadow && ao;
+            return !invalid && !black && clearance > 0 && stance_error <= 1e-5f && field > 0 && paired_poses &&
+                   std::isfinite(contrast) && contrast > 1.01 && before > 0 && after < .99 * before && shadow && ao;
         }
     };
 
@@ -460,13 +482,15 @@ namespace {
         for (int i = 0; i < o.frames; ++i) {
             room.rasterize(cam);
             actor.render(cam, pose(i), i == 0);
+            const auto vertices = readback<ActorVertex>(ctx, actor.curr_verts());
+            stats.placement(vertices, pose(i), shop);
             const auto composite = readback<F4>(ctx, actor.output());
             for (const auto& px : composite)
                 for (int j = 0; j < 3; ++j)
                     if (!std::isfinite(px[j]) || px[j] < 0)
                         ++stats.invalid;
             if (i == 0 || i == o.frames / 4 || i == o.frames / 2 || i == 3 * o.frames / 4)
-                stats.inspect(room, actor, composite, fixed.rgb, pose(i), o, i);
+                stats.inspect(room, actor, vertices, composite, fixed.rgb, pose(i), o, i);
         }
         ok = stats.passed() && ok;
         std::printf("actor_check=%s\n", ok ? "PASS" : "FAIL");
