@@ -74,11 +74,15 @@ void main() {
 
     vec3 sum = vec3(0.0), squares = vec3(0.0);
     float sq_lum = 0.0, count = 0.0;
+    float min_normal = 1.0;
     float z = uintBitsToFloat(g.z);
     for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
         int j = index_of(clamp(p + ivec2(x,y), ivec2(0), pc.size - 1));
         uvec4 h = geom[j];
-        if (h.w != g.w || abs(uintBitsToFloat(h.z) - z) > 0.05 * z || dot(n, normal(h)) <= 0.90) continue;
+        if (h.w != g.w || abs(uintBitsToFloat(h.z) - z) > 0.05 * z) continue;
+        float cosine = dot(n, normal(h));
+        min_normal = min(min_normal, cosine);
+        if (cosine <= 0.90) continue;
         vec3 c = irradiance[j].rgb;
         sum += c;
         squares += c * c;
@@ -94,7 +98,9 @@ void main() {
 
     vec3 color = signal.rgb;
     float len = 1.0;
-    if (weight > 0.1) {
+    // Repeated subpixel interpolation softens high-frequency normal maps.
+    // Keep the current shading at abrupt changes within the same surface.
+    if (weight > 0.1 && min_normal > 0.98) {
         history /= weight;
         moments /= weight;
         // A coherent illumination step (including blackout) invalidates
