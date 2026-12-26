@@ -1,0 +1,63 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// Source-to-face connections. A triangle hit nominates a cell. Confirm it
+// against the carrier's planes, including the strictly positive chord rule.
+// A common edge, a missed boundary or a tie goes back to the keyed CPU walk.
+layout(local_size_x = 64) in;
+struct Ray { vec3 origin; int skip; vec3 direction; int unused; };
+struct Plane { vec3 point; int count; vec3 normal; int cell; };
+layout(binding = 0) uniform accelerationStructureEXT regions;
+layout(std430, binding = 1) readonly buffer Planes { Plane planes[]; };
+layout(std430, binding = 2) readonly buffer Queries { Ray rays[]; };
+layout(std430, binding = 3) writeonly buffer Results { int cells[]; };
+layout(push_constant) uniform Args { uint count; int faces; } pc;
+
+precise float product(vec3 a, vec3 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    Ray r = rays[i];
+    cells[i] = -2;
+    if (!(product(r.direction, r.direction) > 0.0) || any(isinf(r.direction))) return;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, regions, gl_RayFlagsNoneEXT, 255u, r.origin, 0.0, r.direction, 3.4e38);
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+            rayQueryGetIntersectionInstanceCustomIndexEXT(q, false) != r.skip)
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) return;
+    int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+    // A second cell can begin at the same point as the nominated cell (or
+    // contain the origin). Conservative clipping guards the hardware result.
+    float best = 3.4e38;
+    int first = -1;
+    for (int f = 0; f < pc.faces; f += planes[f].count) {
+        int c = planes[f].cell;
+        if (c == r.skip) continue;
+        float lo = 0.0, hi = 3.4e38;
+        bool entering = false;
+        for (int k = f; k < f + planes[f].count; ++k) {
+            Plane p = planes[k];
+            precise float d = product(r.direction, p.normal);
+            precise float a = product(p.point - r.origin, p.normal);
+            if (d == 0) {
+                if (a < 0) { hi = -1; break; }
+            } else {
+                // Round the quotient once to binary32 as in Carrier::enter.
+                float t = float(double(a) / double(d));
+                if (d < 0) { lo = max(lo, t); entering = true; }
+                else hi = min(hi, t);
+                if (lo > best || hi <= lo) break;
+            }
+        }
+        if (!entering || hi <= lo || lo > best) continue;
+        first = lo == best ? -1 : c;
+        best = lo;
+    }
+    if (first == candidate) cells[i] = first;
+}
