@@ -1211,7 +1211,7 @@ namespace {
                 require(groups(n) <= 65535, "tau batch too large");
                 rays += n;
                 Push pc{batch.origin, n, cell.first, uint32_t(cell.heads.size()), 0};
-                uint32_t repeats = std::clamp(262144u / n, 1u, 64u);
+
                 for (int mode = 0; mode < 4; ++mode) {
                     auto& p = mode == 0 ? a : mode == 1 ? b : cd;
                     inputs.tlas(p, region ? g.region_tlas : g.scene_tlas);
@@ -1223,6 +1223,7 @@ namespace {
                     inputs.buffer(p, 6, out);
                     inputs.buffer(p, 7, dummy);
                     pc.num_nodes = mode == 3 ? uint32_t(cell.nodes.size()) : 0;
+                    uint32_t repeats = std::clamp(262144u / n, 1u, 64u);
                     auto run = [&](VkCommandBuffer cmd) {
                         bind_compute(cmd, p, pc);
                         for (uint32_t i = 0; i < repeats; ++i) {
@@ -1230,10 +1231,15 @@ namespace {
                             barrier(cmd);
                         }
                     };
-                    auto until = Clock::now() + std::chrono::milliseconds(total[mode] == 0 ? 300 : 0);
+                    // Size a train of identical dispatches to keep short
+                    // batches from spending most of a sample at idle clocks.
+                    auto until = Clock::now() + std::chrono::milliseconds(total[mode] == 0 ? 500 : 16);
                     do {
-                        inputs.time_gpu(run);
+                        double ms = inputs.time_gpu(run);
+                        require(ms > 0, "empty tau timestamp interval");
+                        repeats = uint32_t(std::clamp<double>(std::round(3.0 * repeats / ms), 1.0, 512.0));
                     } while (Clock::now() < until);
+                    inputs.time_gpu(run);
                     std::vector<double> times;
                     for (int j = 0; j < opt.trials; ++j)
                         times.push_back(inputs.time_gpu(run) / repeats);
@@ -1325,17 +1331,23 @@ namespace {
                 for (uint32_t i = 0; i < n; ++i)
                     input[i] = rays[order[i]];
                 ctx.upload_buffer(buf, input.data(), buf.size);
+                // A host round trip per short kernel lets the memory
+                // clock drop between permutations, confounding locality.
+                constexpr uint32_t repeats = 32;
                 auto dispatch = [&](VkCommandBuffer cmd) {
                     bind_compute(cmd, p, push);
-                    vkCmdDispatch(cmd, groups(n), 1, 1);
+                    for (uint32_t i = 0; i < repeats; ++i) {
+                        vkCmdDispatch(cmd, groups(n), 1, 1);
+                        barrier(cmd);
+                    }
                 };
-                auto until = Clock::now() + std::chrono::milliseconds(packet ? 40 : 800);
+                auto until = Clock::now() + std::chrono::milliseconds(packet ? 300 : 1000);
                 do {
                     res.time_gpu(dispatch);
                 } while (Clock::now() < until);
                 std::vector<double> times;
                 for (int j = 0; j < opt.trials; ++j)
-                    times.push_back(res.time_gpu(dispatch));
+                    times.push_back(res.time_gpu(dispatch) / repeats);
                 auto t = download<float>(ctx, dist, n);
                 uint32_t hits = 0;
                 for (uint32_t i = 0; i < n; ++i) {
