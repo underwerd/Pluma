@@ -146,3 +146,27 @@ if(EXISTS "${BOLT_ROOT}/src/vulkan/pathtrace_gpu.cpp" AND TARGET bolt_vulkan_sce
         add_dependencies(vk_pathtrace bolt_vk_pathtrace_shader)
     endif()
 endif()
+
+# ---- P3-W3: Gaze Option 2 GPU Region-TLAS Look + End-to-End render_gaze --------------------------
+if(EXISTS "${BOLT_ROOT}/src/vulkan/gaze_gpu.cpp" AND TARGET bolt_vulkan_scene)
+    add_library(bolt_vulkan_gaze STATIC "${BOLT_ROOT}/src/vulkan/gaze_gpu.cpp")
+    bolt_vk_configure(bolt_vulkan_gaze)
+    target_link_libraries(bolt_vulkan_gaze PUBLIC bolt_vulkan_scene bolt_vulkan_core
+                          bolt_backend_gaze_fp32 bolt_backend_read_fp32 bolt_backend_interface_fp32
+                          bolt_backend_assembly_fp32 bolt_backend_carry_fp32 bolt_geometry_fp32 bolt_unified_fp32)
+endif()
+
+if(EXISTS "${BOLT_ROOT}/apps/vulkan/vk_render_gaze.cpp" AND TARGET bolt_vulkan_gaze
+   AND TARGET bolt_vulkan_raster AND TARGET bolt_vulkan_read)
+    add_executable(vk_render_gaze "${BOLT_ROOT}/apps/vulkan/vk_render_gaze.cpp")
+    bolt_vk_configure(vk_render_gaze)
+    target_link_libraries(vk_render_gaze PRIVATE bolt_vulkan_gaze bolt_vulkan_read bolt_vulkan_raster
+                          bolt_vulkan_solve bolt_vulkan_scene bolt_vulkan_core
+                          bolt_backend_fused_fp32 bolt_backend_gaze_fp32 bolt_backend_read_fp32
+                          bolt_backend_pencil_fp32 bolt_backend_frame_fp32 bolt_backend_solve_fp32
+                          bolt_backend_lamp_fp32 bolt_backend_carry_fp32 bolt_backend_assembly_fp32
+                          bolt_backend_interface_fp32 bolt_backend_empty_fp32 bolt_unified_fp32
+                          bolt_frontend_triangles_fp32 bolt_frontend_formula_fp32 bolt_frontend_group_fp32
+                          bolt_frontend_handmade_fp32 bolt_frontend_empty_fp32
+                          bolt_scene_fp32 bolt_material_fp32 bolt_geometry_fp32 bolt_io_fp32 bolt_core_fp32)
+endif()
