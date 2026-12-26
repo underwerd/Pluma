@@ -6,7 +6,7 @@
 #define BOLT_PROJECT_PLACES
 #include "flight_common.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(constant_id = 0) const uint PASS = 0u; // 0 = static probes, 1 = actor, 2 = room delta
+layout(constant_id = 0) const uint PASS = 0u; // 0 = static probes, 1 = actor, 2 = room delta, 3 = filter
 
 struct Vertex { vec4 position_part; vec4 normal_material; };
 struct Cell { vec4 lo; vec4 hi; };
@@ -23,9 +23,9 @@ layout(std430, binding = 33) readonly buffer Frame {
 layout(std430, binding = 34) readonly buffer Cells { Cell cells[]; };
 layout(std430, binding = 35) buffer Probes { vec4 irradiance[]; };
 layout(std430, binding = 36) readonly buffer Flight { float room_rgb[]; };
-layout(std430, binding = 37) writeonly buffer Composite { vec4 result[]; };
+layout(std430, binding = 37) buffer Composite { vec4 result[]; };
 layout(std430, binding = 38) writeonly buffer Motion { uint velocity[]; };
-layout(std430, binding = 39) writeonly buffer Inspection { vec4 indirect[]; };
+layout(std430, binding = 39) buffer Inspection { vec4 indirect[]; };
 
 const uint ACTOR_ID = 0x00ffffffu;
 const uint ACTOR_MASK = 2u;
@@ -321,6 +321,7 @@ float contact(vec3 p, vec3 n) {
 }
 
 void shade_room(uint idx, vec2 pixel, uint tri, vec3 b) {
+    indirect[idx] = vec4(0);
     vec3 rgb = vec3(room_rgb[3*idx], room_rgb[3*idx+1], room_rgb[3*idx+2]);
     if (tri == BOLT_INVALID_ID) {
         vec3 d = bolt_camera_ray_dir(pc.cam, uint(pixel.x), uint(pixel.y), .5, .5);
@@ -337,10 +338,15 @@ void shade_room(uint idx, vec2 pixel, uint tri, vec3 b) {
     }
     vec3 n = faceforward(t.geo_n_v1.xyz, p - pc.cam.eye_tanx.xyz, t.geo_n_v1.xyz);
     p += n * EPS;
-    vec3 blocked = vec3(0), total = vec3(0);
+    vec3 hard = vec3(0), soft = vec3(0), total = vec3(0);
+    // Each 7x7 window covers a stratified triangle. Scramble the two lattice axes
+    // to avoid contiguous bands at penumbra boundaries.
+    vec2 uv = fract(mat2(2, 3, -3, 2) * floor(pixel) / 7.0 + vec2(.07, .03));
     for (uint i = 0; i < lamp_count(); ++i) {
         int light;
-        BoltLampDraw l = lamp(i, p, vec3(1.0/3.0), light);
+        vec2 xi = fract(uv + vec2(.75487767, .56984029) * float(i));
+        float root = sqrt(xi.x);
+        BoltLampDraw l = lamp(i, p, vec3(1.0-root, root*(1.0-xi.y), root*xi.y), light);
         float c = dot(n, l.direction);
         if (c <= 0.0 || bolt_max3(l.value) <= 0.0 || l.distance <= EPS) continue;
         vec3 e = c * l.value;
@@ -348,16 +354,58 @@ void shade_room(uint idx, vec2 pixel, uint tri, vec3 b) {
         // A delta only removes light that reached the receiver in the static pass.
         // Test the room after the cheap actor-only rejection to avoid double shadows.
         if (intersects(p, l.direction, l.distance) && actor_distance(p, l.direction, l.distance) < l.distance &&
-            !occluded(scene_tlas, p, l.direction, l.distance, light))
-            blocked += e;
+            !occluded(scene_tlas, p, l.direction, l.distance, light)) {
+            if (light < 0) hard += e;
+            else soft += e;
+        }
     }
     float ao = contact(p, n);
     // Preserve the Flight estimate of the indirect share in shadow. Contact rays attenuate both.
-    vec3 loss = blocked / max(total + tri_field_irradiance[tri].rgb, vec3(1e-6));
+    vec3 light = total + tri_field_irradiance[tri].rgb;
+    vec3 loss = hard / max(light, vec3(1e-6));
     result[idx] = vec4(rgb * (1.0 - min(loss, vec3(.96))) * (1.0 - .65 * ao), ao);
+    // Reuse the unused room lanes of the GI inspection buffer. Distance + 2 separates
+    // these lanes from actor normals in [-1,1], sky misses and emissive surfaces.
+    indirect[idx] = vec4(soft / max(light - hard, vec3(1e-6)), 2.0 + distance(p, pc.cam.eye_tanx.xyz));
+}
+
+shared vec4 tile[14*14];
+shared uint active_tile;
+
+void filter_area(ivec2 pixel) {
+    if (gl_LocalInvocationIndex == 0u) active_tile = 0u;
+    barrier();
+    bool active_lane = false;
+    for (uint i = gl_LocalInvocationIndex; i < 14*14; i += 64) {
+        ivec2 t = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(i%14, i/14) - 3;
+        t = clamp(t, ivec2(0), ivec2(pc.cam.dims.xy)-1);
+        vec4 s = indirect[uint(t.y) * pc.cam.dims.x + uint(t.x)];
+        tile[i] = s;
+        active_lane = active_lane || (s.w >= 2.0 && bolt_max3(s.rgb) > 0.0);
+    }
+    if (active_lane) atomicOr(active_tile, 1u);
+    barrier();
+    if (active_tile == 0u || any(greaterThanEqual(pixel, ivec2(pc.cam.dims.xy)))) return;
+    uint offset = gl_LocalInvocationID.x + 14 * gl_LocalInvocationID.y;
+    float depth = tile[offset + 3*14+3].w;
+    if (depth < 2.0) return;
+    vec4 sum = vec4(0);
+    for (uint j = 0; j < 7; ++j) {
+        for (uint i = 0; i < 7; ++i) {
+            vec4 s = tile[offset + j*14+i];
+            if (s.w >= 2.0 && abs(s.w - depth) < .025 * (depth - 2.0))
+                sum += vec4(s.xyz, 1);
+        }
+    }
+    uint idx = uint(pixel.y)*pc.cam.dims.x + uint(pixel.x);
+    result[idx].rgb *= 1.0 - min(sum.rgb / max(1.0, sum.w), vec3(.96));
 }
 
 void main() {
+    if (PASS == 3u) {
+        filter_area(ivec2(gl_GlobalInvocationID.xy));
+        return;
+    }
     if (PASS == 0u) {
         bake(gl_GlobalInvocationID);
         return;

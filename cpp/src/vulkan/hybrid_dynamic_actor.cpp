@@ -233,7 +233,7 @@ namespace bolt::vk {
         VkPipeline pipeline{};
         uint32_t vertices = 0, actor_index = 0;
         bool first = true;
-        ComputePipeline bake{}, actor{}, room{};
+        ComputePipeline bake{}, actor{}, room{}, filter{};
         GpuBuffer frame{}, bounds{}, probes{}, colour{}, gi{}, motion{};
         VkBufferView motion_view{};
         GpuCamera last_camera{};
@@ -245,7 +245,7 @@ namespace bolt::vk {
             : ctx(c), scene(s), vis(v), profiler(ctx.create_profiler(8)) {}
 
         ~Impl() {
-            for (auto* p : {&bake, &actor, &room})
+            for (auto* p : {&bake, &actor, &room, &filter})
                 ctx.destroy_compute_pipeline(*p);
             vkDestroyBufferView(ctx.device(), motion_view, nullptr);
             for (auto* b : {&frame, &bounds, &probes, &colour, &gi, &motion})
@@ -506,10 +506,14 @@ namespace bolt::vk {
                 const auto x = (cam.width + 7) / 8, y = (cam.height + 7) / 8;
                 measure("hybrid_actor_shade_ms", [&] {
                     dispatch(cmd, g.actor, push, x, y);
-                    barrier(cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute, VK_ACCESS_SHADER_WRITE_BIT);
+                    barrier(cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute,
+                            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
                 });
                 measure("static_shadow_ao_delta_ms", [&] {
                     dispatch(cmd, g.room, push, x, y);
+                    barrier(cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute,
+                            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+                    dispatch(cmd, g.filter, push, x, y);
                     barrier(cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute | VK_PIPELINE_STAGE_TRANSFER_BIT,
                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
                 });
@@ -622,6 +626,7 @@ namespace bolt::vk {
         specialize(bake, 0);
         specialize(actor, 1);
         specialize(room, 2);
+        specialize(filter, 3);
         ctx.immediate_submit([&](VkCommandBuffer cmd) {
             dispatch(cmd, bake, FlightPush{}, nx / 8, ny / 8, nz);
             barrier(cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute, VK_ACCESS_SHADER_READ_BIT);
