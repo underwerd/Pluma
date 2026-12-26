@@ -1472,7 +1472,7 @@ namespace bolt::vk {
                 const VkBuffer bufs[16] = {
                     VK_NULL_HANDLE,               // 0: AS
                     gpu_scene.tri_meta.handle,    // 1: tris
-                    area_buf.handle,              // 2: area_lights
+                    area_buf.handle != VK_NULL_HANDLE ? area_buf.handle : dummy_ssbo_.handle,  // 2: area_lights
                     gpu_scene.materials.handle != VK_NULL_HANDLE ? gpu_scene.materials.handle : dummy_ssbo_.handle,
                     gpu_scene.textures.handle != VK_NULL_HANDLE ? gpu_scene.textures.handle : dummy_ssbo_.handle,
                     gpu_scene.texels.handle != VK_NULL_HANDLE ? gpu_scene.texels.handle : dummy_ssbo_.handle,

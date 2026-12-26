@@ -6,6 +6,7 @@
 
 #include "common.glsl"
 #include "keyed_rng.glsl"
+#include "lamp_shadow_cull.glsl"
 
 struct GpuCellGridDesc {
     vec4 origin_inv_dx;      // xyz = origin, w = inv_dx
@@ -39,6 +40,10 @@ layout(std430, set = 0, binding = 20) readonly buffer GridDescBuf { GpuCellGridD
 layout(std430, set = 0, binding = 21) readonly buffer GridVoxelPtrBuf { uint grid_voxel_ptr[]; };
 layout(std430, set = 0, binding = 22) readonly buffer GridPatchIdxBuf { uint grid_patch_idx[]; };
 layout(std430, set = 0, binding = 23) buffer QueuePixelsBuf { uint queue_pixels[]; };
+layout(std430, set = 0, binding = 25) readonly buffer SpotShadowDescBuf { GpuSpotShadowDesc spot_shadow_descs[]; };
+layout(set = 0, binding = 26) uniform sampler2DArray spot_shadow_all;
+layout(set = 0, binding = 27) uniform sampler2DArray spot_shadow_opaque;
+layout(std430, set = 0, binding = 28) readonly buffer CellLightMaskBuf { uvec2 cell_light_masks[]; };
 
 #define BOLT_ROUGH_TABLE_AT(i) rough_tables[(i)]
 #define BOLT_SRGB_LUT_AT(c) srgb_lut[(c)]
@@ -49,11 +54,11 @@ layout(push_constant) uniform FlightPushConstants {
     uint g;
     uint reps;
     uint max_sharp_bounces;
-    uint flags;  // bit 0: use_complement, bit 1: enable_spatial_calibration
+    uint flags;  // bit 0: use_complement, bit 1: spatial_cal, bit 2: spot_shadow_cull, bit 3: cell_light_mask
     uint stream_lo;
     uint stream_hi;
-    uint pad0;
-    uint pad1;
+    uint spot_shadow_count;
+    uint cell_mask_count;
 } pc;
 
 void write_out_rgb(uint pixel_idx, vec3 L) {
@@ -411,7 +416,7 @@ uint choose_area_light(float u) {
     return min(lo, n - 1u);
 }
 
-vec3 eval_direct_lighting(uint tri_id, GpuTriangleMeta tm, GpuMaterial mat, vec3 base_rgb, vec2 uv,
+vec3 eval_direct_lighting(uint cell_id, uint tri_id, GpuTriangleMeta tm, GpuMaterial mat, vec3 base_rgb, vec2 uv,
                           vec3 pos, vec3 facing, BoltShadingNormals sn, vec3 wo,
                           uint64_t ev_hash, uint n_nee_samples) {
     vec3 direct = vec3(0.0);
@@ -434,14 +439,26 @@ vec3 eval_direct_lighting(uint tri_id, GpuTriangleMeta tm, GpuMaterial mat, vec3
         }
     }
 
-    // 2. Analytical Spot Lamps (deterministic, 1 shadow ray per lamp).
+    // 2. Analytical Spot Lamps (conservative dual-pass hardware shadow map + exact rayQuery fallback).
     for (uint i = 0u; i < info.counts1.y; ++i) {
         BoltLampDraw ld = bolt_eval_spot_lamp(spot_lamps[i], pos);
         float cos_i = dot(n_eval, ld.direction);
         if (cos_i > 0.0 && bolt_max3(ld.value) > 0.0 && dot(facing, ld.direction) > 0.0) {
             vec3 f = eval_surface_brdf(mat, base_rgb, uv, facing, sn, wo, ld.direction);
             if (bolt_max3(f) > 0.0) {
-                float tr = shadow_transmittance(ray_orig, ld.direction, ld.distance, orig_tri, orig_plane, -1);
+                float tr = -1.0;
+                if ((pc.flags & 4u) != 0u && i < pc.spot_shadow_count) {
+                    int cls = bolt_spot_shadow_classify(spot_shadow_descs[i], spot_shadow_all, spot_shadow_opaque,
+                                                        pos, facing, 0.001);
+                    if (cls == BOLT_SHADOW_OCCLUDED) {
+                        tr = 0.0;
+                    } else if (cls == BOLT_SHADOW_LIT) {
+                        tr = 1.0;
+                    }
+                }
+                if (tr < 0.0) {
+                    tr = shadow_transmittance(ray_orig, ld.direction, ld.distance, orig_tri, orig_plane, -1);
+                }
                 direct += tr * f * ld.value * cos_i;
             }
         }
@@ -493,6 +510,12 @@ vec3 eval_direct_lighting(uint tri_id, GpuTriangleMeta tm, GpuMaterial mat, vec3
                 float prob = (area_lights[ci].metrics.y - below) / max(total_cdf, 1e-12);
                 if (!(prob > 0.0)) continue;
                 inv_prob = 1.0 / (prob * float(n_nee_samples));
+            }
+
+            if ((pc.flags & 8u) != 0u && cell_id < pc.cell_mask_count) {
+                if (!bolt_cell_sees_area_light(cell_light_masks[cell_id], ci)) {
+                    continue;
+                }
             }
 
             GpuAreaLight al = area_lights[ci];
@@ -668,10 +691,18 @@ void shade_full_pixel(uint pixel_idx, uint px, uint py) {
 
     GpuTriangleMeta tm0 = tris[vis.y];
     GpuMaterial mat0 = mats[tm0.ids0.x];
-    bool is_alpha0 = mat0.tex1.y != BOLT_ALPHA_OPAQUE;
+    bool is_alpha_pass = false;
+    bool is_fractional_alpha = false;
+    if (mat0.tex1.y != BOLT_ALPHA_OPAQUE) {
+        vec2 buv0 = vec2(uintBitsToFloat(vis.z), uintBitsToFloat(vis.w));
+        vec3 b0_vis = vec3(1.0 - buv0.x - buv0.y, buv0.x, buv0.y);
+        float cov0 = tri_coverage(mat0, tri_uv_at(tm0, b0_vis));
+        is_alpha_pass = (cov0 < 1.0);
+        is_fractional_alpha = (cov0 > 0.0 && cov0 < 1.0);
+    }
 
-    uint outer_iters = is_alpha0 ? total_samples : 1u;
-    uint base_nee = is_alpha0 ? 1u : total_samples;
+    uint outer_iters = is_fractional_alpha ? total_samples : 1u;
+    uint base_nee = is_fractional_alpha ? 1u : total_samples;
 
     vec3 accum = vec3(0.0);
     for (uint s = 0u; s < outer_iters; ++s) {
@@ -683,7 +714,7 @@ void shade_full_pixel(uint pixel_idx, uint px, uint py) {
         RayTask stack[8];
         int stack_top = 0;
         stack[stack_top++] = RayTask(pc.cam.eye_tanx.xyz, ray_dir, vec3(1.0), -1, -1, -1, 0u,
-                                     is_alpha0 ? 0u : TASK_FLAG_USE_VIS0);
+                                     is_alpha_pass ? 0u : TASK_FLAG_USE_VIS0);
 
         for (uint task_id = 0u; task_id < 20u && stack_top > 0; ++task_id) {
             int top_idx = --stack_top;
@@ -813,7 +844,7 @@ void shade_full_pixel(uint pixel_idx, uint px, uint py) {
                 uint nee_cnt = (tflags & TASK_FLAG_ONE_NEE) != 0u ? 1u : base_nee;
 
                 vec3 L_hit = (tflags & TASK_FLAG_SKIP_FIRST_EMIT) != 0u ? vec3(0.0) : mat.emitted_roughness.xyz;
-                L_hit += eval_direct_lighting(rh.tri_id, tm, mat, base_rgb, uv, pos, facing, sn, wo, ev, nee_cnt);
+                L_hit += eval_direct_lighting(rh.cell_id, rh.tri_id, tm, mat, base_rgb, uv, pos, facing, sn, wo, ev, nee_cnt);
                 vec3 E_comp = lookup_complement_irradiance(rh.cell_id, rh.tri_id, pos, facing);
 
                 float coat_f = mat.opacity_coat.z;

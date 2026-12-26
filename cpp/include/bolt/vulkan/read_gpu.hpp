@@ -56,6 +56,11 @@ namespace bolt::vk {
         bool use_complement = true;
         bool enable_spatial_calibration = false;
         bool use_wavefront = true;  // false: single-kernel flight_read.comp A/B baseline
+        const GpuSpotShadowMaps* spot_shadow_maps = nullptr;
+        const GpuCellLightMask* cell_light_mask = nullptr;
+        bool use_spot_shadow_cull = true;
+        bool use_cell_light_mask = true;
+        bool download_rgb = true;  // false: keep HDR output on GPU (zero PCIe stall for warmup/interop)
     };
 
     struct GpuReadResult {
@@ -122,6 +127,9 @@ namespace bolt::vk {
         GpuBuffer queue_buf_{};
         GpuBuffer stats_buf_{};
         GpuBuffer indirect_buf_{};
+        GpuBuffer dummy_ssbo_{};
+        GpuImage dummy_depth_array_{};
+        VkSampler dummy_sampler_ = VK_NULL_HANDLE;
         TimestampProfiler profiler_{};
         uint32_t width_ = 0;
         uint32_t height_ = 0;

@@ -229,11 +229,11 @@ namespace bolt::vk {
             uint32_t g;
             uint32_t reps;
             uint32_t max_sharp_bounces;
-            uint32_t flags;  // bit 0: use_complement, bit 1: enable_spatial_calibration
+            uint32_t flags;  // bit 0: complement, bit 1: spatial_cal, bit 2: spot_shadow_cull, bit 3: cell_light_mask
             uint32_t stream_lo;
             uint32_t stream_hi;
-            uint32_t pad0;
-            uint32_t pad1;
+            uint32_t spot_shadow_count;
+            uint32_t cell_mask_count;
         };
         static_assert(sizeof(FlightPushConstants) == 112, "FlightPushConstants must fit within 128B and match GLSL");
 
@@ -245,7 +245,7 @@ namespace bolt::vk {
 
         std::vector<VkDescriptorSetLayoutBinding> make_flight_bindings() {
             std::vector<VkDescriptorSetLayoutBinding> bindings;
-            bindings.reserve(25);
+            bindings.reserve(29);
             auto add = [&](uint32_t idx, VkDescriptorType type) {
                 VkDescriptorSetLayoutBinding b{};
                 b.binding = idx;
@@ -259,6 +259,10 @@ namespace bolt::vk {
             for (uint32_t b = 2; b <= 24; ++b) {
                 add(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
             }
+            add(25, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+            add(26, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+            add(27, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+            add(28, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
             return bindings;
         }
 
@@ -910,6 +914,45 @@ namespace bolt::vk {
                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                                 VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        const std::array<uint32_t, 4> dummy_zero = {0u, 0u, 0u, 0u};
+        dummy_ssbo_ = ctx_->create_device_buffer_from_data(dummy_zero.data(), sizeof(dummy_zero),
+                                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        dummy_depth_array_ = ctx_->create_image_2d(1, 1, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT,
+                                                   VK_IMAGE_ASPECT_DEPTH_BIT, 1);
+        vkDestroyImageView(ctx_->device(), dummy_depth_array_.view, nullptr);
+        dummy_depth_array_.view = VK_NULL_HANDLE;
+        {
+            VkImageViewCreateInfo iv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            iv.image = dummy_depth_array_.handle;
+            iv.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            iv.format = VK_FORMAT_D32_SFLOAT;
+            iv.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            BOLT_VK_CHECK(vkCreateImageView(ctx_->device(), &iv, nullptr, &dummy_depth_array_.view));
+
+            VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            sci.magFilter = VK_FILTER_NEAREST;
+            sci.minFilter = VK_FILTER_NEAREST;
+            sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sci.maxLod = 0.0f;
+            BOLT_VK_CHECK(vkCreateSampler(ctx_->device(), &sci, nullptr, &dummy_sampler_));
+
+            ctx_->immediate_submit([&](VkCommandBuffer cmd) {
+                VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                b.srcAccessMask = 0;
+                b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = dummy_depth_array_.handle;
+                b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 1, &b);
+            });
+        }
         profiler_ = ctx_->create_profiler(3);
 
         const std::vector<VkDescriptorSetLayoutBinding> main_bindings = make_flight_bindings();
@@ -968,6 +1011,12 @@ namespace bolt::vk {
         ctx_->destroy_buffer(queue_buf_);
         ctx_->destroy_buffer(stats_buf_);
         ctx_->destroy_buffer(indirect_buf_);
+        ctx_->destroy_buffer(dummy_ssbo_);
+        if (dummy_sampler_ != VK_NULL_HANDLE) {
+            vkDestroySampler(ctx_->device(), dummy_sampler_, nullptr);
+            dummy_sampler_ = VK_NULL_HANDLE;
+        }
+        ctx_->destroy_image(dummy_depth_array_);
         width_ = 0;
         height_ = 0;
         ctx_ = nullptr;
@@ -1044,7 +1093,7 @@ namespace bolt::vk {
             };
 
             std::array<VkDescriptorBufferInfo, 23> buf_infos{};
-            std::array<VkWriteDescriptorSet, 25> writes{};
+            std::array<VkWriteDescriptorSet, 29> writes{};
 
             writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[0].pNext = &as_info;
@@ -1072,8 +1121,65 @@ namespace bolt::vk {
                 writes[2 + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 writes[2 + i].pBufferInfo = &buf_infos[i];
             }
+
+            const bool has_spot_maps = options.spot_shadow_maps != nullptr && options.spot_shadow_maps->spot_count > 0 &&
+                                       options.spot_shadow_maps->desc_buffer.handle != VK_NULL_HANDLE &&
+                                       options.spot_shadow_maps->depth_all.view != VK_NULL_HANDLE &&
+                                       options.spot_shadow_maps->depth_opaque.view != VK_NULL_HANDLE &&
+                                       options.spot_shadow_maps->sampler != VK_NULL_HANDLE;
+            const bool has_cell_masks = options.cell_light_mask != nullptr && options.cell_light_mask->cell_count > 0 &&
+                                        options.cell_light_mask->mask_buffer.handle != VK_NULL_HANDLE;
+
+            VkDescriptorBufferInfo spot_desc_bi{
+                has_spot_maps ? options.spot_shadow_maps->desc_buffer.handle : dummy_ssbo_.handle, 0, VK_WHOLE_SIZE};
+            VkDescriptorImageInfo spot_all_ii{
+                has_spot_maps ? options.spot_shadow_maps->sampler : dummy_sampler_,
+                has_spot_maps ? options.spot_shadow_maps->depth_all.view : dummy_depth_array_.view,
+                VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo spot_opq_ii{
+                has_spot_maps ? options.spot_shadow_maps->sampler : dummy_sampler_,
+                has_spot_maps ? options.spot_shadow_maps->depth_opaque.view : dummy_depth_array_.view,
+                VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorBufferInfo cell_mask_bi{
+                has_cell_masks ? options.cell_light_mask->mask_buffer.handle : dummy_ssbo_.handle, 0, VK_WHOLE_SIZE};
+
+            writes[25].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[25].dstSet = dst_set;
+            writes[25].dstBinding = 25;
+            writes[25].descriptorCount = 1;
+            writes[25].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[25].pBufferInfo = &spot_desc_bi;
+
+            writes[26].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[26].dstSet = dst_set;
+            writes[26].dstBinding = 26;
+            writes[26].descriptorCount = 1;
+            writes[26].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[26].pImageInfo = &spot_all_ii;
+
+            writes[27].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[27].dstSet = dst_set;
+            writes[27].dstBinding = 27;
+            writes[27].descriptorCount = 1;
+            writes[27].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[27].pImageInfo = &spot_opq_ii;
+
+            writes[28].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[28].dstSet = dst_set;
+            writes[28].dstBinding = 28;
+            writes[28].descriptorCount = 1;
+            writes[28].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[28].pBufferInfo = &cell_mask_bi;
+
             vkUpdateDescriptorSets(ctx_->device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
         };
+
+        const bool enable_spot_cull = options.use_spot_shadow_cull && options.spot_shadow_maps != nullptr &&
+                                      options.spot_shadow_maps->spot_count > 0 &&
+                                      options.spot_shadow_maps->desc_buffer.handle != VK_NULL_HANDLE;
+        const bool enable_cell_mask = options.use_cell_light_mask && options.cell_light_mask != nullptr &&
+                                      options.cell_light_mask->cell_count > 0 &&
+                                      options.cell_light_mask->mask_buffer.handle != VK_NULL_HANDLE;
 
         FlightPushConstants pc{};
         pc.cam = camera;
@@ -1082,9 +1188,12 @@ namespace bolt::vk {
         pc.g = static_cast<uint32_t>(std::max(1, options.g));
         pc.reps = static_cast<uint32_t>(std::max(1, options.reps));
         pc.max_sharp_bounces = static_cast<uint32_t>(std::max(0, options.max_sharp_bounces));
-        pc.flags = (options.use_complement ? 1u : 0u) | (options.enable_spatial_calibration ? 2u : 0u);
+        pc.flags = (options.use_complement ? 1u : 0u) | (options.enable_spatial_calibration ? 2u : 0u) |
+                   (enable_spot_cull ? 4u : 0u) | (enable_cell_mask ? 8u : 0u);
         pc.stream_lo = static_cast<uint32_t>(options.stream & 0xFFFFFFFFull);
         pc.stream_hi = static_cast<uint32_t>((options.stream >> 32) & 0xFFFFFFFFull);
+        pc.spot_shadow_count = enable_spot_cull ? options.spot_shadow_maps->spot_count : 0u;
+        pc.cell_mask_count = enable_cell_mask ? options.cell_light_mask->cell_count : 0u;
 
         const bool use_wf = options.use_wavefront;
         const ComputePipeline& pipe_pass1 = use_wf ? pipe_diffuse_ : pipe_read_;
@@ -1150,14 +1259,16 @@ namespace bolt::vk {
         res.diffuse_gpu_ms = scopes.size() > 1 ? scopes[1].milliseconds : res.flight_gpu_ms;
         res.wavefront_gpu_ms = (use_wf && scopes.size() > 2) ? scopes[2].milliseconds : 0.0;
         res.total_read_gpu_ms = res.flight_gpu_ms;
-        res.rgb.resize(static_cast<size_t>(W) * H * 3u);
-        ctx_->download_buffer(out_rgb_buf_, res.rgb.data(), rgb_bytes);
+        if (options.download_rgb) {
+            res.rgb.resize(static_cast<size_t>(W) * H * 3u);
+            ctx_->download_buffer(out_rgb_buf_, res.rgb.data(), rgb_bytes);
 
-        std::array<uint32_t, 4> stats_out{};
-        ctx_->download_buffer(stats_buf_, stats_out.data(), sizeof(stats_out));
-        res.shadow_rays_traced = stats_out[0];
-        res.sharp_segments_traced = stats_out[1];
-        res.wavefront_pixels = use_wf ? stats_out[2] : 0u;
+            std::array<uint32_t, 4> stats_out{};
+            ctx_->download_buffer(stats_buf_, stats_out.data(), sizeof(stats_out));
+            res.shadow_rays_traced = stats_out[0];
+            res.sharp_segments_traced = stats_out[1];
+            res.wavefront_pixels = use_wf ? stats_out[2] : 0u;
+        }
         return res;
     }
 
