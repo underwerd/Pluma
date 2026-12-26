@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -75,6 +76,7 @@ namespace bolt::vk {
         struct Decoder {
             std::span<const std::byte> data;
             size_t budget = file_limit;
+            std::vector<std::future<void>> pending;
 
             void transfer(void* p, size_t n) {
                 require(n <= data.size(), "truncated data");
@@ -82,13 +84,44 @@ namespace bolt::vk {
                 data = data.subspan(n);
             }
 
-            template <class V> void count(V& v, size_t max, size_t stride) {
+            template <class T> uint32_t length(size_t max, size_t stride) {
                 uint32_t size;
                 transfer(&size, sizeof(size));
-                const size_t mem = sizeof(typename V::value_type);
-                require(size <= max && size <= data.size() / stride && size <= budget / mem, "invalid table size");
-                budget -= size * mem;
-                v.resize(size);
+                require(size <= max && size <= data.size() / stride && size <= budget / sizeof(T),
+                        "invalid table size");
+                budget -= size * sizeof(T);
+                return size;
+            }
+
+            template <class V> void count(V& v, size_t max, size_t stride) {
+                v.resize(length<typename V::value_type>(max, stride));
+            }
+
+            // Only flat arrays may be deferred. All enclosing containers reach their
+            // final size before we take references to their elements.
+            template <class T> void array(std::vector<T>& v) {
+                const size_t n = length<T>(table_limit / sizeof(T), sizeof(T));
+                if (!n)
+                    return;
+                const auto src = data.first(n * sizeof(T));
+                data = data.subspan(src.size());
+                auto copy = [&v, n, src] {
+                    v.resize(n);
+                    std::memcpy(v.data(), src.data(), src.size());
+                };
+                if (src.size() < (1u << 20))
+                    copy();
+                else
+                    pending.push_back(std::async(std::launch::deferred, copy));
+            }
+
+            void finish() {
+                // Run within a bounded team. Rethrow allocation failures on the calling thread.
+#pragma omp parallel for schedule(dynamic) num_threads(8) if (pending.size() > 1)
+                for (size_t i = 0; i < pending.size(); ++i)
+                    pending[i].wait();
+                for (auto& job : pending)
+                    job.get();
             }
         };
 
@@ -100,9 +133,13 @@ namespace bolt::vk {
         template <class IO, class V> void table(IO& io, V& v) {
             using T = typename V::value_type;
             static_assert(std::is_trivially_copyable_v<T>);
-            io.count(v, table_limit / sizeof(T), sizeof(T));
-            if (!v.empty())
-                io.transfer(v.data(), v.size() * sizeof(T));
+            if constexpr (std::is_same_v<IO, Decoder>) {
+                io.array(v);
+            } else {
+                io.count(v, table_limit / sizeof(T), sizeof(T));
+                if (!v.empty())
+                    io.transfer(v.data(), v.size() * sizeof(T));
+            }
         }
 
         template <class IO, class... V> void tables(IO& io, V&... v) {
@@ -539,6 +576,7 @@ namespace bolt::vk {
         FrameSnapshot s;
         archive(in, s);
         require(in.data.empty(), "trailing data");
+        in.finish();
         validate(s);
         return s;
     }
