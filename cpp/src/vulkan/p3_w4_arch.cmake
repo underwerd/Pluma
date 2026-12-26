@@ -17,9 +17,14 @@ if(TARGET bolt_vulkan_scene AND TARGET bolt_vulkan_solve AND TARGET bolt_vulkan_
 
     add_library(bolt_vulkan_transport STATIC "${BOLT_ROOT}/src/vulkan/transport_gpu.cpp")
     bolt_vk_configure(bolt_vulkan_transport)
-    target_link_libraries(bolt_vulkan_transport PUBLIC bolt_vulkan_scene bolt_vulkan_core
+    target_link_libraries(bolt_vulkan_transport PUBLIC bolt_vulkan_solve bolt_vulkan_scene bolt_vulkan_core
                           bolt_backend_assembly_fp32 bolt_backend_solve_fp32)
     add_dependencies(bolt_vulkan_transport bolt_vk_transport_shader)
+
+    if(TARGET vk_read_scene)
+        target_link_libraries(vk_read_scene PRIVATE bolt_vulkan_transport)
+        add_dependencies(vk_read_scene bolt_vk_transport_shader)
+    endif()
 
     add_executable(vk_arch_profile "${BOLT_ROOT}/apps/vulkan/vk_arch_profile.cpp")
     bolt_vk_configure(vk_arch_profile)

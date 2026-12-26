@@ -36,10 +36,6 @@
 #include "bolt/vulkan/scene_gpu.hpp"
 #include "bolt/vulkan/transport_gpu.hpp"
 
-// Only vk_arch_profile links bolt_vulkan_transport. Build the same implementation
-// into this standalone driver until both executables link the transport target.
-#include "../../src/vulkan/transport_gpu.cpp"
-
 #include "../common/entry.hpp"
 #include "../common/read_frame.hpp"
 #include "../common/read_keys.hpp"
