@@ -299,6 +299,8 @@ namespace {
     struct Stats {
         int invalid = 0, black = 0, actor_pixels = 0, floor_pixels = 0, ao = 0, shadow = 0;
         double before = 0, after = 0, field = 0;
+        double paired_contrast = 0;
+        int paired_poses = 0;
         struct Side {
             int count = 0;
             double red = 0, blue = 0;
@@ -359,6 +361,12 @@ namespace {
                 if (lit < base * (1 - .65 * pixel[3]) - 1e-5)
                     ++shadow;
             }
+            // Pair opposing orientations at the same location. Pooling all pixels alone weights
+            // the two sides toward different poses when one side turns away from the camera.
+            if (frame_warm.blue > 0 && frame_away.blue > 0 && frame_away.red > 0) {
+                paired_contrast += frame_warm.ratio() / frame_away.ratio();
+                ++paired_poses;
+            }
             warm.count += frame_warm.count;
             warm.red += frame_warm.red;
             warm.blue += frame_warm.blue;
@@ -384,16 +392,17 @@ namespace {
         }
 
         bool passed() const {
-            const double contrast = warm.ratio() / std::max<double>(1e-12, away.ratio());
+            const double contrast = paired_contrast / std::max(1, paired_poses);
+            std::printf("paired_poses=%d paired_contrast=%.6f\n", paired_poses, contrast);
             std::printf("invalid=%d actor_black=%d inspected_actor=%d field_luma=%.6f "
-                        "neutral_warm=%d neutral_away=%d warm_rb=%.6f away_rb=%.6f contrast=%.6f\n",
+                        "neutral_warm=%d neutral_away=%d warm_rb=%.6f away_rb=%.6f pooled_contrast=%.6f\n",
                         invalid, black, actor_pixels, field / std::max(1, actor_pixels), warm.count, away.count,
-                        warm.ratio(), away.ratio(), contrast);
+                        warm.ratio(), away.ratio(), warm.ratio() / std::max<double>(1e-12, away.ratio()));
             std::printf("floor_n=%d floor_before=%.6f floor_after=%.6f floor_loss=%.3f%% shadow_hits=%d ao_hits=%d\n",
                         floor_pixels, before / std::max(1, floor_pixels), after / std::max(1, floor_pixels),
                         100 * (1 - after / std::max<double>(1e-12, before)), shadow, ao);
-            return !invalid && !black && field > 0 && warm.count && away.count && contrast > 1.01 && before > 0 &&
-                   after < .99 * before && shadow && ao;
+            return !invalid && !black && field > 0 && paired_poses && std::isfinite(contrast) && contrast > 1.01 &&
+                   before > 0 && after < .99 * before && shadow && ao;
         }
     };
 
