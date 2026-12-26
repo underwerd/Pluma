@@ -408,7 +408,7 @@ namespace {
             };
             // Use the same dispatch for timestamps and device-clock spans.
             double ms = 0;
-            auto until = Clock::now() + std::chrono::milliseconds(80);
+            auto until = Clock::now() + std::chrono::milliseconds(800);
             do {
                 ms = time_gpu(record);
             } while (Clock::now() < until);
@@ -497,8 +497,8 @@ namespace {
                         "meanRatio=%.5f p99Ratio=%.5f maxRatio=%.5f\n",
                         label, count, ratios.size(), w.longest, (unsigned long long)w.visits,
                         (unsigned long long)w.slots, (unsigned long long)w.issued, double(w.slots) / w.visits,
-                        std::accumulate(ratios.begin(), ratios.end(), 0.0) / ratios.size(), quantile(ratios, 0.99),
-                        quantile(ratios, 1.0));
+                        std::accumulate(ratios.begin(), ratios.end(), double(0)) / ratios.size(),
+                        quantile(ratios, 0.99), quantile(ratios, 1.0));
             for (uint32_t j = 0; j <= 16; ++j) {
                 require(lanes[j] == (j < w.active.size() ? w.active[j] : 0), "serial ballot mismatch");
                 std::printf("LANE %s %u %llu %llu %.5f %.5f %llu %llu %.5f\n", label, j, (unsigned long long)lanes[j],
@@ -518,6 +518,166 @@ namespace {
             ctx.upload_buffer(stats, &n, 4, 16);
             uint32_t x = groups(n);
             ctx.upload_buffer(args, &x, 4, 24);
+        }
+
+        // Record a full chain without host readbacks, including steps after
+        // serial step 15. Stop at the independently measured maximum and
+        // require the produced queue to be empty at that point.
+        void compact(const char* label, const Work& w, const GpuReadResult& ref, bool legacy) {
+            auto& baseline = flight(legacy ? "hw_s4" : "flight_wf_sharp.comp");
+            auto& step = flight("bench_q2_midbounce.comp");
+            auto& spill = flight("hw_spill");
+            const uint32_t n = w.active.front();
+            const uint32_t steps = std::max(16u, w.longest);
+            auto& even = allocate(n * 96ull);
+            auto& odd = allocate(n * 96ull);
+            auto& stack = allocate(n * 8ull * 64);
+            auto& commands = allocate((steps + 1) * 16, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+            for (auto* p : {&step, &spill}) {
+                buffer(*p, 32, even);
+                buffer(*p, 33, odd);
+                buffer(*p, 34, stack);
+                buffer(*p, 35, commands);
+            }
+            auto indices = download<uint32_t>(ctx, queue, n, 2 * pixels * 4);
+            auto poison = ref.rgb;
+            for (uint32_t i : indices) {
+                require(i < pixels && std::isfinite(poison[3 * i]), "duplicate or invalid sharp pixel");
+                std::fill_n(&poison[3 * i], 3, NAN);
+            }
+            auto invalidate = [&]() { ctx.upload_buffer(out, poison.data(), out.size); };
+            using Command = std::array<uint32_t, 4>;
+            std::vector<Command> init(steps + 1, {0, 1, 1, 0});
+            init.front() = {groups(n), 1, 1, n};
+            require(commands.size <= 65536, "too many continuation commands");
+            enum Mode { Static, Compact, Spill, Empty };
+            auto record = [&](VkCommandBuffer cmd, Mode mode, TimestampProfiler* timer) {
+                auto reset = timer ? timer->begin(cmd, "setup", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) : 0;
+                if (mode == Static) {
+                    bind_compute(cmd, baseline, pc);
+                    vkCmdDispatchIndirect(cmd, args.handle, 24);
+                    return;
+                }
+                init.front()[0] = mode == Empty ? 0 : groups(n);
+                vkCmdUpdateBuffer(cmd, commands.handle, 0, commands.size, init.data());
+                barrier(cmd);
+                if (timer)
+                    timer->end(cmd, reset);
+                const auto& p = mode == Spill ? spill : step;
+                bind_compute(cmd, p, pc);
+                for (uint32_t s = 0; s < steps; s++) {
+                    auto id = timer ? timer->begin(cmd, "step", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) : 0;
+                    auto push = pc;
+                    push.flags |= s << 16;
+                    if (mode == Spill) {
+                        push.cells = s + 1 < w.active.size() ? w.active[s + 1] : 0u;
+                        if (!ref.sharp_pixels && s + 1 < steps)
+                            push.cells = n;
+                    }
+                    vkCmdPushConstants(cmd, p.layout, compute, 0, sizeof(push), &push);
+                    vkCmdDispatchIndirect(cmd, commands.handle, s * 16u);
+                    barrier(cmd);
+                    if (timer)
+                        timer->end(cmd, id);
+                }
+            };
+            auto once = [&](Mode mode) { return time_gpu([&](VkCommandBuffer cmd) { record(cmd, mode, nullptr); }); };
+            auto reset_counts = [&]() {
+                ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                    barrier(cmd);
+                    vkCmdFillBuffer(cmd, stats.handle, 0, 8, 0);
+                    vkCmdFillBuffer(cmd, stats.handle, 24, 8, 0);
+                    barrier(cmd);
+                });
+            };
+            invalidate();
+            reset_counts();
+            once(Static);
+            auto gold = download<float>(ctx, out, 3 * pixels);
+            auto gold_counts = download<uint32_t>(ctx, stats, 8);
+            invalidate();
+            reset_counts();
+            once(Compact);
+            auto result = download<float>(ctx, out, 3 * pixels);
+            auto compact_counts = download<uint32_t>(ctx, stats, 8);
+            auto active = download<Command>(ctx, commands, steps + 1);
+            double maxerr = 0, referr = 0, err2 = 0, gold2 = 0;
+            size_t mismatches = 0;
+            for (size_t i = 0; i < gold.size(); ++i) {
+                require(std::isfinite(gold[i]) && std::isfinite(result[i]) && result[i] >= 0,
+                        "nonfinite or missing Q2 output");
+                double delta = double(gold[i]) - result[i];
+                maxerr = std::max(maxerr, std::abs(delta));
+                referr = std::max(referr, std::abs(double(gold[i]) - ref.rgb[i]));
+                err2 += delta * delta;
+                gold2 += double(gold[i]) * gold[i];
+                mismatches += gold[i] != result[i];
+            }
+            if (!opt.dump.empty()) {
+                write_npy(opt.dump + "_" + label + "_static.npy", gold, {height, width, 3});
+                write_npy(opt.dump + "_" + label + "_compact.npy", result, {height, width, 3});
+            }
+            double rel = std::sqrt(err2 / std::max<double>(gold2, 1e-30));
+            std::printf("PARITY %s n=%u mean=%.10f compact=%.10f max=%.9g mismatch=%zu rel=%.9g refMax=%.9g "
+                        "trace=%u/%u shadows=%u/%u invalid=%u remaining=%u\n",
+                        label, n, std::accumulate(gold.begin(), gold.end(), double(0)) / gold.size(),
+                        std::accumulate(result.begin(), result.end(), double(0)) / result.size(), maxerr, mismatches,
+                        rel, referr, gold_counts[1], compact_counts[1], gold_counts[0], compact_counts[0],
+                        compact_counts[6], active.back()[3]);
+            require(!compact_counts[6] && rel <= 1e-5 && (legacy || !ref.sharp_pixels || referr <= 1e-5),
+                    "compact or static Q2 disagrees with its reference");
+            require(gold_counts[0] == compact_counts[0] && gold_counts[1] == compact_counts[1],
+                    "different Q2 ray sets");
+            for (uint32_t s = 0; s <= steps; s++) {
+                uint32_t count = s < w.active.size() ? w.active[s] : 0;
+                require(active[s] == Command{groups(count), 1, 1, count},
+                        "compaction and diagnostic survival disagree");
+            }
+
+            ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                barrier(cmd);
+                vkCmdFillBuffer(cmd, even.handle, 0, even.size, 0);
+                vkCmdFillBuffer(cmd, odd.handle, 0, odd.size, 0);
+                barrier(cmd);
+            });
+            once(Spill);
+            auto warm = Clock::now() + std::chrono::milliseconds(800);
+            do {
+                once(Static);
+                once(Compact);
+            } while (Clock::now() < warm);
+            std::array<std::vector<double>, 4> times;
+            std::array<std::vector<std::vector<double>>, 4> detail;
+            for (auto& a : detail)
+                a.resize(steps + 1);
+            auto prof = ctx.create_profiler(steps + 1);
+            for (int j = 0; j < opt.trials; j++) {
+                for (int k = 0; k < 4; k++) {
+                    Mode m = Mode((j + k) % 4);
+                    times[m].push_back(once(m));
+                    if (m == Static)
+                        continue;
+                    ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                        prof.reset(cmd);
+                        barrier(cmd);
+                        record(cmd, m, &prof);
+                    });
+                    auto scopes = prof.resolve();
+                    for (uint32_t s = 0; s <= steps; ++s)
+                        detail[m][s].push_back(scopes[s].milliseconds);
+                }
+            }
+            double base = quantile(times[Static]), packed = quantile(times[Compact]);
+            std::printf("TIMES %s static=%.6f compact=%.6f speedup=%.4f spill=%.6f empty=%.6f setup=%.6f "
+                        "static_lo=%.6f static_hi=%.6f compact_lo=%.6f compact_hi=%.6f "
+                        "warp_rate=%.3f ideal=%.6f\n",
+                        label, base, packed, base / packed, quantile(times[Spill]), quantile(times[Empty]),
+                        quantile(detail[Compact][0]), quantile(times[Static], 0.1), quantile(times[Static], 0.9),
+                        quantile(times[Compact], 0.1), quantile(times[Compact], 0.9), w.slots / (32.0 * base),
+                        base * w.visits / w.slots);
+            for (uint32_t s = 0; s < steps; ++s)
+                std::printf("STEP %s %u %u %.6f %.6f %.6f\n", label, s, active[s][3], quantile(detail[Compact][s + 1]),
+                            quantile(detail[Spill][s + 1]), quantile(detail[Empty][s + 1]));
         }
 
         void audit(const GpuReadResult& ref) {
@@ -548,6 +708,7 @@ namespace {
                 }
                 auto work = measure("SHARP", label, counts[4]);
                 require(work.active.front() == counts[4], "Q2 primary count mismatch");
+                compact(label, work, ref, legacy);
             }
         }
     };
@@ -558,7 +719,7 @@ namespace {
         for (float v : ref.rgb)
             require(std::isfinite(v) && v >= 0, "invalid reference RGB");
         std::printf("REFERENCE pixels=%zu mean=%.10f alpha=%llu metal=%llu sharp=%llu fallback=%llu trials=%d\n",
-                    ref.rgb.size() / 3, std::accumulate(ref.rgb.begin(), ref.rgb.end(), 0.0) / ref.rgb.size(),
+                    ref.rgb.size() / 3, std::accumulate(ref.rgb.begin(), ref.rgb.end(), double(0)) / ref.rgb.size(),
                     (unsigned long long)ref.alpha_pixels, (unsigned long long)ref.metal_pixels,
                     (unsigned long long)ref.sharp_pixels, (unsigned long long)ref.sharp_fallback_pixels, o.trials);
         FlightProbe(f, o).audit(ref);
