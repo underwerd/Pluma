@@ -60,3 +60,10 @@ foreach(q SHARP METAL DIFFUSE)
     hw_shader(clock_${q} "${hw_src}/bench_rt_diag.comp" -DPROFILE -D${q} -DDEVICE_CLOCK)
 endforeach()
 add_custom_target(bolt_vk_rt_probes DEPENDS ${hw_spv})
+
+add_executable(vk_hw_bottleneck_rt "${BOLT_ROOT}/apps/vulkan/vk_hw_bottleneck_rt.cpp")
+bolt_vk_configure(vk_hw_bottleneck_rt)
+target_link_libraries(vk_hw_bottleneck_rt PRIVATE bolt_vulkan_read bolt_vulkan_transport
+    bolt_backend_pencil_fp32 bolt_backend_lamp_fp32 bolt_frontend_formula_fp32
+    bolt_frontend_triangles_fp32 bolt_frontend_empty_fp32 bolt_frontend_handmade_fp32 bolt_io_fp32)
+add_dependencies(vk_hw_bottleneck_rt bolt_vk_rt_probes)
