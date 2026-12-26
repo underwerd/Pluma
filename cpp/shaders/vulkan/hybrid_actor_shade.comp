@@ -345,7 +345,10 @@ void shade_room(uint idx, vec2 pixel, uint tri, vec3 b) {
         if (c <= 0.0 || bolt_max3(l.value) <= 0.0 || l.distance <= EPS) continue;
         vec3 e = c * l.value;
         total += e;
-        if (intersects(p, l.direction, l.distance) && actor_distance(p, l.direction, l.distance) < l.distance)
+        // A delta only removes light that reached the receiver in the static pass.
+        // Test the room after the cheap actor-only rejection to avoid double shadows.
+        if (intersects(p, l.direction, l.distance) && actor_distance(p, l.direction, l.distance) < l.distance &&
+            !occluded(scene_tlas, p, l.direction, l.distance, light))
             blocked += e;
     }
     float ao = contact(p, n);
