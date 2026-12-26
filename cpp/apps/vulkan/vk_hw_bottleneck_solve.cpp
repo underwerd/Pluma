@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
+#include <functional>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -61,7 +63,10 @@ namespace {
     };
 
     struct Push {
-        U count;
+        U count = 0, extra = 0;
+        U b1 = 0, b8 = 0, b32 = 0;
+        U w1 = 0, w8 = 0, warps = 0;
+        U scalar = 0, index_mask = UINT32_MAX, x_mask = UINT32_MAX;
     };
 
     void barrier(VkCommandBuffer cmd) {
@@ -77,7 +82,7 @@ namespace {
         ComputePipeline pipeline;
         Kernel(const VkContext& c, U mode) : ctx(c) {
             std::vector<VkDescriptorSetLayoutBinding> bindings;
-            for (U i = 0; i < 4; i++)
+            for (U i = 0; i < 8; i++)
                 bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
             const VkSpecializationMapEntry entry{0, 0, sizeof(mode)};
             const VkSpecializationInfo spec{1, &entry, sizeof(mode), &mode};
@@ -98,14 +103,14 @@ namespace {
                 w.pBufferInfo = &info;
                 vkUpdateDescriptorSets(ctx.device(), 1, &w, 0, nullptr);
             }
-            require(i == 4, "missing probe binding");
+            require(i == 8, "missing probe binding");
         }
-        void dispatch(VkCommandBuffer cmd, const Push& push, U groups) const {
+        void dispatch(VkCommandBuffer cmd, const Push& push, U groups, U height = 1) const {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &pipeline.desc_set, 0,
                                     nullptr);
             vkCmdPushConstants(cmd, pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
-            vkCmdDispatch(cmd, groups, 1, 1);
+            vkCmdDispatch(cmd, groups, height, 1);
         }
         template <class T> std::vector<T> read(const GpuBuffer& src, Count count) const {
             static_assert(sizeof(T) % 4 == 0);
@@ -116,7 +121,7 @@ namespace {
             Buffer stage(ctx,
                          ctx.create_buffer(bytes, storage,
                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
-            bind({src, stage.b, src, stage.b});
+            bind({src, stage.b, src, stage.b, src, src, src, src});
             ctx.immediate_submit([&](VkCommandBuffer cmd) {
                 barrier(cmd);
                 const U words = U(bytes / 4);
@@ -786,6 +791,162 @@ namespace {
     }
 
 
+    struct Arena {
+        const VkContext& ctx;
+        std::vector<GpuBuffer> buffers;
+        explicit Arena(const VkContext& c) : ctx(c) {}
+        Arena(const Arena&) = delete;
+        ~Arena() {
+            for (auto& b : buffers)
+                ctx.destroy_buffer(b);
+        }
+        GpuBuffer empty(Count bytes) {
+            buffers.push_back(
+                ctx.create_buffer(std::max<Count>(bytes, 16),
+                                  storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+            return buffers.back();
+        }
+        template <class T> GpuBuffer upload(const std::vector<T>& data) {
+            buffers.push_back(ctx.create_device_buffer(data, storage));
+            return buffers.back();
+        }
+        GpuBuffer pattern(Count bytes) {
+            std::vector<U> data((bytes + 3) / 4);
+            U rnd = 1;
+            for (auto& word : data) {
+                rnd = rnd * 1664525u + 1013904223u;
+                word = (rnd & 0x007fffffu) | 0x3f000000u;
+            }
+            return upload(data);
+        }
+    };
+
+    // Pre-record outside the measured interval. A single timestamp pair spans even
+    // the multi-submit case. No host wait separates its 24 submissions.
+    struct Commands {
+        const VkContext& ctx;
+        TimestampProfiler timer;
+        std::vector<VkCommandBuffer> cmds;
+        Commands(const VkContext& c, U submissions, const std::function<void(VkCommandBuffer, U)>& record)
+            : ctx(c), timer(c.create_profiler(1)), cmds(submissions) {
+            VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            ai.commandPool = c.command_pool();
+            ai.commandBufferCount = submissions;
+            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            BOLT_VK_CHECK(vkAllocateCommandBuffers(c.device(), &ai, cmds.data()));
+            for (U i = 0; i < submissions; ++i) {
+                const auto cmd = cmds[i];
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                BOLT_VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+                if (!i) {
+                    barrier(cmd);
+                    timer.reset(cmd);
+                    timer.begin(cmd, "elapsed");
+                } else
+                    barrier(cmd);
+                record(cmd, i);
+                if (i + 1 == submissions)
+                    timer.end(cmd, 0);
+                BOLT_VK_CHECK(vkEndCommandBuffer(cmd));
+            }
+        }
+        ~Commands() { vkFreeCommandBuffers(ctx.device(), ctx.command_pool(), U(cmds.size()), cmds.data()); }
+        double run() const {
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            for (const auto& cmd : cmds) {
+                si.pCommandBuffers = &cmd;
+                BOLT_VK_CHECK(vkQueueSubmit(ctx.queue(), 1, &si, VK_NULL_HANDLE));
+            }
+            BOLT_VK_CHECK(vkQueueWaitIdle(ctx.queue()));
+            return timer.resolve().at(0).milliseconds;
+        }
+        void measure(const std::string& name, Count bytes, int rounds) const {
+            Times t;
+            for (int i = -4; i < samples; ++i) {
+                const double ms = run();
+                if (i >= 0)
+                    t.ms.push_back(ms);
+            }
+            t.report(name, bytes, rounds);
+        }
+    };
+
+    constexpr Count calibration = 512ull << 20;
+    struct StreamCopy {
+        Arena arena;
+        Kernel copy;
+        GpuBuffer input, output;
+        Commands heat;
+        void issue(VkCommandBuffer cmd, Count bytes) const {
+            const U count = U(bytes / 32);
+            copy.dispatch(cmd, {count, U(bytes % 32)}, std::clamp((count + 255) / 256, 1u, 65535u));
+        }
+        StreamCopy(const VkContext& c, const Traffic& traffic)
+            : arena(c), copy(c, 1),
+              input(arena.pattern((std::max({calibration, traffic.round(), traffic.publish}) / 32 + 1) * 16)),
+              output(arena.empty(input.size)), heat(c, 1, [&](VkCommandBuffer cmd, U) {
+                  GpuBuffer tail = arena.empty(16);
+                  copy.bind({input, tail, input, output, input, input, input, input});
+                  for (int i = 0; i < 16; ++i) {
+                      if (i)
+                          barrier(cmd);
+                      issue(cmd, calibration);
+                  }
+              }) {}
+        void warm() const {
+            const auto start = std::chrono::steady_clock::now();
+            do {
+                heat.run();
+            } while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(300));
+        }
+        void measure(const Traffic& traffic, int rounds) const {
+            const auto& ctx = arena.ctx;
+            heat.measure("Stream-large", 16 * calibration, 16);
+            Commands matched(ctx, 1, [&](VkCommandBuffer cmd, U) {
+                for (int r = 0; r <= rounds; ++r) {
+                    if (r)
+                        barrier(cmd);
+                    issue(cmd, r < rounds ? traffic.round() : traffic.publish);
+                }
+            });
+            matched.measure("Oracle-Stream", traffic.timed(rounds), rounds);
+            std::array<U, 4> check{};
+            ctx.download_buffer(output, check.data(), sizeof(check));
+            require(check[0] == (((1664525u + 1013904223u) & 0x007fffffu) | 0x3f000000u), "copy verification");
+        }
+    };
+
+    void launch_tax(const StreamCopy& heater, U n) {
+        const auto& ctx = heater.arena.ctx;
+        Arena arena(ctx);
+        Kernel kernel(ctx, 2);
+        const Count bytes = 24ull * 16 * n;
+        const auto src = arena.pattern(bytes), dst = arena.empty(bytes);
+        const auto scratch = arena.empty(16);
+        kernel.bind({src, scratch, src, dst, src, src, src, src});
+        const U groups = (n + 255) / 256;
+        require(groups <= 65535, "launch grid too large");
+        heater.warm();
+        for (U submits : {24u, 1u, 0u}) {
+            Commands cmd(ctx, std::max(1u, submits), [&](VkCommandBuffer c, U index) {
+                if (!submits)
+                    kernel.dispatch(c, {n}, groups, 24);
+                else if (submits == 24)
+                    kernel.dispatch(c, {n, index}, groups);
+                else
+                    for (U r = 0; r < 24; ++r) {
+                        if (r)
+                            barrier(c);
+                        kernel.dispatch(c, {n, r}, groups);
+                    }
+            });
+            cmd.measure(submits == 24 ? "Launch-24" : submits ? "Launch-batched" : "Launch-fused", 2 * bytes, 24);
+        }
+    }
+
+
     void audit(const VkContext& ctx, const std::string& name, int n, int k) {
         std::cout << "scene " << name << " n=" << n << " K=" << k << std::endl;
         Upload single(ctx), half(ctx);
@@ -803,14 +964,18 @@ namespace {
         const auto fp32 = anatomy(matrices, size, single.t.entry_count, in, false);
         const auto fp16 = anatomy(matrices, size, single.t.entry_count, in, true);
         SolverGpu solver(ctx);
+        StreamCopy heater(ctx, fp16);
+        heater.warm();
         const auto ref = benchmark_real(solver, single, lamp, fp32);
         const auto packed = benchmark_real(solver, half, lamp, fp16);
+        heater.measure(fp16, packed.rounds);
         std::cout << "precision fp16 rel=" << relative(packed.u, ref.u) << std::endl;
         precision(solver, single, lamp, matrices, ref);
         structure(matrices[0], single.t.entry_count);
         structure(matrices[1], size);
         for (bool is_half : {true, false})
             sensitivity(trace_round(matrices, size, is_half), is_half);
+        launch_tax(heater, size);
     }
 }  // namespace
 
