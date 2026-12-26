@@ -1,6 +1,6 @@
 # VK_PLUMA Project Management & Agent Workflow Standard
 
-This document defines the mandatory project management, commit discipline, commit format, and verification standards for all human and AI agents (Codex, Antigravity, Claude Code, etc.) working in `VK_PLUMA`.
+This document defines the mandatory project management, fine-grained atomic commit discipline, unified commit format, and verification standards for all human and AI agents (Codex, Antigravity, Claude Code, etc.) working in `VK_PLUMA`.
 
 ---
 
@@ -8,66 +8,55 @@ This document defines the mandatory project management, commit discipline, commi
 
 - **Isolated Worktrees**: Parallel tracks MUST run in disjoint Git worktrees (`cpp/out/wt_p<phase>_w<n>`) on dedicated branches (`vk-p<phase>-w<n>`) with strictly non-overlapping owned files.
 - **Leader Review-Fix-Integrate Loop**: Every worker deliverable must undergo line-by-line review (code, build warnings, layering, numerical parity, Sync Validation, and visual inspection). Issues must be fixed before merging into the integration branch.
-- **Explicit Worker Briefing**: Every worker prompt or resume instruction MUST reference this `AGENTS.md` and require incremental milestone commits (Section 2) in the standardized format (Section 3). Never run `git commit` inside an active worker's worktree concurrently while that worker is editing files.
+- **Explicit Worker Briefing**: Every worker prompt or resume instruction MUST reference this `AGENTS.md` and require incremental atomic commits (Section 2) in the unified format (Section 3). Never run `git commit` inside an active worker's worktree concurrently while that worker is editing files.
 
 ---
 
-## 2. Mandatory Milestone Commit Discipline
+## 2. Fine-Grained Atomic Commit Discipline
 
-Progress MUST be committed incrementally at every verified milestone rather than batched into one monolithic commit at the end of a long run:
-
-1. **Milestone `build`**: Commit as soon as new/edited C++ targets build with **0 warnings** (`-Wall -Wextra -Wpedantic`), all modified/added GLSL 460 shaders compile with `glslc --target-env=vulkan1.3 -O` and pass `spirv-val --target-env vulkan1.3`, and `python3 tools/backend_includes.py` reports **0 violations**.
-2. **Milestone `parity`**: Commit as soon as numerical parity / CPU-vs-GPU / bit-exact checks pass with `0` NaN/Inf.
-3. **Milestone `validate`**: Commit after genuine `VK_LAYER_KHRONOS_validation` + Synchronization Validation (`VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`) passes with **0 errors / 0 sync hazards / 0 leaks**, and benchmark / visual verification checks complete.
-4. **Milestone `fix` / `integrate` / `docs`**: Every review bug-fix, branch integration wiring step, performance tuning iteration, and documentation update MUST receive its own atomic commit.
+- **Granularity**: Commit locally after every completed independent logical step (single-module fix, feature, unit test, config change, or report). Multi-module bundled mega-commits are forbidden.
+- **Separation of Concerns**: Keep `refactor` separate from `feat`/`fix`, source code separate from `config`, and code separate from `docs`.
+- **Forbidden Commits & Pushes**: Never commit large trace files or build artifacts (`out/`, `.npy`, `.ppm`, `.log`, traces); never run `git push` without explicit user authorization.
+- **Standardized Milestones**:
+  1. `build`: new/edited C++ targets build with **0 warnings** (`-Wall -Wextra -Wpedantic`), GLSL 460 shaders compile with `glslc --target-env=vulkan1.3 -O` and pass `spirv-val --target-env vulkan1.3`, and `python3 tools/backend_includes.py` reports **0 violations**.
+  2. `probe` / `parity`: diagnostic probes or numerical / CPU-vs-GPU / bit-exact parity checks pass with `0` NaN/Inf.
+  3. `perf` / `validate`: genuine `VK_LAYER_KHRONOS_validation` + Synchronization Validation passes with **0 errors / 0 sync hazards / 0 leaks**, and benchmark / visual verification checks complete.
+  4. `fix` / `integrate` / `docs`: every review bug-fix, integration wiring step, and documentation update gets its own atomic commit.
 
 ---
 
-## 3. Standardized Commit Message Format
+## 3. Unified Commit Message Format
 
-All commits MUST follow this Conventional Commit structure:
+All commits MUST follow this exact template:
 
 ```text
 <type>(<scope>): <concise imperative summary, <=72 chars, no trailing period>
 
-Milestone: <build | parity | validate | fix | integrate | docs>
-Track: <P<phase>-W<n> | main>
+Milestone: <build | probe | parity | perf | validate | fix | integrate | docs>
+Track: <P<phase>-W<n> | W<wave>-<id> | main>
 Changes:
-- <what changed technically and why>
-Checks: <build=0w; spirv-val=PASS; backend_includes=0; syncval=0err|NOT_RUN; key metrics>
+- <technical change and rationale>
+Checks: <key=value; ... required build=... and tests/gate=... or NOT_RUN(reason); key measured metrics>
 ```
 
 ### Allowed `<type>`
-- `feat`: new GPU/CPU capability, kernel, CLI flag, or driver
-- `perf`: performance optimization preserving physics/parity
-- `fix`: bug fix, synchronization hazard fix, visual artifact fix
-- `refactor`: structural cleanup without behavior change
-- `test`: standalone certification / parity / benchmark harness
-- `build`: CMake, shader compilation pipeline, dependency wiring
-- `docs`: architecture docs, benchmark reports, project rules (`AGENTS.md`)
-- `chore`: cleanup, formatting, non-code maintenance
+`feat | perf | fix | refactor | test | build | docs | chore`
 
 ### Allowed `<scope>`
-`vulkan`, `solver`, `flight`, `gaze`, `transport`, `operator`, `caustics`, `raster`, `scene`, `pathtrace`, `backend`, `cmake`, `repo`
+- **General**: `cmake | config | tests | eval | docs | repo`
+- **Rendering / Graphics (`VK_PLUMA`)**: `vulkan | solver | flight | gaze | transport | operator | caustics | raster | scene | pathtrace | backend`
+- **Simulation / Microarchitecture (`SpectraSim`)**: `rtu | ada-as | dram | l2 | icnt | capture | gfx | synth | accel-sim | probes`
 
-### Example
-```text
-perf(flight): add throughput-gated Fresnel split for hollow glass
-
-Milestone: validate
-Track: main
-Changes:
-- Gate smooth-glass Fresnel splitting on bolt_max3(throughput) > 0.25 with depth 4
-- Preserve 4-wall hollow glass transmission without dark speckles while cutting Q2 warp tail
-Checks: build=0w; spirv-val=PASS; backend_includes=0; syncval=0err; workshop Q2 7.10->2.30 ms, 62.26 dB PSNR, bit-exact 3Q vs unified
-```
+### `Checks` Format Examples
+- **Rendering**: `build=0w; spirv-val=PASS; backend_includes=0; syncval=0err|NOT_RUN(reason); <key measured metrics>`
+- **Simulation**: `build=0w; ctest=34/34; unittest=170/170; parity=0-cycle; leakage=0-cycle; default_cfg=unchanged; app_names=0; <key measured metrics>`
 
 ### Strict Git Hygiene & Privacy Gate
 Before every commit, verify that staged diffs and commit messages contain **ZERO**:
 - personal usernames or absolute local filesystem paths,
 - internal server hostnames or IP addresses,
 - credentials, API keys, or session tokens,
-- agent attribution or co-author trailers.
+- agent or AI attribution trailers.
 
 ---
 
