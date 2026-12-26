@@ -38,7 +38,8 @@ void main() {
     uint key = BOLT_INVALID_ID;
     vec4 old = bolt_project_pinhole(previous, previous.eye_tanx.xyz + ray);
     vec2 now_ndc = 2.0 * (vec2(p) + 0.5 + jitter) / dims - 1.0;
-    if (v.y < info.counts0.x && texelFetch(depth_image, ivec2(p), 0).r < 1.0) {
+    bool is_actor = (v.x & 0x80000000u) != 0u && v.x != BOLT_INVALID_ID;
+    if (!is_actor && v.y < info.counts0.x && texelFetch(depth_image, ivec2(p), 0).r < 1.0) {
         GpuTriangleMeta t = tris[v.y];
         GpuMaterial m = mats[t.ids0.x];
         vec2 uvw = uintBitsToFloat(v.zw);

@@ -134,6 +134,9 @@ namespace bolt::vk {
                            const GpuVisibilityBuffer& vis_buf, const GpuFlightField& field,
                            const GpuReadOptions& options = {});
 
+        // Persistent device-local linear fp32 RGB buffer (3 floats/pixel) from the last read().
+        const GpuBuffer& output_rgb_buffer() const { return out_rgb_buf_; }
+
     private:
         void ensure_buffers(uint32_t width, uint32_t height);
         void destroy() noexcept;

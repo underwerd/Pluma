@@ -1,0 +1,23 @@
+#version 460
+// Zero-copy GPU bridge converting HybridDynamicActorGpu outputs (vec4 RGB + RG16F motion)
+// into tightly packed fp32 RGB triples and vec2 motion vectors for HybridDenoiserGpu.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer ActorColour { vec4 actor_rgba[]; };
+layout(std430, binding = 1) readonly buffer ActorMotion { uint actor_mot_rg16f[]; };
+layout(std430, binding = 2) writeonly buffer PackedRgb { float out_rgb[]; };
+layout(std430, binding = 3) writeonly buffer MotionF32 { vec2 out_motion[]; };
+
+layout(push_constant) uniform Push {
+    uint pixel_count;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.pixel_count) return;
+    vec3 c = actor_rgba[i].xyz;
+    out_rgb[3u * i + 0u] = c.x;
+    out_rgb[3u * i + 1u] = c.y;
+    out_rgb[3u * i + 2u] = c.z;
+    out_motion[i] = unpackHalf2x16(actor_mot_rg16f[i]);
+}
