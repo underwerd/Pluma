@@ -1,0 +1,390 @@
+#include "bolt/vulkan/hybrid_amortized_solve.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <numeric>
+
+namespace bolt::vk {
+    namespace {
+        using Float4 = std::array<float, 4>;
+        constexpr uint32_t width = 128;
+        constexpr VkBufferUsageFlags storage =
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+        uint32_t groups(uint32_t n, uint32_t size = width) {
+            return n / size + (n % size != 0);
+        }
+
+        void barrier(VkCommandBuffer cmd, VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) {
+            VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, stages, stages, 0, 1, &b, 0, nullptr, 0, nullptr);
+        }
+
+        // Own handles centrally, including during a partially completed construction.
+        struct Resources {
+            const VkContext& ctx;
+            std::vector<GpuBuffer> buffers;
+            std::vector<ComputePipeline> pipes;
+
+            explicit Resources(const VkContext& c) : ctx(c) {}
+            Resources(const Resources&) = delete;
+            Resources& operator=(const Resources&) = delete;
+            ~Resources() {
+                for (auto& p : pipes)
+                    ctx.destroy_compute_pipeline(p);
+                for (auto& b : buffers)
+                    ctx.destroy_buffer(b);
+            }
+
+            uint64_t bytes() const {
+                uint64_t total = 0;
+                for (const auto& b : buffers)
+                    total += b.size;
+                return total;
+            }
+
+            GpuBuffer alloc(uint64_t bytes) {
+                auto& b = buffers.emplace_back();
+                b = ctx.create_buffer(bytes, storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                return b;
+            }
+
+            template <class T> GpuBuffer upload(const std::vector<T>& v) {
+                auto& b = buffers.emplace_back();
+                b = ctx.create_device_buffer(v, storage);
+                return b;
+            }
+
+            ComputePipeline pipeline(const char* file, uint32_t push_bytes, std::initializer_list<GpuBuffer> args,
+                                     const VkSpecializationInfo* spec = nullptr) {
+                std::vector<VkDescriptorSetLayoutBinding> bindings;
+                std::vector<VkDescriptorBufferInfo> info;
+                for (auto b : args) {
+                    if (!b)
+                        throw std::invalid_argument("missing hybrid solver buffer");
+                    bindings.push_back({uint32_t(bindings.size()), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                        VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+                    info.push_back({b.handle, 0, b.size});
+                }
+                auto& p = pipes.emplace_back();
+                p = ctx.create_compute_pipeline(VkContext::shader_path(file), bindings, push_bytes, spec);
+                std::vector<VkWriteDescriptorSet> writes;
+                for (uint32_t i = 0; i < info.size(); ++i)
+                    writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, p.desc_set, i, 0, 1,
+                                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &info[i], nullptr});
+                vkUpdateDescriptorSets(ctx.device(), uint32_t(writes.size()), writes.data(), 0, nullptr);
+                return p;
+            }
+        };
+
+        template <class T> void dispatch(VkCommandBuffer cmd, const ComputePipeline& p, const T& push, uint32_t count) {
+            if (!count)
+                return;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &p.desc_set, 0, nullptr);
+            vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(T), &push);
+            vkCmdDispatch(cmd, count, 1, 1);
+            barrier(cmd);
+        }
+
+        struct Matrix {
+            GpuBuffer rows, cols, weights, scales;
+            RowBuckets buckets;
+            bool scalar;
+        };
+
+        struct Apply {
+            ComputePipeline pipe{};
+            uint32_t count = 0;
+            std::array<uint32_t, 8> push{};
+
+            void bind(Resources& resources, const Matrix& m, GpuBuffer x, GpuBuffer y) {
+                const auto& b = m.buckets;
+                if (!b.non_empty_rows)
+                    return;
+                const uint32_t g1 = groups(b.b1_count), g8 = groups(b.b8_count, width / 8);
+                count = g1 + g8 + groups(b.b32_count, width / resources.ctx.features().subgroup_size);
+                push = {g1, g1 + g8, b.b1_offset, b.b8_offset, b.b32_offset, b.b1_count, b.b8_count, b.b32_count};
+                const VkBool32 scalar = m.scalar;
+                const VkSpecializationMapEntry entry{0, 0, sizeof(scalar)};
+                const VkSpecializationInfo spec{1, &entry, sizeof(scalar), &scalar};
+                pipe = resources.pipeline("hybrid_solve_u8.comp.spv", sizeof(push),
+                                          {m.rows, m.cols, m.weights, m.scales, x, y}, &spec);
+            }
+
+            void run(VkCommandBuffer cmd) const { dispatch(cmd, pipe, push, count); }
+        };
+    }  // namespace
+
+    struct GpuU8OperatorAssets::Impl {
+        Resources owned;
+        uint32_t n;
+        Matrix f, g, h;
+        GpuBuffer mask;
+
+        Impl(const VkContext& ctx, const GpuCellAssetTable& a, const GpuTransportLinks& l)
+            : owned(ctx), n(a.unknown_count) {
+            if (!n || n != l.unknown_count || a.entry_count != l.entry_count)
+                throw std::invalid_argument("incompatible hybrid operator tables");
+            const auto sg = ctx.features().subgroup_size;
+            if (sg < 8 || width % sg != 0)
+                throw std::invalid_argument("unsupported hybrid subgroup width");
+            mask = owned.alloc(4ull * n);
+            auto pack = [&](const RowBuckets& b, uint64_t nnz, GpuBuffer rows, GpuBuffer cols, GpuBuffer vals,
+                            bool fp16, bool scalar, uint32_t mask_count) {
+                if (nnz != b.total_nnz || b.non_empty_rows != b.b1_count + b.b8_count + b.b32_count)
+                    throw std::invalid_argument("inconsistent hybrid bucket counts");
+                const uint32_t nr = b.non_empty_rows;
+                Matrix m{owned.alloc(16ull * nr),
+                         owned.alloc(4 * nnz),
+                         owned.alloc(4 * (scalar ? (nnz + 3) / 4 : nnz)),
+                         owned.alloc(4ull * nr),
+                         b,
+                         scalar};
+                const std::array<uint32_t, 4> pc{nr, mask_count, scalar, fp16};
+                Resources bake(ctx);
+                const auto p =
+                    bake.pipeline("hybrid_pack.comp.spv", sizeof(pc),
+                                  {rows, cols, vals, l.is_in_entry, m.rows, m.cols, m.weights, m.scales, mask});
+                ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                    if (scalar)
+                        vkCmdFillBuffer(cmd, m.weights.handle, 0, VK_WHOLE_SIZE, 0);
+                    barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    dispatch(cmd, p, pc, groups(std::max(nr, mask_count)));
+                });
+                return m;
+            };
+            f = pack(a.buckets, a.total_nnz, a.bucket_info, a.col_idx, a.fp16_weights ? a.val_rgb_f16 : a.val_rgb,
+                     a.fp16_weights, false, n);
+            g = pack(l.g_buckets, l.g_nnz, l.g_bucket_info, l.g_col_idx, l.fp16_weights ? l.g_val_rgb_f16 : l.g_val_rgb,
+                     l.fp16_weights, false, 0);
+            h = pack(l.h_buckets, l.h_nnz, l.h_bucket_info, l.h_col_idx, l.h_vals, l.fp16_weights, true, 0);
+        }
+    };
+
+    GpuU8OperatorAssets::GpuU8OperatorAssets(const VkContext& ctx, const GpuCellAssetTable& a,
+                                             const GpuTransportLinks& l)
+        : impl_(std::make_unique<Impl>(ctx, a, l)) {
+    }
+    GpuU8OperatorAssets::~GpuU8OperatorAssets() = default;
+    uint64_t GpuU8OperatorAssets::vram_bytes() const {
+        return impl_->owned.bytes();
+    }
+    uint32_t GpuU8OperatorAssets::unknown_count() const {
+        return impl_->n;
+    }
+    uint64_t GpuU8OperatorAssets::weight_bytes() const {
+        uint64_t bytes = 0;
+        for (const auto* m : {&impl_->f, &impl_->g, &impl_->h})
+            bytes += m->weights.size + m->scales.size;
+        return bytes;
+    }
+
+    namespace {
+        // Reuse a bounded ring. Only a producer lapping the GPU has to wait.
+        struct Submission {
+            const VkContext& ctx;
+            TimestampProfiler timer;
+            VkCommandBuffer cmd{};
+            VkFence fence{};
+            bool pending = false;
+
+            explicit Submission(const VkContext& c) : ctx(c), timer(c.create_profiler(2)) {}
+            ~Submission() {
+                if (pending)
+                    vkWaitForFences(ctx.device(), 1, &fence, VK_TRUE, UINT64_MAX);
+                if (fence)
+                    vkDestroyFence(ctx.device(), fence, nullptr);
+                if (cmd)
+                    vkFreeCommandBuffers(ctx.device(), ctx.command_pool(), 1, &cmd);
+            }
+            void wait() const {
+                if (pending)
+                    BOLT_VK_CHECK(vkWaitForFences(ctx.device(), 1, &fence, VK_TRUE, UINT64_MAX));
+            }
+            void begin() {
+                wait();
+                pending = false;
+                if (!fence) {
+                    const VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                    BOLT_VK_CHECK(vkCreateFence(ctx.device(), &info, nullptr, &fence));
+                }
+                if (!cmd) {
+                    const VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
+                                                            ctx.command_pool(), VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+                    BOLT_VK_CHECK(vkAllocateCommandBuffers(ctx.device(), &alloc, &cmd));
+                }
+                VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                BOLT_VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
+                timer.reset(cmd);
+            }
+            void submit() {
+                BOLT_VK_CHECK(vkEndCommandBuffer(cmd));
+                BOLT_VK_CHECK(vkResetFences(ctx.device(), 1, &fence));
+                VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                info.commandBufferCount = 1;
+                info.pCommandBuffers = &cmd;
+                BOLT_VK_CHECK(vkQueueSubmit(ctx.queue(), 1, &info, fence));
+                pending = true;
+            }
+        };
+
+        struct VectorPush {
+            Float4 gain;
+            uint32_t n;
+            enum Mode : uint32_t { Source, Restart, Warm, Prepare, Publish } mode;
+        };
+
+        std::vector<Float4> gains(const DynamicLightScale& s, uint32_t count) {
+            if (s.groups.size() != count)
+                throw std::invalid_argument("wrong light group count");
+            std::vector<Float4> out;
+            for (const auto& v : s.groups) {
+                for (int i = 0; i < 3; ++i)
+                    if (!std::isfinite(v[i]) || v[i] < 0)
+                        throw std::invalid_argument("invalid light scale");
+                out.push_back({v.x, v.y, v.z, 0});
+            }
+            return out;
+        }
+
+        // Each colour channel is independent. When the relative gains differ,
+        // leave that channel unchanged as the warm start for the new RHS.
+        Float4 common_gain(const std::vector<Float4>& from, const std::vector<Float4>& to) {
+            Float4 result{1, 1, 1, 1};
+            for (int c = 0; c < 3; ++c) {
+                float gain = 1;
+                for (size_t i = 0; i < from.size(); ++i) {
+                    if (from[i][c] > 0) {
+                        gain = to[i][c] / from[i][c];
+                        break;
+                    }
+                }
+                bool common = std::isfinite(gain);
+                for (size_t i = 0; i < from.size(); ++i)
+                    common &= from[i][c] * gain == to[i][c];
+                if (common)
+                    result[c] = gain;
+            }
+            return result;
+        }
+    }  // namespace
+
+    struct AmortizedSolverGpu::Impl {
+        Resources owned;
+        uint32_t n, group_count;
+        GpuBuffer u[2], x, b, laid, scales, published, incident;
+        ComputePipeline vector[2];
+        Apply f[2], g[2], h[2], rhs_f, rhs_g;
+        std::vector<Float4> previous;
+        uint32_t parity = 0, slot = 0;
+        std::array<Submission, 3> frames;
+
+        Impl(const GpuU8OperatorAssets::Impl& a, uint32_t count, const std::vector<DynamicSource>& sources)
+            : owned(a.owned.ctx), n(a.n),
+              group_count(count), frames{Submission(owned.ctx), Submission(owned.ctx), Submission(owned.ctx)} {
+            if (!count || count > 4096 || sources.size() > UINT32_MAX)
+                throw std::invalid_argument("invalid dynamic source dimensions");
+            std::vector<uint32_t> ptr(n + 1);
+            for (const auto& s : sources) {
+                if (s.unknown >= n || s.group >= count)
+                    throw std::invalid_argument("invalid source index");
+                ++ptr[s.unknown + 1];
+            }
+            std::partial_sum(ptr.begin(), ptr.end(), ptr.begin());
+            auto cursor = ptr;
+            std::vector<Float4> terms(sources.size());
+            for (const auto& s : sources)
+                terms[cursor[s.unknown]++] = {s.value.x, s.value.y, s.value.z, float(s.group)};
+            const auto offsets = owned.upload(ptr), deposits = owned.upload(terms);
+            for (auto* v : {&u[0], &u[1], &x, &b, &laid, &published, &incident})
+                *v = owned.alloc(16ull * n);
+            scales = owned.alloc(16ull * count);
+            for (uint32_t i : {0u, 1u}) {
+                vector[i] = owned.pipeline(
+                    "hybrid_vector.comp.spv", sizeof(VectorPush),
+                    {u[i], u[1 - i], x, b, laid, a.mask, offsets, deposits, scales, published, incident});
+                f[i].bind(owned, a.f, x, u[1 - i]);
+                g[i].bind(owned, a.g, x, u[1 - i]);
+                h[i].bind(owned, a.h, u[i], x);
+            }
+            rhs_f.bind(owned, a.f, laid, b);
+            rhs_g.bind(owned, a.g, laid, b);
+        }
+
+        void step(uint32_t rounds, const DynamicLightScale& lights, bool restart) {
+            if (!rounds)
+                throw std::invalid_argument("at least one hybrid round required");
+            auto values = gains(lights, group_count);
+            const bool changed = values != previous;
+            restart |= previous.empty();
+            auto& frame = frames[slot];
+            frame.begin();
+            const auto cmd = frame.cmd;
+            barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            const auto solve = frame.timer.begin(cmd, "solve_step", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+            uint32_t p = parity;
+            Float4 gain{1, 1, 1, 1};
+            auto run = [&](VectorPush::Mode mode) { dispatch(cmd, vector[p], VectorPush{gain, n, mode}, groups(n)); };
+            if (changed) {
+                vkCmdUpdateBuffer(cmd, scales.handle, 0, scales.size, values.data());
+                barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                run(VectorPush::Source);
+                rhs_f.run(cmd);
+                rhs_g.run(cmd);
+            }
+            if (restart) {
+                run(VectorPush::Restart);
+                h[p].run(cmd);
+            } else if (changed) {
+                if (lights.rescale_uniform)
+                    gain = common_gain(previous, values);
+                run(VectorPush::Warm);
+            }
+            // Entry invariant: x = u + H u and the other iterate is prefilled with b.
+            // Finish the last H here too so publication and the next frame use the same x.
+            for (uint32_t i = 0; i < rounds; ++i) {
+                f[p].run(cmd);
+                g[p].run(cmd);
+                p = 1 - p;
+                run(VectorPush::Prepare);
+                h[p].run(cmd);
+            }
+            run(VectorPush::Publish);
+            frame.timer.end(cmd, solve);
+            barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            frame.submit();
+            parity = p;
+            previous = std::move(values);
+            slot = (slot + 1) % frames.size();
+        }
+    };
+
+    AmortizedSolverGpu::AmortizedSolverGpu(const GpuU8OperatorAssets& a, uint32_t count,
+                                           const std::vector<DynamicSource>& sources)
+        : impl_(std::make_unique<Impl>(*a.impl_, count, sources)) {
+    }
+    AmortizedSolverGpu::~AmortizedSolverGpu() = default;
+    const GpuBuffer& AmortizedSolverGpu::u() const {
+        return impl_->published;
+    }
+    const GpuBuffer& AmortizedSolverGpu::in_field() const {
+        return impl_->incident;
+    }
+    void AmortizedSolverGpu::step_frame(uint32_t rounds, const DynamicLightScale& s, bool restart) {
+        impl_->step(rounds, s, restart);
+    }
+    FrameGpuTimes AmortizedSolverGpu::last_timing() const {
+        if (impl_->previous.empty())
+            throw std::logic_error("no hybrid submission");
+        const auto& frames = impl_->frames;
+        const auto& frame = frames[(impl_->slot + frames.size() - 1) % frames.size()];
+        frame.wait();
+        auto times = frame.timer.resolve();
+        return {times.at(0).milliseconds, times.size() > 1 ? times[1].milliseconds : 0};
+    }
+}  // namespace bolt::vk

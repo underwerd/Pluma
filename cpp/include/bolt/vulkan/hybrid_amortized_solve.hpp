@@ -1,0 +1,69 @@
+#pragma once
+
+#include "bolt/vulkan/operators_gpu.hpp"
+
+namespace bolt::vk {
+
+    // Independent device-local copies. The source tables can be released after construction.
+    class GpuU8OperatorAssets {
+    public:
+        GpuU8OperatorAssets(const VkContext&, const GpuCellAssetTable&, const GpuTransportLinks&);
+        ~GpuU8OperatorAssets();
+        GpuU8OperatorAssets(const GpuU8OperatorAssets&) = delete;
+        GpuU8OperatorAssets& operator=(const GpuU8OperatorAssets&) = delete;
+
+        // Allocated buffer lengths, excluding alignment, solver vectors and temporary inputs.
+        uint64_t vram_bytes() const;
+        uint64_t weight_bytes() const;  // includes the FP32 scales
+        uint32_t unknown_count() const;
+
+    private:
+        friend class AmortizedSolverGpu;
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+    };
+
+    // One deposit. Multiple groups may contribute to the same unknown. The IN mask
+    // routes each entry to laid_in, all others to S. Groups can be lamps or cells.
+    struct DynamicSource {
+        uint32_t unknown, group;
+        Colour value;
+    };
+
+    struct DynamicLightScale {
+        std::vector<Colour> groups;
+        // Exploit linearity on common RGB gain changes. Disable for plain warm-start tests.
+        bool rescale_uniform = true;
+    };
+
+    struct FrameGpuTimes {
+        double solve_step_gpu_ms = 0;
+        double patch_update_gpu_ms = 0;
+    };
+
+    class AmortizedSolverGpu {
+    public:
+        // The context and compressed operators must outlive this solver.
+        AmortizedSolverGpu(const GpuU8OperatorAssets&, uint32_t group_count, const std::vector<DynamicSource>&);
+        ~AmortizedSolverGpu();
+        AmortizedSolverGpu(const AmortizedSolverGpu&) = delete;
+        AmortizedSolverGpu& operator=(const AmortizedSolverGpu&) = delete;
+
+        // One async submission on the context queue. No convergence test or vector download.
+        // The first call and restart begin at the current b. Later calls retain the full
+        // iterate including G's IN deposits. Round counts are independent of frame parity.
+        void step_frame(uint32_t rounds_per_frame, const DynamicLightScale&, bool restart = false);
+
+        // Stable vec4 buffers for same-queue consumers. IN slots in u are zero.
+        const GpuBuffer& u() const;
+        const GpuBuffer& in_field() const;
+
+        // Optional blocking diagnostic for the last submitted frame.
+        FrameGpuTimes last_timing() const;
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+    };
+
+}  // namespace bolt::vk

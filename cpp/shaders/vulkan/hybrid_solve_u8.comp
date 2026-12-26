@@ -1,0 +1,150 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+
+#if defined(BOLT_HYBRID_PACK)
+// Input buffers need only STORAGE usage. H rows can share a word at either
+// boundary, so combine bytes atomically into a cleared array during this bake.
+layout(std430, binding = 0) readonly buffer Records { uvec4 src_rows[]; };
+layout(std430, binding = 1) readonly buffer Columns { uint src_cols[]; };
+layout(std430, binding = 2) readonly buffer Weights { uint src[]; };
+layout(std430, binding = 3) readonly buffer Mask { uint src_in[]; };
+layout(std430, binding = 4) writeonly buffer PackedRows { uvec4 rows[]; };
+layout(std430, binding = 5) writeonly buffer PackedColumns { uint cols[]; };
+layout(std430, binding = 6) buffer PackedWeights { uint weights[]; };
+layout(std430, binding = 7) writeonly buffer Scales { float scale[]; };
+layout(std430, binding = 8) writeonly buffer PackedMask { uint is_in[]; };
+layout(push_constant) uniform Pack { uint count, mask_count, scalar, fp16; } pc;
+
+vec3 decode(uint k) {
+    if (pc.scalar != 0u) {
+        float h = pc.fp16 != 0u ? unpackHalf2x16(src[k >> 1])[k & 1u] : uintBitsToFloat(src[k]);
+        return vec3(h);
+    }
+    if (pc.fp16 != 0u)
+        return vec3(unpackHalf2x16(src[2*k]), unpackHalf2x16(src[2*k+1]).x);
+    return uintBitsToFloat(uvec3(src[4*k], src[4*k+1], src[4*k+2]));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.mask_count) is_in[i] = src_in[i];
+    if (i >= pc.count) return;
+    uvec4 row = src_rows[i];
+    rows[i] = row;
+    vec3 peak = vec3(0);
+    for (uint k = row.x; k < row.y; ++k) peak = max(peak, decode(k));
+    float m = max(peak.x, max(peak.y, peak.z));
+    scale[i] = m;
+    for (uint k = row.x; k < row.y; ++k) {
+        cols[k] = src_cols[k];
+        uint q = m > 0.0 ? packUnorm4x8(vec4(decode(k) / m, 0.0)) : 0u;
+        if (pc.scalar != 0u)
+            atomicOr(weights[k >> 2], (q & 255u) << (8u * (k & 3u)));
+        else
+            weights[k] = q;
+    }
+}
+
+#elif defined(BOLT_HYBRID_VECTOR)
+layout(std430, binding = 0) buffer Current { vec4 curr[]; };
+layout(std430, binding = 1) writeonly buffer Next { vec4 next_u[]; };
+layout(std430, binding = 2) buffer InputX { vec4 x[]; };
+layout(std430, binding = 3) buffer Rhs { vec4 b[]; };
+layout(std430, binding = 4) buffer IncidentSource { vec4 laid[]; };
+layout(std430, binding = 5) readonly buffer Mask { uint is_in[]; };
+layout(std430, binding = 6) readonly buffer Offsets { uint offsets[]; };
+layout(std430, binding = 7) readonly buffer Deposits { vec4 terms[]; };
+layout(std430, binding = 8) readonly buffer LightScales { vec4 lights[]; };
+layout(std430, binding = 9) writeonly buffer Published { vec4 u[]; };
+layout(std430, binding = 10) writeonly buffer Incident { vec4 incident[]; };
+layout(push_constant) uniform Vector { vec4 gain; uint n, mode; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    if (pc.mode == 0u) {
+        vec3 sum = vec3(0);
+        for (uint j = offsets[i]; j < offsets[i+1]; ++j) {
+            vec4 t = terms[j];
+            sum += t.xyz * lights[uint(t.w)].xyz;
+        }
+        b[i] = is_in[i] != 0u ? vec4(0) : vec4(sum, 0);
+        laid[i] = is_in[i] != 0u ? vec4(sum, 0) : vec4(0);
+    } else if (pc.mode == 1u) {
+        // Restart at b. H is applied immediately after this dispatch.
+        curr[i] = b[i];
+        next_u[i] = b[i];
+        x[i] = b[i];
+    } else if (pc.mode == 2u) {
+        // The previous frame already computed x = curr + H curr.
+        x[i] *= pc.gain;
+        next_u[i] = b[i];
+    } else if (pc.mode == 3u) {
+        x[i] = curr[i];
+        next_u[i] = b[i];
+    } else {
+        bool input_entry = is_in[i] != 0u;
+        u[i] = input_entry ? vec4(0) : curr[i];
+        incident[i] = input_entry ? x[i] + laid[i] : vec4(0);
+    }
+}
+
+#else
+layout(std430, binding = 0) readonly buffer Records { uvec4 rows[]; };
+layout(std430, binding = 1) readonly buffer Columns { uint cols[]; };
+layout(std430, binding = 2) readonly buffer Weights { uint weights[]; };
+layout(std430, binding = 3) readonly buffer Scales { float scale[]; };
+layout(std430, binding = 4) readonly buffer InputVector { vec4 x[]; };
+layout(std430, binding = 5) buffer OutputVector { vec4 y[]; };
+layout(constant_id = 0) const bool transport = false;
+layout(push_constant) uniform Apply {
+    uint end1, end8, offset1, offset8, offset32, count1, count8, count32;
+} pc;
+
+vec3 gather(uvec4 row, uint lane, uint stride) {
+    vec3 sum = vec3(0);
+    for (uint j = row.x + lane; j < row.y; j += stride) {
+        vec3 w = transport ? vec3(unpackUnorm4x8(weights[j >> 2])[j & 3u])
+                           : unpackUnorm4x8(weights[j]).xyz;
+        sum += w * x[cols[j]].xyz;
+    }
+    return sum;
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint idx, lane;
+    vec3 sum;
+    if (wg < pc.end1) {
+        uint r = gl_GlobalInvocationID.x;
+        if (r >= pc.count1) return;
+        idx = pc.offset1 + r;
+        lane = 0u;
+        sum = gather(rows[idx], 0u, 1u);
+    } else if (wg < pc.end8) {
+        uint r = (wg - pc.end1) * (gl_WorkGroupSize.x / 8u) + lid / 8u;
+        if (r >= pc.count8) return;
+        idx = pc.offset8 + r;
+        lane = lid & 7u;
+        sum = gather(rows[idx], lane, 8u);
+        sum += subgroupShuffleDown(sum, 4u);
+        sum += subgroupShuffleDown(sum, 2u);
+        sum += subgroupShuffleDown(sum, 1u);
+    } else {
+        uint r = (wg - pc.end8) * (gl_WorkGroupSize.x / gl_SubgroupSize) + gl_SubgroupID;
+        if (r >= pc.count32) return;
+        idx = pc.offset32 + r;
+        lane = gl_SubgroupInvocationID;
+        sum = subgroupAdd(gather(rows[idx], lane, gl_SubgroupSize));
+    }
+    if (lane == 0u) {
+        uint target = rows[idx].z;
+        y[target] += vec4(sum * scale[idx], 0.0);
+    }
+}
+#endif
