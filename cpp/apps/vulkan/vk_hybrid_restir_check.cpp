@@ -159,13 +159,14 @@ namespace {
                 ctx.destroy_compute_pipeline(pipe);
                 throw;
             }
-            VkWriteDescriptorSetAccelerationStructureKHR as{
-                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+            VkWriteDescriptorSetAccelerationStructureKHR as{};
+            as.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
             as.accelerationStructureCount = 1;
             as.pAccelerationStructures = &s.scene_tlas.handle;
             VkDescriptorImageInfo image{VK_NULL_HANDLE, t.vis.vis_image.view, VK_IMAGE_LAYOUT_GENERAL};
             for (auto b : desc) {
-                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                VkWriteDescriptorSet w{};
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 w.dstSet = pipe.desc_set;
                 w.dstBinding = b.binding;
                 w.descriptorType = b.descriptorType;
@@ -197,7 +198,8 @@ namespace {
                 times.reset(cmd);
                 vkCmdFillBuffer(cmd, counters.handle, 0, VK_WHOLE_SIZE, 0);
                 auto barrier = [&] {
-                    VkMemoryBarrier mem{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    VkMemoryBarrier mem{};
+                    mem.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
                     mem.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
                     mem.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
                     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
