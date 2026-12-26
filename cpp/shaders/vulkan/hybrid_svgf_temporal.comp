@@ -1,0 +1,118 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(push_constant) uniform Params {
+    ivec2 size;
+    uint reset;
+    float alpha_min;
+    vec2 jitter_correction; // previous - current, for the resolved TAA grid
+} pc;
+
+layout(std430, binding = 0) readonly buffer Geometry { uvec4 geom[]; };
+layout(std430, binding = 1) readonly buffer PreviousGeometry { uvec4 old_geom[]; };
+layout(std430, binding = 2) readonly buffer Signal { vec4 irradiance[]; };
+layout(std430, binding = 3) readonly buffer Motion { vec2 motion[]; };
+layout(std430, binding = 4) readonly buffer OldColor { vec4 old_color[]; };
+layout(std430, binding = 5) readonly buffer OldMoments { vec4 old_stats[]; };
+layout(std430, binding = 6) writeonly buffer Color { vec4 color_var[]; };
+layout(std430, binding = 7) writeonly buffer Moments { vec4 stats[]; };
+layout(std430, binding = 8) writeonly buffer Footprint { uvec2 taps[]; };
+
+const vec3 luma = vec3(0.2126, 1.0 - 0.2126 - 0.0722, 0.0722);
+int index_of(ivec2 p) { return p.y * pc.size.x + p.x; }
+vec3 normal(uvec4 g) { return vec3(unpackHalf2x16(g.x), unpackHalf2x16(g.y).x); }
+
+vec4 bilinear(vec2 f) {
+    return vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x) * vec4(1.0 - f.y, 1.0 - f.y, f.y, f.y);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pc.size))) return;
+    int i = index_of(p);
+    uvec4 g = geom[i];
+    vec4 signal = irradiance[i];
+    float lum = dot(signal.rgb, luma);
+    vec2 m = vec2(lum, lum * lum);
+    if (g.w == 0xffffffffu) {
+        color_var[i] = vec4(signal.rgb, 0.0);
+        stats[i] = vec4(m, 1.0, 0.0);
+        taps[i] = uvec2(0);
+        return;
+    }
+
+    vec3 n = normal(g);
+    vec2 q = vec2(p) + motion[i];
+    vec3 history = vec3(0.0), moments = vec3(0.0);
+    float weight = 0.0;
+    uvec2 footprint = uvec2(0);
+    // signal.w is this surface's depth in the PREVIOUS view. Comparing
+    // camera-space depths in different views rejects valid dolly motion.
+    if (pc.reset == 0u && signal.w > 0.0 && all(greaterThanEqual(q, vec2(-0.5))) &&
+        all(lessThan(q, vec2(pc.size) - 0.5))) {
+        ivec2 base = clamp(ivec2(floor(q)), ivec2(0), max(pc.size - 2, ivec2(0)));
+        vec2 f = q - vec2(base);
+        vec4 w = bilinear(clamp(f, 0.0, 1.0));
+        vec4 valid = vec4(0.0);
+        for (int k = 0; k < 4; ++k) {
+            int j = index_of(min(base + ivec2(k & 1, k >> 1), pc.size - 1));
+            uvec4 h = old_geom[j];
+            if (h.w == g.w && abs(uintBitsToFloat(h.z) - signal.w) < 0.05 * max(signal.w, 1e-3) &&
+                dot(n, normal(h)) > 0.90) {
+                valid[k] = 1.0;
+                history += w[k] * old_color[j].rgb;
+                moments += w[k] * old_stats[j].xyz;
+                weight += w[k];
+            }
+        }
+        // Reuse only validated taps for TAA. Center its reconstruction on
+        // the unjittered grid without extrapolating outside this footprint.
+        vec4 a = valid * bilinear(clamp(f + pc.jitter_correction, 0.0, 1.0));
+        float total = dot(a, vec4(1.0));
+        if (total > 0.1) footprint = uvec2(index_of(base), packUnorm4x8(a / total));
+    }
+
+    vec3 sum = vec3(0.0), squares = vec3(0.0);
+    float sq_lum = 0.0, count = 0.0;
+    float z = uintBitsToFloat(g.z);
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+        int j = index_of(clamp(p + ivec2(x,y), ivec2(0), pc.size - 1));
+        uvec4 h = geom[j];
+        if (h.w != g.w || abs(uintBitsToFloat(h.z) - z) > 0.05 * z || dot(n, normal(h)) <= 0.90) continue;
+        vec3 c = irradiance[j].rgb;
+        sum += c;
+        squares += c * c;
+        float l = dot(c, luma);
+        sq_lum += l * l;
+        count += 1.0;
+    }
+    float inv = 1.0 / max(count, 1.0);
+    vec3 mean = sum * inv;
+    vec3 sigma = sqrt(max(squares * inv - mean * mean, vec3(0.0)));
+    float mu = dot(mean, luma);
+    float local_var = max(sq_lum * inv - mu * mu, 0.0);
+
+    vec3 color = signal.rgb;
+    float len = 1.0;
+    if (weight > 0.1) {
+        history /= weight;
+        moments /= weight;
+        // A coherent illumination step (including blackout) invalidates
+        // both histories. For stochastic penumbrae, keep the running mean.
+        vec3 diff = abs(history - mean);
+        bool jump = any(greaterThan(diff, 4.0 * sigma + 0.15 * mean + 0.002));
+        if (!jump) {
+            vec3 radius = 2.5 * sigma + 0.02 * mean + 0.0005;
+            history = clamp(history, mean - radius, mean + radius);
+            len = min(32.0, moments.z + 1.0);
+            float alpha = max(1.0 / len, pc.alpha_min);
+            color = mix(history, signal.rgb, alpha);
+            m = mix(moments.xy, m, alpha);
+        }
+    }
+    float variance = max(m.y - m.x * m.x, 0.0);
+    if (len < 4.0) variance = max(variance, local_var * (4.0 / len));
+    color_var[i] = vec4(color, variance);
+    stats[i] = vec4(m, len, weight);
+    taps[i] = len > 1.0 ? footprint : uvec2(0);
+}
