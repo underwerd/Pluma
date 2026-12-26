@@ -106,7 +106,10 @@ void main() {
         // A coherent illumination step (including blackout) invalidates
         // both histories. For stochastic penumbrae, keep the running mean.
         vec3 diff = abs(history - mean);
-        bool jump = all(equal(sum, vec3(0.0))) || any(greaterThan(diff, 4.0 * sigma + 0.15 * mean + 0.002));
+        // A zero previous second moment means all accepted observations
+        // were black. Reject them even in a newly lit, high-variance region.
+        bool jump = moments.y == 0.0 || all(equal(sum, vec3(0.0))) ||
+                    any(greaterThan(diff, 4.0 * sigma + 0.15 * mean + 0.002));
         if (!jump) {
             vec3 radius = 2.5 * sigma + 0.02 * mean + 0.0005;
             history = clamp(history, mean - radius, mean + radius);
