@@ -229,6 +229,7 @@ namespace {
         Image preview{o.width, o.height, 3, {}};
         preview.bytes.resize(image.size());
         double sum = 0, truth = 0, absolute = 0, square = 0, peak = 0;
+        size_t peak_pixel = 0, outliers = 0;
         for (size_t k = 0; k < image.size(); ++k) {
             const double v = image[k], g = gt[k];
             if (!std::isfinite(v) || v < 0 || !std::isfinite(g) || g < 0)
@@ -236,7 +237,17 @@ namespace {
             sum += v;
             truth += g;
             absolute += std::abs(v - g);
-            peak = std::max(peak, v);
+            if (v > peak) {
+                peak = v;
+                peak_pixel = k / 3;
+            }
+            // Flag isolated high-energy errors before the sRGB transfer function clips them.
+            if (k % 3 == 2) {
+                const float value = std::max({image[k - 2], image[k - 1], image[k]});
+                const float reference = std::max({gt[k - 2], gt[k - 1], gt[k]});
+                if (value > 1 && value > 8 * reference)
+                    ++outliers;
+            }
             const double mapped = srgb(v);
             double diff = mapped - srgb(g);
             square += diff * diff;
@@ -245,8 +256,10 @@ namespace {
         double n = image.size();
         double rel = truth > 0 ? (sum - truth) / truth : (sum == 0 ? 0 : std::numeric_limits<double>::infinity());
         double psnr = square == 0 ? std::numeric_limits<double>::infinity() : 10 * std::log10(n / square);
-        std::printf("mode=%s mean=%.10g rel_mean=%.7g signed=%.7g psnr_db=%.4f linear_mae=%.8g max=%.6g nonfinite=0\n",
-                    name, sum / n, std::abs(rel), rel, psnr, absolute / n, peak);
+        std::printf("mode=%s mean=%.10g rel_mean=%.7g signed=%.7g psnr_db=%.4f linear_mae=%.8g max=%.6g "
+                    "peak_xy=%zu,%zu hdr_outliers=%zu nonfinite=0\n",
+                    name, sum / n, std::abs(rel), rel, psnr, absolute / n, peak, peak_pixel % o.width,
+                    peak_pixel / o.width, outliers);
         const auto file = o.out / (std::filesystem::path(o.scene).filename().string() + "_" + name + ".png");
         std::ofstream out(file, std::ios::binary);
         out.exceptions(std::ios::failbit | std::ios::badbit);
