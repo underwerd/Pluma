@@ -566,8 +566,30 @@ namespace {
         SolverGpu exact(ctx);
         const auto lit = model.uniform(white);
         solver.step_frame(full, lit);
-        solver.attach_flight(input.live.frame ? input.live.frame->scene() : input.data.transport, input.gpu.scene,
-                             input.gpu.field, model.lamps);
+        {
+            std::vector<std::unique_ptr<SnapshotGpu>> isolated;
+            std::vector<const GpuFlightField*> fields;
+            if (cache && model.names.size() > 1 && input.live.frame) {
+                // Isolated lamps are calibration inputs. The test renders against new
+                // mixed-light solves, including independent spot and strip removal.
+                for (size_t i = 0; i + 1 < model.names.size(); ++i) {
+                    if (std::none_of(model.terms.begin(), model.terms.end(),
+                                     [&](const auto& term) { return term.group == i; }))
+                        break;
+                    auto unit = model.uniform({});
+                    unit.groups[i] = white;
+                    auto& holder = isolated.emplace_back(std::make_unique<SnapshotGpu>(ctx));
+                    holder->field = model.fresh_field(model.relight(unit));
+                    fields.push_back(&holder->field);
+                    std::printf("calibration group=%zu patches=%u base=%u\n", i, holder->field.total_patches,
+                                input.gpu.field.total_patches);
+                }
+                if (fields.size() + 1 != model.names.size())
+                    fields.clear();
+            }
+            solver.attach_flight(input.live.frame ? input.live.frame->scene() : input.data.transport, input.gpu.scene,
+                                 input.gpu.field, model.lamps, fields);
+        }
         std::printf("flight_extra_bytes=%llu gt=%s\n", (unsigned long long)solver.flight_extra_bytes(),
                     input.live.frame ? "fresh_cpu_complement" : "uniform_snapshot_linearity");
         View view(input, o);
