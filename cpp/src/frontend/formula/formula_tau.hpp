@@ -75,6 +75,19 @@ namespace bolt {
         void register_tau_tracer(std::shared_ptr<TauTracer> tracer);
         void unregister_tau_tracer();
 
+        // The FIRST MOMENT of a table value (formulation 9.2, the first-moment form): the sum over
+        // the lines of the value of w (x - x_E), x the place of the line's source end on its
+        // element E, x_E the mean of the places of ALL the element's lines (so the moments of all
+        // its destinations and the sink sum to zero): the two axes of a patch's surface (position)
+        // for a leaving state; for an in-entry also the two axes of its square (direction), in
+        // the face's coordinates of the squares (the whole face's [0, 1]^2, relative to the
+        // square's centre). An in-entry's components are 0 to 3 (position, direction); the
+        // position is in the face's own scaled coordinates (s |eu|, t |ev|: lengths along the
+        // face's two orthogonal axes), the frame the correction's widths and spacings are in. A
+        // leaving state's are the slots of the product `neighbours` (PatchSet::AXES): 0, 1 the
+        // patch's surface axes (a medium box: the cell frame's x, y), 2 a box's z, 3, 4 the two axes
+        // of the direction square of a state of a side or box of squares (0 for a state that holds
+        // the whole hemisphere or the whole sphere).
         constexpr std::size_t MOMENT_COMPONENTS = 5;
         using Moment = std::array<Real, MOMENT_COMPONENTS>;
 
@@ -106,7 +119,8 @@ namespace bolt {
         };
         struct TauSynth {
             virtual ~TauSynth() = default;
-            virtual bool accepts(const Scene&, const FormulaCounts&, const PatchSet&, const UnifiedCell&) const = 0;
+            virtual bool accepts(const Scene&, const FormulaCounts&, const PatchSet&, const UnifiedCell&,
+                                 std::span<const Piece>) const = 0;
             virtual void project(const UnifiedCell&, const PatchSet&, const std::vector<Piece>&, int lattice,
                                  std::span<const TauSample>, std::span<std::unique_ptr<TauProjection>>) = 0;
             // Combine equal ordered endpoint pairs, preserving term order within each sum.
@@ -122,19 +136,6 @@ namespace bolt {
         void register_tau_synth(std::shared_ptr<TauSynth> synth);
         void unregister_tau_synth();
 
-        // The FIRST MOMENT of a table value (formulation 9.2, the first-moment form): the sum over
-        // the lines of the value of w (x - x_E), x the place of the line's source end on its
-        // element E, x_E the mean of the places of ALL the element's lines (so the moments of all
-        // its destinations and the sink sum to zero): the two axes of a patch's surface (position)
-        // for a leaving state; for an in-entry also the two axes of its square (direction), in
-        // the face's coordinates of the squares (the whole face's [0, 1]^2, relative to the
-        // square's centre). An in-entry's components are 0 to 3 (position, direction); the
-        // position is in the face's own scaled coordinates (s |eu|, t |ev|: lengths along the
-        // face's two orthogonal axes), the frame the correction's widths and spacings are in. A
-        // leaving state's are the slots of the product `neighbours` (PatchSet::AXES): 0, 1 the
-        // patch's surface axes (a medium box: the cell frame's x, y), 2 a box's z, 3, 4 the two axes
-        // of the direction square of a state of a side or box of squares (0 for a state that holds
-        // the whole hemisphere or the whole sphere).
         // The destinations of one source state with the fractions tau of its measure that land
         // there: arriving states and out-entries.
         struct Column {

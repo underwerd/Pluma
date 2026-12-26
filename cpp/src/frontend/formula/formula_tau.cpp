@@ -665,7 +665,9 @@ namespace bolt {
                 }
             }
             const auto service = std::atomic_load(&tau_synth);
-            auto* synth = service && service->accepts(scene, counts, patches, lines) ? service.get() : nullptr;
+            auto* synth = service && lobe && *lobe && service->accepts(scene, counts, patches, lines, pieces)
+                              ? service.get()
+                              : nullptr;
             auto tracer = std::atomic_load(&tau_tracer);
             if (members.empty() || patches.sigma() != 0 || !lines.abilities.has(Ability::LENDS_TRIANGLES)) {
                 tracer.reset();
@@ -2291,9 +2293,36 @@ namespace bolt {
             std::vector<Real> best_j = log_j, best_s = log_s, best_loss;
             std::vector<int> best_at(static_cast<std::size_t>(component_count), 0);
             loss_pass(log_j, &best_loss);
+            // Two nearly equal losses can refer to quite different distributions. A
+            // change of winner then matters more than the rounding of the sweeps.
+            // Only test rows in such components, and retry just this balance if needed.
+            const bool can_batch = synth && counts.balance_sweeps > formula_constants::LOSS_LOOK;
+            const auto initial_sink = can_batch ? log_s : std::vector<Real>{};
+            bool batched = false, retry = false;
+            const auto ambiguous = [&](int c) {
+                Real measure = 0;
+                for (const int s : comp_members[c]) {
+                    measure += exact[s];
+                }
+                if (std::abs(candidate_loss[c] - best_loss[c]) > 8 * std::numeric_limits<Real>::epsilon() * measure) {
+                    return false;
+                }
+                for (const int s : comp_members[c]) {
+                    const Real r = log_row(best_j, best_s, s);
+                    for (int k = graph.start[s]; k < graph.start[s + 1]; ++k) {
+                        if (std::abs(std::exp(log_j[k] - log_r[s]) - std::exp(best_j[k] - r)) > 1e-5) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
             const auto keep = [&](int sweeps) {
                 loss_pass(log_j, &candidate_loss);
                 for (int c = 0; c < component_count; ++c) {
+                    if (batched && !retry && ambiguous(c)) {
+                        retry = true;
+                    }
                     if (candidate_loss[static_cast<std::size_t>(c)] < best_loss[static_cast<std::size_t>(c)]) {
                         best_loss[static_cast<std::size_t>(c)] = candidate_loss[static_cast<std::size_t>(c)];
                         best_at[static_cast<std::size_t>(c)] = sweeps;
@@ -2307,7 +2336,7 @@ namespace bolt {
                     }
                 }
             };
-            {
+            const auto balance = [&] {
                 std::vector<Real> u(static_cast<std::size_t>(nodes), 0.0);
                 const int limit = std::max(0, counts.balance_sweeps);
                 int sweeps = 0;
@@ -2322,10 +2351,11 @@ namespace bolt {
                 // reference path. Only advance complete stretches between checkpoints.
                 while (sweeps < limit && worst > BALANCE_TOLERANCE) {
                     int advanced = 0;
-                    if (synth && limit > formula_constants::LOSS_LOOK && sweeps >= BALANCE_FIRST_CHECK &&
+                    if (can_batch && !retry && sweeps >= BALANCE_FIRST_CHECK &&
                         (sweeps & (sweeps - 1)) == 0 && sweeps <= limit / 2 &&
                         synth->sweep(graph.start, graph.to, active, log_e, log_r, log_j, log_s, sweeps)) {
                         advanced = sweeps;
+                        batched = true;
                     }
                     Span moves;
                     if (!advanced) {
@@ -2370,6 +2400,9 @@ namespace bolt {
                     }
                     if (sweeps >= BALANCE_FIRST_CHECK && (sweeps & (sweeps - 1)) == 0) {
                         keep(sweeps);
+                        if (batched && retry) {
+                            return;
+                        }
                         kept_last = true;
                         if (!(worst < tau.balance_residual_before)) {
                             tau.balance_stop = 3;  // not decreasing: the candidates stand
@@ -2397,6 +2430,16 @@ namespace bolt {
                 }
                 tau.balance_sweeps = sweeps;
                 tau.balance_residual = worst;
+            };
+            balance();
+            if (retry) {
+                batched = false;
+                log_j = best_j = log_j0;
+                log_s = best_s = initial_sink;
+                rows_pass(log_j, log_s);
+                loss_pass(log_j, &best_loss);
+                std::fill(best_at.begin(), best_at.end(), 0);
+                balance();
             }
             // THE HAND-OUT from the kept candidates.
             {
