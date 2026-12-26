@@ -1,0 +1,82 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Share Flight's barycentrics, texture filters, opacity law, tangent frame and
+// shading normals. Only the camera prefix of its push constants is live here.
+#include "flight_common.glsl"
+
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 32) uniform sampler2D depth_image;
+layout(std430, binding = 33) readonly buffer Frame {
+    GpuCamera previous;
+    vec2 jitter, previous_jitter;
+    uint has_motion;
+};
+layout(std430, binding = 34) readonly buffer Radiance { float rgb[]; };
+layout(std430, binding = 35) readonly buffer ActorMotion { vec2 external_motion[]; };
+layout(std430, binding = 36) writeonly buffer Albedo { vec4 albedo_rough[]; };
+layout(std430, binding = 37) writeonly buffer Geometry { uvec4 normal_depth[]; };
+layout(std430, binding = 38) writeonly buffer Motion { vec2 motion[]; };
+layout(std430, binding = 39) writeonly buffer Signal { vec4 irradiance[]; };
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(p, pc.cam.dims.xy))) return;
+    uint i = p.y * pc.cam.dims.x + p.x;
+    vec3 L = vec3(rgb[3*i], rgb[3*i+1], rgb[3*i+2]);
+    uvec4 v = imageLoad(vis_img, ivec2(p));
+    vec2 dims = vec2(pc.cam.dims.xy);
+    vec3 ray = bolt_camera_ray_dir(pc.cam, p.x, p.y, 0.5 + jitter.x, 0.5 + jitter.y);
+
+    // Misses reproject a direction at infinity. A negative roughness and
+    // invalid surface key keep every bypass pixel out of both filter domains.
+    bool bypass = true;
+    vec3 base = vec3(1.0), n = -ray;
+    float z = pc.cam.up_zfar.w, slope = 0.0, roughness = 0.0;
+    uint key = BOLT_INVALID_ID;
+    vec4 old = bolt_project_pinhole(previous, previous.eye_tanx.xyz + ray);
+    vec2 now_ndc = 2.0 * (vec2(p) + 0.5 + jitter) / dims - 1.0;
+    if (v.y < info.counts0.x && texelFetch(depth_image, ivec2(p), 0).r < 1.0) {
+        GpuTriangleMeta t = tris[v.y];
+        GpuMaterial m = mats[t.ids0.x];
+        vec2 uvw = uintBitsToFloat(v.zw);
+        vec3 b = vec3(1.0 - uvw.x - uvw.y, uvw);
+        vec2 uv = tri_uv_at(t, b);
+        vec3 world = b.x*t.p0_u0.xyz + b.y*t.p1_v0.xyz + b.z*t.p2_u1.xyz;
+        vec4 now = bolt_project_pinhole(pc.cam, world);
+        old = bolt_project_pinhole(previous, world);
+        // Barycentrics retain more depth precision than inverting D32 near infinity.
+        z = now.w;
+        now_ndc = now.xy / z;
+        bool back = dot(ray, t.geo_n_v1.xyz) > 0.0;
+        vec3 face = back ? -t.geo_n_v1.xyz : t.geo_n_v1.xyz;
+        n = tri_shading_normals(t, m, face, b, uv, -ray).diffuse;
+        base = tri_base_colour(t, m, uv);
+        roughness = m.emitted_roughness.w;
+        bool polished = (m.tex1.z & (MAT_FLAG_GLTF | MAT_FLAG_ROUGH_LAW)) != 0 &&
+                        roughness <= 0.10 && m.rho_metallic.w > 0.25;
+        // Raster visibility sees the front layer even where Flight looked
+        // through a cutout. Its depth and normal cannot guide that background.
+        bypass = (m.tex1.z & (MAT_FLAG_MIRROR | MAT_FLAG_SMOOTH_GLASS | MAT_FLAG_EMISSIVE)) != 0 ||
+                 polished || tri_coverage(m, uv) < 1.0 || (back && (t.ids0.z & TRI_FLAG_TWO_SIDED) == 0);
+
+        // Exact material + mesh pair, falling back to a distinct triangle key
+        // for scenes outside the packed range. Reserve all ones for bypass.
+        uint mesh = uint(t.ids1.x) + 1u, mat = uint(t.ids0.x);
+        key = mesh < 32768u && mat < 65536u ? (mesh << 16) | mat : (0x80000000u | v.y);
+
+        // For z = constant / dot(face, unnormalized_ray), |grad z| grows
+        // at grazing incidence. Use the geometric plane, not the normal map.
+        vec2 d = vec2(dot(face, pc.cam.right_znear.xyz), dot(face, pc.cam.up_zfar.xyz));
+        d *= 2.0 * vec2(pc.cam.eye_tanx.w, pc.cam.forward_tany.w) / dims;
+        slope = min(0.05, length(d) * dot(ray, pc.cam.forward_tany.xyz) / max(-dot(face, ray), 1e-6));
+    }
+    vec2 delta = old.w > 0.0 ? (old.xy / old.w - now_ndc) * (0.5 * dims) + jitter - previous_jitter : -dims;
+    motion[i] = has_motion != 0u ? external_motion[i] : delta;
+    albedo_rough[i] = vec4(base, bypass ? -1.0 : roughness);
+    normal_depth[i] = uvec4(packHalf2x16(n.xy), packHalf2x16(vec2(n.z, slope)),
+                            floatBitsToUint(z), bypass ? BOLT_INVALID_ID : key);
+    irradiance[i] = vec4(bypass ? L : L / max(base, vec3(0.03)), old.w);
+}
