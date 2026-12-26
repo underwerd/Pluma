@@ -1,0 +1,317 @@
+// Inspect the exact uploaded sparse operator streams and time the production GPU solver.
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "bolt/backend/assembly/assemble.hpp"
+#include "bolt/backend/carry/rays_from_field.hpp"
+#include "bolt/backend/channels/channels.hpp"
+#include "bolt/backend/empty/table.hpp"
+#include "bolt/backend/lamp/kept_relation.hpp"
+#include "bolt/backend/lamp/lamp_side.hpp"
+#include "bolt/core/numerics.hpp"
+#include "bolt/frontend/triangles/scene_unified.hpp"
+#include "bolt/scene/named_scenes.hpp"
+#include "bolt/scene/scenes.hpp"
+#include "bolt/unified/declaration.hpp"
+#include "bolt/vulkan/operators_gpu.hpp"
+
+namespace {
+    using namespace bolt;
+    using namespace bolt::vk;
+    using U = uint32_t;
+    using Count = uint64_t;
+    using Row = GpuBucketRecord;
+    constexpr auto storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+
+    void require(bool ok, const char* what) {
+        if (!ok)
+            throw std::runtime_error(what);
+    }
+
+    struct Upload {
+        const VkContext& ctx;
+        GpuCellAssetTable f;
+        GpuTransportLinks t;
+        explicit Upload(const VkContext& c) : ctx(c) {}
+        Upload(const Upload&) = delete;
+        ~Upload() {
+            destroy_cell_assets(ctx, f);
+            destroy_transport_links(ctx, t);
+        }
+    };
+
+    struct Buffer {
+        const VkContext& ctx;
+        GpuBuffer b;
+        Buffer(const VkContext& c, GpuBuffer buf) : ctx(c), b(buf) {}
+        Buffer(const Buffer&) = delete;
+        ~Buffer() { ctx.destroy_buffer(b); }
+    };
+
+    struct Push {
+        U count;
+    };
+
+    void barrier(VkCommandBuffer cmd) {
+        VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0,
+                             nullptr, 0, nullptr);
+    }
+
+    struct Kernel {
+        const VkContext& ctx;
+        ComputePipeline pipeline;
+        Kernel(const VkContext& c, U mode) : ctx(c) {
+            std::vector<VkDescriptorSetLayoutBinding> bindings;
+            for (U i = 0; i < 4; i++)
+                bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+            const VkSpecializationMapEntry entry{0, 0, sizeof(mode)};
+            const VkSpecializationInfo spec{1, &entry, sizeof(mode), &mode};
+            pipeline = ctx.create_compute_pipeline(ctx.shader_path("bench_solve_oracle.comp.spv"), bindings,
+                                                   sizeof(Push), &spec);
+        }
+        Kernel(const Kernel&) = delete;
+        ~Kernel() { ctx.destroy_compute_pipeline(pipeline); }
+        void bind(std::initializer_list<GpuBuffer> buffers) const {
+            U i = 0;
+            for (const auto& buf : buffers) {
+                const VkDescriptorBufferInfo info{buf.handle, 0, buf.size};
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w.dstSet = pipeline.desc_set;
+                w.dstBinding = i++;
+                w.descriptorCount = 1;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                w.pBufferInfo = &info;
+                vkUpdateDescriptorSets(ctx.device(), 1, &w, 0, nullptr);
+            }
+            require(i == 4, "missing probe binding");
+        }
+        void dispatch(VkCommandBuffer cmd, const Push& push, U groups) const {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &pipeline.desc_set, 0,
+                                    nullptr);
+            vkCmdPushConstants(cmd, pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
+            vkCmdDispatch(cmd, groups, 1, 1);
+        }
+        template <class T> std::vector<T> read(const GpuBuffer& src, Count count) const {
+            static_assert(sizeof(T) % 4 == 0);
+            if (!count)
+                return {};
+            const Count bytes = count * sizeof(T);
+            require(bytes <= src.size, "read outside production buffer");
+            Buffer stage(ctx,
+                         ctx.create_buffer(bytes, storage,
+                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+            bind({src, stage.b, src, stage.b});
+            ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                barrier(cmd);
+                const U words = U(bytes / 4);
+                dispatch(cmd, {words}, std::min(16384u, (words + 255) / 256));
+            });
+            std::vector<T> out(count);
+            std::memcpy(out.data(), stage.b.mapped, bytes);
+            return out;
+        }
+    };
+
+    // Match vk_arch_profile's CPU-built geometric H, formula lattice and lamp options.
+    LampSide assemble_problem(const std::string& name, int n, int k, Upload& single, Upload& half) {
+        auto scene = std::make_shared<const Scene>(load_scene(name, 1920, 1080));
+        const int events = walk_cut(largest_albedo(*scene));
+        KindChoice kind;
+        kind.lattice.l_p = kind.lattice.l_d = 1;
+        kind.lattice.l_u = k;
+        kind.lattice.order = 0;
+        kind.lattice.direction_tent = true;
+        auto cells = unified_scene(scene, n, k, {}, kind).cells;
+        auto assembly = assemble(cells, 8, 8, EMPTY_TABLE_C_DEFAULT);
+        std::vector<const UnifiedCell*> refs;
+        for (const auto& cell : cells)
+            refs.push_back(&cell);
+        Carrier carrier(refs);
+        Channels channels(carrier, assembly);
+        FieldBuildCounts build;
+        build.l_p = build.l_d = 1;
+        build.max_events = events;
+        build.stream = 11;
+        build.share = ShareSetting::NEEDED;
+        build.hand_on = HandOn::NONE;
+        auto ops = prepare_operators(cells, assembly, build, StorageMode{}, &carrier, &channels);
+        std::vector<char> chosen(cells.size());
+        for (size_t i = 0; i < cells.size(); ++i) {
+            auto& c = cells[i];
+            const bool region = c.geometry.has_region();
+            const bool field = c.declaration.gives == Gives::FIELD_ONLY;
+            if (region && (field || !c.rays.present()))
+                c.rays = rays_from_field(c, assembly.cell_entries[i]);
+            chosen[i] = region && !field && c.rays.present();
+        }
+        LampCounts lamp;
+        lamp.lines_a_entry = declared_lines_a_entry(carrier, assembly, ops.built);
+        lamp.direction_side = 16;
+        lamp.max_events = events;
+        lamp.max_steps = 4 * events;
+        lamp.sequence_length = 4;
+        lamp.field_sources = SOURCES_AS_DECLARED;
+        lamp.pencil_first = PencilFirst::OFF;
+        lamp.stream = 11;
+        lamp.share = ShareSetting::NEEDED;
+        lamp.event_share = 0;
+        lamp.event_depth = 1;
+        auto side = lamp_side(carrier, assembly, lamp, {}, &channels, &ops.spread, &ops.fine);
+        KeptCounts kept;
+        kept.l_p = kept.l_d = 1;
+        kept.max_events = events;
+        kept.max_steps = 64 * std::max(1, events);
+        kept.stream = 2011;
+        kept.share = ShareSetting::NEEDED;
+        const auto relation = exit_relation(carrier, assembly, ops, chosen, kept, nullptr, &channels);
+        const auto transport = make_transport(assembly, ops.mode);
+        for (Upload* u : {&single, &half}) {
+            u->f = upload_cell_assets(u->ctx, ops, assembly, &relation, u == &half);
+            u->t = upload_transport_links(u->ctx, transport, assembly, &relation, u == &half);
+        }
+        return side;
+    }
+
+    struct Layout {
+        RowBuckets buckets;
+        GpuBuffer info, ptr, col, weight;
+    };
+
+    Layout layout(const Upload& u, char id) {
+        const auto& f = u.f;
+        const auto& t = u.t;
+        if (id == 'H')
+            return {t.h_buckets, t.h_bucket_info, t.h_row_ptr, t.h_col_idx, t.h_vals};
+        if (id == 'F')
+            return {f.buckets, f.bucket_info, f.row_ptr, f.col_idx, f.fp16_weights ? f.val_rgb_f16 : f.val_rgb};
+        return {t.g_buckets, t.g_bucket_info, t.g_row_ptr, t.g_col_idx, t.fp16_weights ? t.g_val_rgb_f16 : t.g_val_rgb};
+    }
+
+    struct Matrix {
+        char id;
+        RowBuckets buckets;
+        std::vector<Row> rows;
+        std::vector<U> col;
+        std::vector<float> weights;
+        U width() const { return id == 'H' ? 1 : 4; }
+        Count nnz() const { return col.size(); }
+        Count weight_bytes(bool half) const { return half ? 4 * ((nnz() * width() + 1) / 2) : 4 * nnz() * width(); }
+    };
+
+    Matrix inspect(const Kernel& reader, const Upload& single, const Upload& half, char id) {
+        auto a = layout(single, id), b = layout(half, id);
+        const auto& rb = a.buckets;
+        const auto count = rb.non_empty_rows;
+        require(b.buckets.total_nnz == rb.total_nnz && b.buckets.non_empty_rows == count, "precision layout mismatch");
+        Matrix m{id, rb, reader.read<Row>(a.info, count), reader.read<U>(a.col, rb.total_nnz)};
+        const auto ptr = reader.read<U>(a.ptr, rb.total_rows + 1);
+        const auto rows16 = reader.read<Row>(b.info, count);
+        require((!count || std::memcmp(m.rows.data(), rows16.data(), 16ull * count) == 0) &&
+                    m.col == reader.read<U>(b.col, m.nnz()) && ptr == reader.read<U>(b.ptr, ptr.size()),
+                "different CSR uploads");
+        const auto targets = id == 'F' ? reader.read<U>(single.f.row_target, rb.total_rows) : std::vector<U>{};
+        require(ptr.front() == 0 && ptr.back() == m.nnz() && std::is_sorted(ptr.begin(), ptr.end()),
+                "invalid CSR offsets");
+        std::vector<bool> seen(single.f.unknown_count);
+        Count covered = 0, wide = 0, unsorted = 0;
+        for (const Row& r : m.rows) {
+            require(r.begin < r.end && r.end <= m.nnz() && r.target < seen.size() && !seen[r.target],
+                    "invalid bucket record");
+            seen[r.target] = true;
+            const U row = id == 'F' ? U(std::lower_bound(ptr.begin(), ptr.end(), r.begin) - ptr.begin()) : r.target;
+            require(row < rb.total_rows && ptr[row] == r.begin && ptr[row + 1] == r.end &&
+                        (id != 'F' || targets[row] == r.target),
+                    "CSR and buckets disagree");
+            covered += r.end - r.begin;
+            const auto start = m.col.begin() + r.begin, end = m.col.begin() + r.end;
+            const auto [lo, hi] = std::minmax_element(start, end);
+            require(*hi < seen.size(), "unmapped column");
+            wide += (*hi - *lo > 65535);
+            unsorted += !std::is_sorted(start, end);
+        }
+        require(covered == m.nnz(), "missing nonzeros");
+        m.weights = reader.read<float>(a.weight, m.nnz() * m.width());
+        for (float v : m.weights)
+            require(std::isfinite(v) && v >= 0, "invalid optical coefficient");
+        for (U v : reader.read<U>(b.weight, m.weight_bytes(true) / 4))
+            require((v & 0x7c00) != 0x7c00 && (v & 0x7c000000) != 0x7c000000, "nonfinite half");
+        std::cout << "matrix " << id << " rows=" << rb.total_rows << " active=" << count << " nnz=" << m.nnz()
+                  << " b1=" << rb.b1_count << " b8=" << rb.b8_count << " b32=" << rb.b32_count << " wide=" << wide
+                  << " unsorted=" << unsorted << " ptr=" << ptr.size() * 4 << '\n';
+        return m;
+    }
+
+    void audit(const VkContext& ctx, const std::string& name, int n, int k) {
+        std::cout << "scene " << name << " n=" << n << " K=" << k << std::endl;
+        Upload single(ctx), half(ctx);
+        auto lamp = assemble_problem(name, n, k, single, half);
+        Kernel reader(ctx, 0);
+        std::array<Matrix, 3> matrices;
+        for (U i = 0; i < 3; ++i)
+            matrices[i] = inspect(reader, single, half, "HFG"[i]);
+        const U size = single.f.unknown_count;
+        const auto flags = reader.read<U>(single.t.is_in_entry, size);
+        require(flags == reader.read<U>(half.t.is_in_entry, size), "IN flag mismatch");
+        const auto in = std::count(flags.begin(), flags.end(), 1u);
+        std::cout << "shape N=" << size << " entries=" << single.t.entry_count << " IN=" << in
+                  << " cells=" << single.f.cell_count << std::endl;
+    }
+}  // namespace
+
+int main(int argc, char** argv) try {
+    int n = 8, k = 4;
+    bool validate = false;
+    std::vector<std::string> scenes;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--sync-validation")
+            validate = true;
+        else if (arg == "--device" || arg == "--n" || arg == "--K") {
+            require(++i < argc, "missing integer");
+            const int v = std::stoi(argv[i]);
+            if (arg == "--n")
+                n = v;
+            else if (arg == "--K")
+                k = v;
+            else
+                require(v == 1, "this audit requires --device 1");
+        } else if (!arg.starts_with('-'))
+            scenes.push_back(arg);
+        else
+            throw std::invalid_argument("unknown option " + arg);
+    }
+    require(n > 0 && k > 0, "invalid lattice");
+    if (scenes.empty())
+        scenes = {"enclosure", "blog_spheres", "workshop", "three_rooms", "two_lamps", "reading_room", "arcade"};
+    if (validate) {
+        setenv("VK_LAYER_VALIDATE_SYNC", "1", 1);
+        setenv("VK_LAYER_ENABLES", "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT", 1);
+    }
+    VkContext ctx({1, validate});
+    const auto& f = ctx.features();
+    std::cout << std::setprecision(10) << "device 1 " << f.device_name << " " << f.driver_info
+              << " warp=" << f.subgroup_size << " ns=" << f.timestamp_period_ns << " sync=" << validate << std::endl;
+    require(f.subgroup_size == 32 && f.device_name.find("RTX 3090") != std::string::npos,
+            "expected a 3090 with subgroup size 32");
+    for (const auto& name : scenes)
+        audit(ctx, name, n, k);
+    return 0;
+} catch (const std::exception& ex) {
+    std::cerr << "Audit failed: " << ex.what() << std::endl;
+    return 1;
+}
