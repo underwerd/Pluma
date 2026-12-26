@@ -233,6 +233,141 @@ namespace bolt::vk {
             }
         };
 
+        struct LiveFlight {
+            Resources owned;
+            GpuScene scene;
+            GpuFlightField field;
+            ComputePipeline pipe;
+            uint32_t cells, lights, tiles, tri_tiles, lamp_tiles;
+
+            LiveFlight(const VkContext& ctx, const AssembledScene& a, const GpuScene& g, const GpuFlightField& f,
+                       const FlightLightGroups& mapping, GpuBuffer incident, GpuBuffer scales, uint32_t count)
+                : owned(ctx), field(f), cells(g.info.cell_count), lights(count) {
+                if (!cells || g.host_cell_tri_offset.size() != cells + 1 ||
+                    f.cell_ranges.size < cells * sizeof(GpuCellFieldRange) ||
+                    a.numbering.unknown_count != int(incident.size / 16))
+                    throw std::invalid_argument("incompatible Flight input tables");
+
+                // The interface numbering survives a snapshot, even when in_global is absent.
+                std::vector<uint32_t> reverse(a.faces.cell_K.size(), UINT32_MAX);
+                for (uint32_t c = 0; c < a.face_cell_of.size(); ++c)
+                    if (a.face_cell_of[c] >= 0)
+                        reverse.at(a.face_cell_of[c]) = c;
+                std::vector<std::vector<uint32_t>> entries(cells);
+                for (size_t p = 0; p < a.faces.pieces.size(); ++p) {
+                    const auto face = a.faces.pieces[p].cell;
+                    const auto c = reverse.at(face);
+                    const int first = a.faces.piece_entry_start.at(p);
+                    const int end = first + a.faces.squares_of(face);
+                    if (first < 0 || end > a.numbering.entry_count)
+                        throw std::invalid_argument("invalid incident entry range");
+                    for (int i = first; i < end; ++i)
+                        entries.at(c).push_back(i);
+                }
+                std::vector<uint32_t> ids, ptr{0};
+                std::vector<std::array<uint32_t, 2>> spans;
+                std::vector<std::array<uint32_t, 4>> triangles;
+                for (uint32_t c = 0; c < cells; ++c) {
+                    uint32_t start = ids.size();
+                    ids.insert(ids.end(), entries[c].begin(), entries[c].end());
+                    for (uint32_t j = start; j < ids.size(); j += 1024)
+                        spans.push_back({j, std::min(j + 1024, uint32_t(ids.size()))});
+                    ptr.push_back(spans.size());
+                    const uint32_t end = g.host_cell_tri_offset[c + 1];
+                    if (end > g.info.triangle_count)
+                        throw std::invalid_argument("invalid triangle range");
+                    for (uint32_t j = g.host_cell_tri_offset[c]; j < end; j += width)
+                        triangles.push_back({c, std::min(width, end - j), j, 0});
+                }
+                tiles = spans.size();
+                tri_tiles = triangles.size();
+                const auto& info = g.info;
+                std::vector<uint32_t> assignments{mapping.environment};
+                auto append = [&](const std::vector<uint32_t>& v, uint32_t size) {
+                    if (v.empty())
+                        assignments.insert(assignments.end(), size, 0);
+                    else if (v.size() == size)
+                        assignments.insert(assignments.end(), v.begin(), v.end());
+                    else
+                        throw std::invalid_argument("invalid direct lamp mapping");
+                };
+                append(mapping.materials, info.material_count);
+                append(mapping.points, info.point_lamp_count);
+                append(mapping.spots, info.spot_lamp_count);
+                append(mapping.suns, info.directional_lamp_count);
+                if (*std::max_element(assignments.begin(), assignments.end()) >= count)
+                    throw std::invalid_argument("lamp group outside scale table");
+                lamp_tiles = std::min(65535u, groups(std::max({1u, info.sky_width * info.sky_height,
+                                                               info.material_count, info.point_lamp_count,
+                                                               info.spot_lamp_count, info.directional_lamp_count})));
+
+                // Borrow the read-only Flight bindings. Allocate only mutable lighting tables.
+                scene.info = info;
+                scene.scene_tlas = g.scene_tlas;
+                scene.tri_meta = g.tri_meta;
+                scene.textures = g.textures;
+                scene.texels = g.texels;
+                scene.srgb_lut = g.srgb_lut;
+                scene.rough_tables = g.rough_tables;
+                scene.area_lights = g.area_lights;
+                scene.cell_tri_offset = g.cell_tri_offset;
+                scene.info_buf = owned.alloc(g.info_buf.size);
+                scene.materials = owned.alloc(g.materials.size);
+                scene.point_lamps = owned.alloc(g.point_lamps.size);
+                scene.spot_lamps = owned.alloc(g.spot_lamps.size);
+                scene.directional_lamps = owned.alloc(g.directional_lamps.size);
+                scene.sky_rgb = owned.alloc(g.sky_rgb.size);
+                field.patches = owned.alloc(f.patches.size);
+                field.tri_field_irradiance = owned.alloc(f.tri_field_irradiance.size);
+                field.calibrated_patches = {};
+                field.calibrated_count = 0;
+                pipe = owned.pipeline("hybrid_patch_update.comp.spv", 16,
+                                      {incident,
+                                       owned.upload(ids),
+                                       owned.upload(spans),
+                                       owned.upload(ptr),
+                                       owned.alloc(16ull * tiles),
+                                       owned.alloc(16ull * cells),
+                                       owned.alloc(16ull * cells),
+                                       f.cell_ranges,
+                                       f.patches,
+                                       f.tri_field_irradiance,
+                                       owned.upload(triangles),
+                                       field.patches,
+                                       field.tri_field_irradiance,
+                                       scales,
+                                       owned.upload(assignments),
+                                       g.info_buf,
+                                       g.materials,
+                                       g.point_lamps,
+                                       g.spot_lamps,
+                                       g.directional_lamps,
+                                       g.sky_rgb,
+                                       scene.info_buf,
+                                       scene.materials,
+                                       scene.point_lamps,
+                                       scene.spot_lamps,
+                                       scene.directional_lamps,
+                                       scene.sky_rgb});
+                ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                    barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    update(cmd, true, true);
+                    barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                });
+            }
+
+            void update(VkCommandBuffer cmd, bool changed, bool capture = false) const {
+                auto run = [&](uint32_t mode, uint32_t size) {
+                    dispatch(cmd, pipe, std::array<uint32_t, 4>{mode, cells, lights, capture}, size);
+                };
+                run(0, tiles);
+                run(1, cells);
+                run(2, cells + tri_tiles);
+                if (changed)
+                    run(3, lamp_tiles);
+            }
+        };
+
         struct VectorPush {
             Float4 gain;
             uint32_t n;
@@ -282,7 +417,14 @@ namespace bolt::vk {
         Apply f[2], g[2], h[2], rhs_f, rhs_g;
         std::vector<Float4> previous;
         uint32_t parity = 0, slot = 0;
+        std::unique_ptr<LiveFlight> flight;
         std::array<Submission, 3> frames;
+
+        const LiveFlight& view() const {
+            if (!flight)
+                throw std::logic_error("Flight is not attached");
+            return *flight;
+        }
 
         Impl(const GpuU8OperatorAssets::Impl& a, uint32_t count, const std::vector<DynamicSource>& sources)
             : owned(a.owned.ctx), n(a.n),
@@ -356,6 +498,11 @@ namespace bolt::vk {
             }
             run(VectorPush::Publish);
             frame.timer.end(cmd, solve);
+            if (flight) {
+                const auto update = frame.timer.begin(cmd, "patch_update", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+                flight->update(cmd, changed);
+                frame.timer.end(cmd, update);
+            }
             barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
             frame.submit();
             parity = p;
@@ -378,6 +525,26 @@ namespace bolt::vk {
     void AmortizedSolverGpu::step_frame(uint32_t rounds, const DynamicLightScale& s, bool restart) {
         impl_->step(rounds, s, restart);
     }
+    void AmortizedSolverGpu::attach_flight(const AssembledScene& a, const GpuScene& scene, const GpuFlightField& field,
+                                           const FlightLightGroups& mapping) {
+        if (impl_->flight || impl_->previous.empty() ||
+            !std::all_of(impl_->previous.begin(), impl_->previous.end(), [](Float4 v) {
+                return v == Float4{1, 1, 1, 0};
+            }))
+            throw std::logic_error("attach Flight once after a unit-gain solve");
+        impl_->flight = std::make_unique<LiveFlight>(impl_->owned.ctx, a, scene, field, mapping, impl_->incident,
+                                                     impl_->scales, impl_->group_count);
+    }
+    const GpuScene& AmortizedSolverGpu::flight_scene() const {
+        return impl_->view().scene;
+    }
+    const GpuFlightField& AmortizedSolverGpu::flight_field() const {
+        return impl_->view().field;
+    }
+    uint64_t AmortizedSolverGpu::flight_extra_bytes() const {
+        return impl_->view().owned.bytes();
+    }
+
     FrameGpuTimes AmortizedSolverGpu::last_timing() const {
         if (impl_->previous.empty())
             throw std::logic_error("no hybrid submission");

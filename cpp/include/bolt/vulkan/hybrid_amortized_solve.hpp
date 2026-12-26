@@ -1,6 +1,6 @@
 #pragma once
 
-#include "bolt/vulkan/operators_gpu.hpp"
+#include "bolt/vulkan/read_gpu.hpp"
 
 namespace bolt::vk {
 
@@ -36,6 +36,13 @@ namespace bolt::vk {
         bool rescale_uniform = true;
     };
 
+    // Empty arrays assign all direct emitters of that type to group zero.
+    // Assign area lights by their emissive material, keeping the original sampling CDF.
+    struct FlightLightGroups {
+        uint32_t environment = 0;
+        std::vector<uint32_t> materials, points, spots, suns;
+    };
+
     struct FrameGpuTimes {
         double solve_step_gpu_ms = 0;
         double patch_update_gpu_ms = 0;
@@ -57,6 +64,16 @@ namespace bolt::vk {
         // Stable vec4 buffers for same-queue consumers. IN slots in u are zero.
         const GpuBuffer& u() const;
         const GpuBuffer& in_field() const;
+
+        // Once, after a converged unit-gain step, capture the per-cell incident reference
+        // on device. Later steps update direct emitters, patches, slopes and triangle
+        // fallbacks before returning control of the queue to Flight. Both input GPU
+        // objects must outlive this solver. The two returned views are borrowed.
+        void attach_flight(const AssembledScene&, const GpuScene&, const GpuFlightField&,
+                           const FlightLightGroups& = {});
+        const GpuScene& flight_scene() const;
+        const GpuFlightField& flight_field() const;
+        uint64_t flight_extra_bytes() const;
 
         // Optional blocking diagnostic for the last submitted frame.
         FrameGpuTimes last_timing() const;
