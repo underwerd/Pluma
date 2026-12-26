@@ -535,7 +535,7 @@ int main(int argc, char** argv) try {
     if (names.empty()) {
         names = {"enclosure", "blog_spheres", "workshop"};
     }
-    require(config.device_index == 0 && (opts.operators || opts.gaze), "expected device 0 and a selected check");
+    require(config.device_index >= 0 && (opts.operators || opts.gaze), "expected valid --device and a selected check");
     const VkContext ctx(config);
     std::printf("vk_operator_synth_check device=%d %s threads=%d validation=%d audit=%d\n", config.device_index,
                 ctx.features().device_name.c_str(), omp_get_max_threads(), config.enable_validation, opts.audit);

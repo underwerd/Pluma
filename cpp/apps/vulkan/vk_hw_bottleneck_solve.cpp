@@ -1193,7 +1193,7 @@ namespace {
 }  // namespace
 
 int main(int argc, char** argv) try {
-    int n = 8, k = 4;
+    int device = 0, n = 8, k = 4;
     bool validate = false;
     std::vector<std::string> scenes;
     for (int i = 1; i < argc; ++i) {
@@ -1207,8 +1207,10 @@ int main(int argc, char** argv) try {
                 n = v;
             else if (arg == "--K")
                 k = v;
-            else
-                require(v == 1, "this audit requires --device 1");
+            else {
+                require(v >= 0, "invalid --device index");
+                device = v;
+            }
         } else if (!arg.starts_with('-'))
             scenes.push_back(arg);
         else
@@ -1221,12 +1223,11 @@ int main(int argc, char** argv) try {
         setenv("VK_LAYER_VALIDATE_SYNC", "1", 1);
         setenv("VK_LAYER_ENABLES", "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT", 1);
     }
-    VkContext ctx({1, validate});
+    VkContext ctx({device, validate});
     const auto& f = ctx.features();
-    std::cout << std::setprecision(10) << "device 1 " << f.device_name << " " << f.driver_info
+    std::cout << std::setprecision(10) << "device " << device << " " << f.device_name << " " << f.driver_info
               << " warp=" << f.subgroup_size << " ns=" << f.timestamp_period_ns << " sync=" << validate << std::endl;
-    require(f.subgroup_size == 32 && f.device_name.find("RTX 3090") != std::string::npos,
-            "expected a 3090 with subgroup size 32");
+    require(f.subgroup_size == 32, "expected subgroup size 32");
     for (const auto& name : scenes)
         audit(ctx, name, n, k);
     return 0;
