@@ -255,3 +255,61 @@ Measured by `vk_arch_profile --device 2 --n 8 --K 4 --width 1920 --height 1080 -
 - **Backend Layering**: `python3 tools/backend_includes.py` — **0 violations** (`368 files ... reaching frontend/, scene/, material/ or pathtracer/: 0`).
 - **Genuine Khronos + Sync Validation**: Confirmed active via `VK_LOADER_DEBUG=layer` (`libVkLayer_khronos_validation.so`) and deliberate WAW negative-control probe (`[SYNC-HAZARD-WRITE-AFTER-WRITE]`); **0 validation errors / 0 sync hazards / 0 leaks** across `vk_solve_check`, `vk_read_scene` (`enclosure`, `workshop`), `vk_render_gaze --validation` (`enclosure` 2 views, `workshop`), and `vk_arch_profile --validate --sync-validation` (`enclosure`, `workshop`).
 - **Remaining CPU Bottleneck for Future Phase 4**: Inside Option 2 `vk_render_gaze`, initial per-cell operator construction (`prepare_operators` / `measure`) and `World` bookkeeping remain on CPU (`4.7 s` on `enclosure`, `15.6 s` on `workshop` View 0; `5.3 s` View 1 with 100% asset reuse). Offloading cell-operator ray measurement onto GPU `Scene-TLAS` + keeping `TransportBuilderGpu` CSR directly device-resident for `SolverGpu` will close the final CPU-to-GPU gap.
+
+---
+
+## 8. Phase 4 (Route A): Full-GPU Pipeline Closure & GPU Flight Caustics
+
+Phase 4 closes the remaining CPU-to-GPU data-transfer and optics gaps across four parallel tracks (`P4-W1`–`P4-W4`) integrated onto `feat/vulkan`, maintaining **100% SpectraSim-RT / SpectraSim-GF compliance** (GLSL 460 + `glslc --target-env=vulkan1.3 -O` + `spirv-val`, classic `VkRenderPass`, compute `VK_KHR_ray_query`, `0` `backend_includes.py` violations across 368 files / 8,535 includes, and `0` genuine `VK_LAYER_KHRONOS_validation` + Synchronization Validation errors across all 11 Vulkan executables and 25 SPIR-V shaders).
+
+### 8.1 Track Technical Summary & Interfaces
+
+1. **Zero-Copy Device-Resident `TransportBuilderGpu -> SolverGpu` Handoff (`P4-W2`, `3902cd17`, `c8535e5e`)**:
+   - **Files**: `cpp/shaders/vulkan/transport_pack_solver.comp`, `cpp/include/bolt/vulkan/transport_gpu.hpp`, `cpp/src/vulkan/transport_gpu.cpp`, `cpp/apps/vulkan/vk_read_scene.cpp`, `cpp/src/vulkan/p3_w4_arch.cmake`.
+   - **Design**: `TransportBuilderGpu::build_solver_links()` and `repack_solver_links()` pack GPU-traced `H` CSR directly on device into `SolverGpu`'s 1/8/32-lane FP32/FP16 bucketed link layout. Only a **32-byte summary header** crosses PCIe to host, completely removing the `84–2,346 ms` CSR download + CPU sort + re-upload round-trip.
+   - **Metrics (RTX 3090)**:
+     - Steady-state pack (`9`-iter median, `--device 1`): `0.022–0.059 ms` GPU / `0.179–0.306 ms` host (`workshop`: **`0.056 ms` GPU / `0.291 ms` host vs `2,346 ms` round-trip = `8,061×` faster**).
+     - Exact **`0.0` relative L2 parity** (`u_rel_L2 = 0.0`, `xu_rel_L2 = 0.0`, `in_rel_L2 = 0.0`, `buckets = match`) vs download+reupload reference across all 6 fp32/fp16 configs; `u_rel_L2` vs CPU `H` = `0.69%–0.88%`.
+
+2. **GPU `Scene-TLAS` `formula_tau` Cell-Operator Ray-Tracing Accelerator (`P4-W1`, `d9322364`)**:
+   - **Files**: `cpp/include/bolt/vulkan/operator_build_gpu.hpp`, `cpp/src/vulkan/operator_build_gpu.cpp`, `cpp/shaders/vulkan/cell_tau_build.comp`, `cpp/apps/vulkan/vk_operator_build_check.cpp`, `cpp/src/frontend/formula/formula_tau.{hpp,cpp}`, `cpp/src/vulkan/p4_w1_opbuild.cmake`.
+   - **Design**: Registers `ScopedFormulaTauGpu` into `frontend/formula/formula_tau.cpp` (accelerating both Option 1 `prepare_operators()` and Option 2 `gaze::measure()`). Uses IEEE-754 exact reciprocal + Möller-Trumbore intersection + stackless local BVH closed-edge recovery (`cell_tau_build.comp`) with deterministic CPU fallback for rare overflow rays.
+   - **Metrics & Profiling Discovery**:
+     - Audited **3,691,608 rays / 5,459,414 hits** across `enclosure`, `blog_spheres`, and `workshop` (`7.51M` entries): **exact `0.0` relative error** (`block_rel_L2 = 0`, `F*x_rel_L2 = 0`, `solve_gpu u_rel_L2 = 0`, `gaze event_rel_L2 = 0`).
+     - End-to-end speedup: `1.04×–1.45×` (`prepare_operators`), `1.02×–1.29×` (`gaze::measure`).
+     - **CPU Stack-Sampling Finding (`workshop`)**: `all_hits` ray traversal is only **4.38%** of `compute_tau`, whereas **material BRDF response sampling accounts for 29.54%** and segment pairing/accumulation dominates the remainder — pinpointing the exact Phase 5 GPU operator synthesis target.
+
+3. **Live GPU Integration inside Option 2 `gaze::solve_from()` (`P4-W3`, `9a1d5cad`)**:
+   - **Files**: `cpp/include/bolt/backend/gaze/{demand.hpp,types.hpp}`, `cpp/src/backend/gaze/demand/find_region.cpp`, `cpp/src/backend/gaze/drive/drive.cpp`, `cpp/include/bolt/vulkan/gaze_gpu.hpp`, `cpp/src/vulkan/gaze_gpu.cpp`, `cpp/apps/vulkan/vk_render_gaze.cpp`.
+   - **Design**: Introduces 30 lines of 100%-pure-backend optional `gaze::Hooks` (`look_out`, `drive`) with `0` layering violations (`backend_includes.py = 0`). Wires `GazeLookGpu` (Region-TLAS batched visibility + cross-view unchanged-row cache) and persistent active-cell `SolverGpu` directly into live `gaze::solve_from()`.
+   - **Metrics**:
+     - **100% identical** active cell IDs, faces, and entries across all 6 tested views (`enclosure`, `blog_spheres`, `workshop` View 0 & View 1); **`103.96–113.06 dB` sRGB PSNR** (`rel_mean = 0.00078%–0.00260%`, `CellLight` error `0.002%–0.0068%`).
+     - `workshop` View 1: `region` `8,148 -> 2,282 ms` (**`3.57×`**, reusing `59,803 / 67,295` rows + `0.302 ms` Region-TLAS dispatch), `light` `768 -> 396 ms` (**`1.94×`**), combined `region+light` **`3.33×`**, total `solve_from` **`2.00×`** (`blog_spheres` View 1: **`1.97×`**); `22/22` backend/gaze CTest PASS.
+
+4. **GPU Flight Turned-Light & `Unfound` Caustics Integration (`P4-W4`, `b448e047`)**:
+   - **Files**: `cpp/include/bolt/vulkan/caustics_gpu.hpp`, `cpp/src/vulkan/caustics_gpu.cpp`, `cpp/shaders/vulkan/caustics_eval.glsl`, `cpp/shaders/vulkan/flight_common.glsl`, `cpp/include/bolt/vulkan/read_gpu.hpp`, `cpp/src/vulkan/read_gpu.cpp`, `cpp/apps/vulkan/vk_caustic_check.cpp`, `cpp/src/vulkan/p4_w4_caustics.cmake`.
+   - **Design & Scientific Finding**: `blog_spheres` uses 2 area-emitter triangles and `0` `Unfound` places, so recovering its glass-sphere floor caustic required **area-emitter `turned_light` projection**; `workshop` combines 14 area emitters + 1 spotlight + `19,603` `Unfound` places + `roughness=0.05` (`alpha=0.0025`) chrome spanners. Both channels + optional diffuse complement calibration (`C`) are integrated into GPU Flight behind specialization constant `CAUSTIC_MODE = 0 / 1 / 2` (`0` overhead `+0.001 ms` when absent).
+   - **Metrics (1920×1080, RTX 3090, `51`-iter median)**:
+     - **`blog_spheres`** vs `512`-spp unbiased `vk_pathtrace`: mean radiance bias **`8.65% -> 1.78%`** (vs CPU Flight: **`6.75% -> 0.27%`**), **sRGB PSNR `33.92 -> 36.93 dB` (`+3.01 dB`, surpassing 128-spp PT's `34.77 dB` by `+2.16 dB`!)**, floor caustic ROI MAE **`-53%`** (`0.01443 -> 0.00677`), Flight runtime **`3.017 ms` (`331 FPS`, `+0.271 ms` overhead)**.
+     - **`workshop`** vs `512`-spp unbiased `vk_pathtrace`: full-image mean bias **`3.44% -> 2.56%`** (vs CPU Flight: `2.79% -> 1.90%`), Flight runtime **`5.543 ms` (`180 FPS`, `+0.401 ms` overhead)**. Crucially, in the ceiling ROI above the three `roughness=0.05` (`alpha=0.0025`) chrome spanners (`x=[650,1080], y=[0,180]`), `512`-spp PT (`6,192 ms`) suffers extreme `max = 144.75` HDR firefly noise (mean `0.0893`) trying to sample `spot -> chrome -> ceiling`, whereas GPU Caustics ON recovers **64%** of the missing ceiling caustic flux (`0.0736 -> 0.0836`) with **zero fireflies (`max = 0.7538`)** and crisp physically converged spanner caustics in **`5.54 ms` (`1,117×` faster than 512-spp PT)**.
+     - `24/24` bit-exact 3-queue wavefront vs unified parity (`max_abs = 0.000000e+00`).
+
+### 8.2 Integrated Main-Branch Verification (`feat/vulkan` @ `b448e047`)
+
+- **Build**: All **11 Vulkan executables** (`vk_probe`, `vk_scene_check`, `vk_solve_check`, `vk_raster_check`, `vk_material_check`, `vk_read_scene`, `vk_pathtrace`, `vk_render_gaze`, `vk_arch_profile`, `vk_operator_build_check`, `vk_caustic_check`) built with `0` warnings (`-Wall -Wextra -Wpedantic`); all **25 SPIR-V shaders** (`-O` + `spirv-val --target-env vulkan1.3`) PASS; `python3 tools/backend_includes.py` = **0 violations** (`368 files, 8,535 includes`).
+- **Genuine Khronos + Sync Validation (`VK_LOADER_DEBUG=layer` confirmed `libVkLayer_khronos_validation.so` + `SYNCHRONIZATION_VALIDATION_EXT`, RTX 3090 `--device 2`)**: **0 errors / 0 sync hazards / 0 leaks** across all four Phase 4 integrated paths:
+  1. `vk_read_scene --device 2 --gpu-transport --verify-transport --fp16 --check-interval 4 --n 4 --K 2 enclosure 160 90` (`GPU H vs re-uploaded GPU H`: `u/xu/in rel_L2 = 0.0`, `buckets=match`, `gate=PASS`).
+  2. `vk_operator_build_check --device 2 --validation --audit --n 4 --K 2 enclosure` (`block/F*x/u/gaze rel_L2 = 0`, `PASS`).
+  3. `vk_caustic_check --device 2 --validate --n 4 --K 2 --spp 16 --bench-iters 3 blog_spheres 160 90` (`4/4` parity `max_abs=0.0`, `PASS`).
+  4. `vk_render_gaze --device 2 --validation --quality fast --n 4 --K 2 enclosure 160 90 --then-cam 0.25,1.2,1.6,0.0,1.0,-1.0,55` (`2` views, `12/12` assets reused, `1,115/1,410` rows reused, `PASS`).
+- **Solo Integrated RTX 3090 1080p Spot-Check (`--device 1`, `0%` background GPU util, `workshop 1920x1080`, `n=8 K=4`, `fp16 ci=4`, `--gpu-transport --no-cpu-ref --bench-iters 5`)**:
+  - `transport_build` (`20.87M` rays, `H_nnz = 1.98M`): `med/5` **`3.568 ms` GPU** (`3.824 ms` wall).
+  - Zero-copy `H -> SolverGpu` pack (`32` B summary): **`0.0573 ms` GPU** (`0.560 ms` host).
+  - `solve_gpu (fp16 ci=4, H=GPU)`: **`13.920 ms`** (`24` rounds, `u_rel_L2 = 0.693%`, `NaN/Inf = 0`).
+  - `Read GPU` (1080p `g=2 reps=1`, 3-queue Wavefront + Spot/Cell Cull + `tg_p25`): `vis = 0.179 ms`, `flight = 5.621 ms` (`diff=2.648`, `Q0=0.092`, `Q1=0.465`, `Q2=2.461 ms`), **`total_read = 5.800 ms` (`172.4 FPS`)**, `mean = 0.109462`, `nan=0 neg=0`.
+
+### 8.3 Phase 5 Architecture & Simulator Roadmap
+
+1. **GPU Cell-Operator Material BRDF & Accumulation Synthesis**: Move the `29.54%` material response evaluation and segment accumulation identified in `P4-W1` onto GPU compute to eliminate the remaining multi-second offline CPU operator-build step.
+2. **Option 2 `sources` GPU Offload**: Accelerate the remaining CPU `sources` stage inside `gaze::solve_from()` now that `region + light` achieves `3.33×`.
+3. **Offline Field Snapshot / Replay Mode & External glTF Scenes for `SpectraSim-RT` / `SpectraSim-GF`**: Serialize solved operators/fields so simulators can capture pure GPU frames (`transport_build` + `pack` + `solve_gpu` + `VkRenderPass` + `Flight`) directly without CPU setup latency, and extend to multi-million-triangle glTF architectural scenes (e.g., Sponza).
