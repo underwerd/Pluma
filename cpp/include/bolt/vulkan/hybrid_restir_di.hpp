@@ -11,9 +11,9 @@ namespace bolt::vk {
     struct HybridRestirOptions {
         uint32_t candidates = 16;     // 16 or 32 initial light samples
         uint32_t max_history = 20;    // maximum previous candidate count
-        uint32_t neighbors = 4;       // 3..5
+        uint32_t neighbors = 3;       // 3..5
         uint32_t spatial_passes = 1;  // 0..2
-        float radius = 20.0f;         // pixels
+        float radius = 16.0f;         // pixels
         float light_scale = 1.0f;     // uniform scale, including zero, preserves history
         uint32_t seed = 11;
         bool temporal = true;

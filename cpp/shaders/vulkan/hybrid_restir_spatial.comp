@@ -15,7 +15,9 @@ Reservoir resample(uvec2 pixel, uint i) {
     Surface s = surface_at(h, pixel);
     Reservoir curr = source(i);
     Merge m = start_merge(curr);
-    uint disk = stream(i, 2u + pc.iteration);
+    // One random disk pattern per tile keeps neighbor fetches coalesced.
+    // Each pixel still has an independent stream of replacement decisions.
+    uint disk = stream(index_of(gl_WorkGroupID.xy), 2u + pc.iteration);
     uint coins = stream(i, 4u + pc.iteration);
     uvec2 accepted[5];
     uint count = 0u;
