@@ -29,11 +29,13 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
 
 #include "formula_patches.hpp"
+#include "formula_law.hpp"
 #include "bolt/frontend/formula/formula_cell.hpp"
 #include "bolt/unified/unified_cell.hpp"
 
@@ -73,6 +75,53 @@ namespace bolt {
         void register_tau_tracer(std::shared_ptr<TauTracer> tracer);
         void unregister_tau_tracer();
 
+        constexpr std::size_t MOMENT_COMPONENTS = 5;
+        using Moment = std::array<Real, MOMENT_COMPONENTS>;
+
+        struct TauSegment {
+            int source, destination;
+            Real weight;
+            Moment mom;
+            int gap = -1;
+        };
+
+        // A cell keeps its own clipping, event handles and adaptive gap identities.
+        // A synthesizer can fold a lattice onto leaving states in one batch. Null
+        // projections request the original law, including its support checks.
+        struct TauSample {
+            int state, patch, piece, side, gap;
+            Vec3 point;
+            Real weight;
+            bool from_entry;
+            long ordinal;
+            Handle handle;
+            int lines;
+        };
+        struct TauProjection {
+            Response response;
+            // One destination per term in branch, density, narrow order.
+            std::vector<int> leaving;
+            Colour albedo{};
+            long draws = 0;
+        };
+        struct TauSynth {
+            virtual ~TauSynth() = default;
+            virtual bool accepts(const Scene&, const FormulaCounts&, const PatchSet&, const UnifiedCell&) const = 0;
+            virtual void project(const UnifiedCell&, const PatchSet&, const std::vector<Piece>&, int lattice,
+                                 std::span<const TauSample>, std::span<std::unique_ptr<TauProjection>>) = 0;
+            // Combine equal ordered endpoint pairs, preserving term order within each sum.
+            virtual void reduce(std::vector<TauSegment>& sorted) = 0;
+            // One chunk ending at a balance checkpoint. Refuse on an early
+            // convergence or non-finite result without changing the caller's arrays.
+            virtual bool sweep(std::span<const int> start, std::span<const int> to, std::span<const char> active,
+                               std::span<const Real> log_e, std::span<const Real> log_r, std::span<Real> log_j,
+                               std::span<Real> log_s, int count) = 0;
+            // Protect the command pool shared with the optional all-hit service.
+            std::mutex queue;
+        };
+        void register_tau_synth(std::shared_ptr<TauSynth> synth);
+        void unregister_tau_synth();
+
         // The FIRST MOMENT of a table value (formulation 9.2, the first-moment form): the sum over
         // the lines of the value of w (x - x_E), x the place of the line's source end on its
         // element E, x_E the mean of the places of ALL the element's lines (so the moments of all
@@ -86,9 +135,6 @@ namespace bolt {
         // patch's surface axes (a medium box: the cell frame's x, y), 2 a box's z, 3, 4 the two axes
         // of the direction square of a state of a side or box of squares (0 for a state that holds
         // the whole hemisphere or the whole sphere).
-        constexpr std::size_t MOMENT_COMPONENTS = 5;
-        using Moment = std::array<Real, MOMENT_COMPONENTS>;
-
         // The destinations of one source state with the fractions tau of its measure that land
         // there: arriving states and out-entries.
         struct Column {
