@@ -13,6 +13,7 @@ namespace bolt::vk {
     struct ActorPose {
         float x = 0, y = 0, z = 0, scale = 1;
         float yaw = 0, phase = 0;  // radians
+        float breadth = 1;         // local Z proportion in (0, 1] before the uniform instance scale
         VkTransformMatrixKHR transform() const;
     };
 

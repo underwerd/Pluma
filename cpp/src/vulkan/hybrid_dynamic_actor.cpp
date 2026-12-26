@@ -206,12 +206,13 @@ namespace bolt::vk {
             VkTransformMatrixKHR transform;
             float phase;
             uint32_t vertices, instance, reset;
+            float breadth;
         };
         struct DrawPush {
             GpuCamera camera;
             VkTransformMatrixKHR transform;
         };
-        static_assert(sizeof(DeformPush) == 64 && sizeof(DrawPush) == 128);
+        static_assert(sizeof(DeformPush) == 68 && sizeof(DrawPush) == 128);
     }  // namespace
 
     VkTransformMatrixKHR ActorPose::transform() const {
@@ -265,7 +266,7 @@ namespace bolt::vk {
         void draw(VkCommandBuffer cmd, const DrawPush& push) const;
 
         void animate(VkCommandBuffer cmd, const ActorPose& pose, bool reset) const {
-            const DeformPush push{pose.transform(), pose.phase, vertices, actor_index, uint32_t(reset)};
+            const DeformPush push{pose.transform(), pose.phase, vertices, actor_index, uint32_t(reset), pose.breadth};
             dispatch(cmd, deform, push, (vertices + 127) / 128);
             barrier(cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, as_stage | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | compute,
                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
@@ -478,8 +479,9 @@ namespace bolt::vk {
 
     std::vector<TimestampScope> HybridDynamicActorGpu::render(const GpuCamera& cam, const ActorPose& pose, bool reset) {
         auto& g = *impl_;
-        if (cam.width != g.vis.width || cam.height != g.vis.height || !(pose.scale > 0))
-            throw std::invalid_argument("Invalid actor camera dimensions or scale");
+        if (cam.width != g.vis.width || cam.height != g.vis.height ||
+            !(pose.scale > 0 && pose.breadth > 0 && pose.breadth <= 1))
+            throw std::invalid_argument("Invalid actor camera dimensions, scale or breadth");
         const auto model = pose.transform();
         const bool cut = reset || g.first;
         if (g.frame) {

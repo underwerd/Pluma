@@ -13,6 +13,7 @@ layout(push_constant) uniform Pose {
     uint vertex_count;
     uint actor_id;
     uint reset;
+    float breadth;
 };
 
 mat2 rotate(float a) {
@@ -80,6 +81,9 @@ void main() {
         n = normalize(cross(cloth(uv + vec2(0.001, 0)) - p, cloth(uv + vec2(0, 0.001)) - p));
     }
     p.y += bob;
+    // Apply the same lateral proportion to the shells and the cape, with inverse-transpose normals.
+    p.z *= breadth;
+    n = normalize(vec3(n.xy, n.z / breadth));
     prev_verts[i] = reset != 0u ? vec4(p, 1) : vec4(curr_verts[i].position_part.xyz, 1);
     curr_verts[i] = Vertex(vec4(p, float(part)), vec4(n, r.normal_material.w));
 }
