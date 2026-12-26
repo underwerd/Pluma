@@ -52,7 +52,7 @@ void main() {
         p.y += 0.009 * sin(phase);
     } else if (part == 3u || part == 4u) {
         float side = part == 3u ? 1.0 : -1.0;
-        hinge(p, n, vec2(0.0, 0.89), 0.33 - 0.14 * side * cos(phase));
+        if (p.y < 0.89 && r.normal_material.w != 7.0) hinge(p, n, vec2(0.0, 0.89), 0.33 - 0.14 * side * cos(phase));
         hinge(p, n, vec2(0.0, 1.125), -0.54 * side * sin(phase));
     } else if (part >= 5u && part <= 10u) {
         // Two equal links with a forward knee. The stance foot stays at floor height.
