@@ -1,0 +1,291 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 64) in;
+#define BOLT_FLIGHT_WAVEFRONT
+#include "flight_common.glsl"
+
+// One continuation per pixel preserves the exact DFS task_id, coverage RNG and
+// summation order. Only a split/pop touches the stable per-pixel sibling stack.
+struct CompactRayState {
+    RayTask ray;
+    vec3 accum;
+    uint qid;
+    int top;
+    uint task_id;
+    uint pass_draw;
+    uint outer;
+};
+layout(std430, binding = 32) buffer Even { CompactRayState even[]; };
+layout(std430, binding = 33) buffer Odd { CompactRayState odd[]; };
+layout(std430, binding = 34) buffer Pending { RayTask siblings[]; };
+// xyz = VkDispatchIndirectCommand, w = number of live pixels.
+layout(std430, binding = 35) buffer Commands { uvec4 args[]; };
+
+// One iteration of flight_common.glsl's sharp walk. A true result resumes
+// the same task, a false result pops a sibling or finishes this sample.
+bool advance(inout CompactRayState st, uvec4 vis, uint64_t spath, uint base_nee) {
+    uint bounce = st.ray.depth;
+    uint tflags = st.ray.flags;
+    vec3 throughput = st.ray.thr;
+    vec3 cur_orig = st.ray.orig;
+    vec3 cur_dir = st.ray.dir;
+    int skip_tri = st.ray.skip_tri;
+    int skip_plane = st.ray.skip_plane;
+    int inside_mat = st.ray.inside_mat;
+    float ray_eps = max(1e-5, 1e-4 * info.aabb_min_radius.w);
+    GpuTriangleMeta tm0 = tris[vis.y];
+    uint64_t ev = bolt_key_event(spath, uint64_t(st.task_id * 32u + bounce + 1u));
+    RayHit rh;
+    if ((tflags & TASK_FLAG_USE_VIS0) != 0u && bounce == 0u) {
+        tflags &= ~TASK_FLAG_USE_VIS0;
+        rh.hit = true;
+        rh.cell_id = vis.x;
+        rh.tri_id = vis.y;
+        rh.bary = vec2(uintBitsToFloat(vis.z), uintBitsToFloat(vis.w));
+        vec3 b0 = vec3(1.0 - rh.bary.x - rh.bary.y, rh.bary.x, rh.bary.y);
+        vec3 p_hit = b0.x * tm0.p0_u0.xyz + b0.y * tm0.p1_v0.xyz + b0.z * tm0.p2_u1.xyz;
+        rh.t = length(p_hit - cur_orig);
+        rh.back = dot(cur_dir, tm0.geo_n_v1.xyz) > 0.0;
+    } else {
+        float t_min = bounce == 0u ? pc.cam.right_znear.w : max(1e-5, 1e-5 * info.aabb_min_radius.w);
+        rh = trace_closest(cur_orig, cur_dir, t_min, BOLT_LAMP_DISTANCE_INF, skip_tri, skip_plane, ev, st.pass_draw);
+    }
+
+    if (!rh.hit) {
+        st.accum += throughput * eval_env_sky(cur_dir);
+        return false;
+    }
+
+    if (inside_mat >= 0) {
+        throughput *= bolt_volume_factor(mats[inside_mat], rh.t);
+    }
+
+    GpuTriangleMeta tm = tris[rh.tri_id];
+    GpuMaterial mat = mats[tm.ids0.x];
+    vec3 b = vec3(1.0 - rh.bary.x - rh.bary.y, rh.bary.x, rh.bary.y);
+    vec3 pos = b.x * tm.p0_u0.xyz + b.y * tm.p1_v0.xyz + b.z * tm.p2_u1.xyz;
+    vec2 uv = tri_uv_at(tm, b);
+    vec3 facing = rh.back ? -tm.geo_n_v1.xyz : tm.geo_n_v1.xyz;
+    vec3 wo = -cur_dir;
+
+    bool is_mirror = (mat.tex1.z & MAT_FLAG_MIRROR) != 0;
+    bool is_glass = (mat.tex1.z & MAT_FLAG_SMOOTH_GLASS) != 0;
+
+    if (is_mirror) {
+        if (rh.back && (tm.ids0.z & TRI_FLAG_TWO_SIDED) == 0) return false;
+        vec3 n_m = (tm.ids0.z & TRI_FLAG_SMOOTH) != 0
+                       ? tri_shading_normals(tm, mat, facing, b, uv, wo).glossy
+                       : facing;
+        vec3 refl = bolt_mirror_reflect(wo, n_m);
+        if ((tm.ids0.z & TRI_FLAG_SMOOTH) != 0 && !bolt_same_side(facing, n_m, refl)) return false;
+        throughput *= tri_base_colour(tm, mat, uv);
+        cur_orig = pos + ray_eps * facing;
+        cur_dir = bolt_normalize(refl);
+        skip_tri = int(rh.tri_id);
+        skip_plane = tm.ids1.y;
+        tflags &= ~TASK_FLAG_SKIP_FIRST_EMIT;
+        st.ray = RayTask(cur_orig, cur_dir, throughput, skip_tri, skip_plane, inside_mat, bounce + 1u, tflags);
+        return bounce < pc.max_sharp_bounces;
+    }
+
+    if (is_glass) {
+        vec3 n_g = (tm.ids0.z & TRI_FLAG_SMOOTH) != 0
+                       ? tri_shading_normals(tm, mat, facing, b, uv, wo).glossy
+                       : facing;
+        float n_i = rh.back ? mat.attenuation_ior.w : 1.0;
+        float n_t = rh.back ? 1.0 : mat.attenuation_ior.w;
+        BoltDielectricInterface di = bolt_dielectric_interface(cur_dir, n_g, n_i, n_t);
+
+        bool smooth_tri = (tm.ids0.z & TRI_FLAG_SMOOTH) != 0;
+        bool refl_ok = !smooth_tri || bolt_same_side(facing, n_g, di.reflected);
+        bool refr_ok = !di.total && (!smooth_tri || bolt_same_side(facing, n_g, di.refracted));
+        tflags &= ~TASK_FLAG_SKIP_FIRST_EMIT;
+
+        if (di.total || !refr_ok) {
+            if (!refl_ok) return false;
+            cur_orig = pos + ray_eps * facing;
+            cur_dir = bolt_normalize(di.reflected);
+            inside_mat = rh.back ? tm.ids0.x : -1;
+            skip_tri = int(rh.tri_id);
+            skip_plane = tm.ids1.y;
+            st.ray = RayTask(cur_orig, cur_dir, throughput, skip_tri, skip_plane, inside_mat, bounce + 1u, tflags);
+            return bounce < pc.max_sharp_bounces;
+        }
+
+        uint glass_split_depth = (pc.flags >> 8u) & 0xFu;
+        if (st.top < BOLT_FLIGHT_STACK_CAP && bounce < glass_split_depth && refl_ok &&
+            ((pc.flags & 16u) != 0u || bolt_max3(throughput) > 0.25)) {
+            vec3 w_refl = throughput * di.fresnel;
+            vec3 w_refr = throughput * ((1.0 - di.fresnel) * bolt_refraction_weight(mat.rho_metallic.xyz, n_i, n_t, true));
+            if (bolt_max3(w_refl) > 1e-4) {
+                siblings[st.qid * 8u + uint(st.top++)] = RayTask(
+                    pos + ray_eps * facing, bolt_normalize(di.reflected), w_refl,
+                    int(rh.tri_id), tm.ids1.y, rh.back ? tm.ids0.x : -1, bounce + 1u,
+                    (tflags & TASK_FLAG_NO_GLOSSY) | TASK_FLAG_ONE_NEE);
+            }
+            if (bolt_max3(w_refr) <= 1e-4) return false;
+            throughput = w_refr;
+            float side_sign = dot(di.refracted, facing) >= 0.0 ? 1.0 : -1.0;
+            cur_orig = pos + side_sign * ray_eps * facing;
+            cur_dir = bolt_normalize(di.refracted);
+            inside_mat = (!rh.back) ? tm.ids0.x : -1;
+            skip_tri = int(rh.tri_id);
+            skip_plane = tm.ids1.y;
+            st.ray = RayTask(cur_orig, cur_dir, throughput, skip_tri, skip_plane, inside_mat, bounce + 1u, tflags);
+            return bounce < pc.max_sharp_bounces;
+        }
+
+        float u_br = bolt_key_number(ev, PURPOSE_BRANCH);
+        BoltGlassBranch gb = bolt_glass_branch(mat.rho_metallic.xyz, mat.attenuation_ior.w,
+                                               rh.back, cur_dir, n_g, u_br);
+        if (smooth_tri && !bolt_same_side(facing, n_g, gb.direction)) return false;
+        throughput *= gb.weight;
+        float side_sign = dot(gb.direction, facing) >= 0.0 ? 1.0 : -1.0;
+        cur_orig = pos + side_sign * ray_eps * facing;
+        cur_dir = bolt_normalize(gb.direction);
+        inside_mat = gb.inside ? tm.ids0.x : -1;
+        skip_tri = int(rh.tri_id);
+        skip_plane = tm.ids1.y;
+        st.ray = RayTask(cur_orig, cur_dir, throughput, skip_tri, skip_plane, inside_mat, bounce + 1u, tflags);
+        return bounce < pc.max_sharp_bounces;
+    }
+
+    if (rh.back && (tm.ids0.z & TRI_FLAG_TWO_SIDED) == 0) return false;
+    vec3 base_rgb = tri_base_colour(tm, mat, uv);
+    BoltShadingNormals sn = tri_shading_normals(tm, mat, facing, b, uv, wo);
+    uint nee_cnt = (tflags & TASK_FLAG_ONE_NEE) != 0u ? 1u : base_nee;
+
+    vec3 L_hit = (tflags & TASK_FLAG_SKIP_FIRST_EMIT) != 0u ? vec3(0.0) : mat.emitted_roughness.xyz;
+    L_hit += eval_direct_lighting(rh.cell_id, rh.tri_id, tm, mat, base_rgb, uv, pos, facing, sn, wo, ev, nee_cnt);
+    vec3 E_comp = lookup_complement_irradiance(rh.cell_id, rh.tri_id, pos, facing);
+
+    float coat_f = mat.opacity_coat.z;
+    float coat_r = mat.opacity_coat.w;
+    if (mat.tex0.w >= 0) coat_f *= sample_texture(mat.tex0.w, uv, false).r;
+    if (mat.tex1.x >= 0) coat_r *= sample_texture(mat.tex1.x, uv, false).g;
+    bool has_coat = coat_f > 0.0;
+    bool is_rough = (mat.tex1.z & (MAT_FLAG_ROUGH_LAW | MAT_FLAG_GLTF)) != 0;
+
+    bool narrow_metal = ((tflags & TASK_FLAG_NO_GLOSSY) == 0u) && is_rough &&
+                        (mat.emitted_roughness.w <= 0.30) && (mat.rho_metallic.w > 0.25) &&
+                        (bounce <= 1u) && (st.top <= 4);
+    if (narrow_metal) {
+        Frame3 f_gloss = bolt_frame_about_normal(sn.glossy);
+        float co = max(1e-4, dot(f_gloss.m, wo));
+        BoltRoughPrepared rp = bolt_rough_prepare(mat.rho_metallic.w, base_rgb, mat.emitted_roughness.w, f_gloss, wo);
+        vec3 sp_alb, sc_alb, di_alb;
+        bolt_term_albedos(rp.l, rp.ao, sp_alb, sc_alb, di_alb);
+        float coat_keep = has_coat ? (1.0 - coat_f * bolt_coat_lobe_albedo(coat_r, co)) : 1.0;
+
+        L_hit += (coat_keep * (sc_alb + di_alb) * BOLT_INV_PI) * E_comp;
+
+        uint n_gloss = min(4u, uint(BOLT_FLIGHT_STACK_CAP - st.top));
+        float g1_co = max(1e-6, bolt_smith_g1(co, rp.l.a2));
+        float inv_ng = 1.0 / float(max(1u, n_gloss));
+        for (uint gs = 0u; gs < n_gloss; ++gs) {
+            uint64_t gh = bolt_key_event(ev, uint64_t(1200u + gs));
+            uint gx = gs & 1u;
+            uint gy = (gs >> 1u) & 1u;
+            vec2 ug = vec2(0.5 * (float(gx) + bolt_key_number(gh, PURPOSE_DIRECTION_U)),
+                           0.5 * (float(gy) + bolt_key_number(gh, PURPOSE_DIRECTION_V)));
+            vec3 h = bolt_to_world(f_gloss, bolt_visible_normal(rp.alpha, rp.wo_local, ug));
+            vec3 wi = (2.0 * dot(wo, h)) * h - wo;
+            float ci = dot(f_gloss.m, wi);
+            if (!(ci > 0.0) || !(dot(wi, facing) > 0.0)) continue;
+            float oh = max(0.0, dot(wo, h));
+            vec3 fres = rp.l.metallic * bolt_schlick(rp.l.base, oh) +
+                        (1.0 - rp.l.metallic) * bolt_schlick(rp.l.f0_dielectric, oh);
+            float g2_over_g1 = (4.0 * co * ci * bolt_smith_v(co, ci, rp.l.a2)) / g1_co;
+            vec3 w_spec = throughput * (coat_keep * g2_over_g1 * inv_ng) * fres;
+            if (bolt_max3(w_spec) > 1e-4 && st.top < BOLT_FLIGHT_STACK_CAP) {
+                siblings[st.qid * 8u + uint(st.top++)] = RayTask(
+                    pos + ray_eps * facing, bolt_normalize(wi), w_spec,
+                    int(rh.tri_id), tm.ids1.y, -1, bounce + 1u,
+                    TASK_FLAG_SKIP_FIRST_EMIT | TASK_FLAG_NO_GLOSSY | TASK_FLAG_ONE_NEE);
+            }
+        }
+    } else {
+        vec3 dh_alb = surface_dh_albedo(mat, base_rgb, uv, sn, wo);
+        L_hit += (dh_alb * BOLT_INV_PI) * E_comp;
+    }
+
+    st.accum += throughput * L_hit;
+    return false;
+}
+
+bool run_step(uint step, uint i, out CompactRayState st) {
+    if (step == 0u) {
+        st.qid = i;
+        st.accum = vec3(0);
+        st.outer = 0u;
+    } else if ((step & 1u) == 0u) {
+        st = even[i];
+    } else {
+        st = odd[i];
+    }
+    uint pixel = queue_pixels[2u * pc.cam.dims.x * pc.cam.dims.y + st.qid];
+    uint px = pixel % pc.cam.dims.x, py = pixel / pc.cam.dims.x;
+    uvec4 vis = imageLoad(vis_img, ivec2(px, py));
+    vec3 dir = bolt_camera_ray_dir(pc.cam, px, py, 0.5, 0.5);
+    if (vis.y == BOLT_INVALID_ID || vis.y >= info.counts0.x) {
+        write_out_rgb(pixel, eval_env_sky(dir));
+        return false;
+    }
+    GpuTriangleMeta tm = tris[vis.y];
+    GpuMaterial mat = mats[tm.ids0.x];
+    float coverage = 1.0;
+    if (mat.tex1.y != BOLT_ALPHA_OPAQUE) {
+        vec2 uv = uintBitsToFloat(vis.zw);
+        coverage = tri_coverage(mat, tri_uv_at(tm, vec3(1.0 - uv.x - uv.y, uv)));
+    }
+    uint samples = max(1u, pc.g * pc.g) * max(1u, pc.reps);
+    bool fractional = coverage > 0.0 && coverage < 1.0;
+    uint outer_iters = fractional ? samples : 1u;
+    if (step == 0u || st.ray.depth == 0u) {
+        st.ray = RayTask(pc.cam.eye_tanx.xyz, dir, vec3(1), -1, -1, -1, 0u,
+                         coverage < 1.0 ? 0u : TASK_FLAG_USE_VIS0);
+        st.top = 0;
+        st.pass_draw = 0u;
+        st.task_id = 0u;
+    }
+    uint64_t stream = (uint64_t(pc.stream_hi) << 32) | uint64_t(pc.stream_lo);
+    uint64_t key = outer_iters == 1u ? uint64_t(pixel) : uint64_t(pixel) * 257UL + st.outer;
+    if (advance(st, vis, bolt_key_path(stream, key), fractional ? 1u : samples)) return true;
+    while (st.top > 0 && ++st.task_id < 20u) {
+        st.ray = siblings[st.qid * 8u + uint(--st.top)];
+        if (st.ray.depth <= pc.max_sharp_bounces) return true;
+    }
+    if (++st.outer < outer_iters) {
+        st.ray.depth = 0u;
+        return true;
+    }
+    vec3 rgb = st.accum / float(outer_iters);
+    if (any(isnan(rgb)) || any(isinf(rgb))) atomicAdd(counters[6], 1u);
+    write_out_rgb(pixel, max(vec3(0), rgb));
+    return false;
+}
+
+void main() {
+    uint step = pc.flags >> 16;
+    uint i = gl_GlobalInvocationID.x;
+    CompactRayState st;
+    bool keep = false;
+    if (i < args[step].w) keep = run_step(step, i, st);
+    uvec4 mask = subgroupBallot(keep);
+    uint n = subgroupBallotBitCount(mask);
+    if (n == 0u) return;
+    uint first = 0u;
+    if (subgroupElect()) {
+        first = atomicAdd(args[step+1u].w, n);
+        atomicMax(args[step+1u].x, (first + n + 63u) / 64u);
+    }
+    uint offset = subgroupBroadcastFirst(first) + subgroupBallotExclusiveBitCount(mask);
+    if (keep) {
+        if ((step & 1u) == 0u) odd[offset] = st;
+        else even[offset] = st;
+    }
+}
