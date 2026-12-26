@@ -24,7 +24,7 @@ namespace {
 
     struct Options {
         int device = -1, n = 8, K = 4, g = 2, width = 1920, height = 1080;
-        bool validate = false, solve_only = false, both_g = false;
+        bool validate = false, solve_only = false, both_g = false, cache = true;
         std::string scene;
         fs::path snapshot, out;
     };
@@ -65,6 +65,8 @@ namespace {
                 o.snapshot = value();
             else if (key == "--validation")
                 o.validate = true;
+            else if (key == "--uncached")
+                o.cache = false;
             else if (key == "--both-g")
                 o.both_g = true;
             else if (key == "--solve-only")
@@ -516,7 +518,7 @@ namespace {
         const auto& ctx = model.input.gpu.ctx;
         const std::string base = "g" + std::to_string(g) + "_" + scenario;
         // Measure the unassisted warm start even on single-source scenes.
-        target.rescale_uniform = false;
+        target.predict = false;
         for (uint32_t k : {2u, 4u}) {
             const std::string prefix = base + "_k" + std::to_string(k);
             solver.step_frame(full, lit, true);
@@ -558,7 +560,9 @@ namespace {
     void experiment(const Options& o, const Input& input, const GpuU8OperatorAssets& assets, uint32_t full) {
         Model model(input);
         const auto& ctx = input.gpu.ctx;
-        AmortizedSolverGpu solver(assets, model.names.size(), model.terms);
+        const bool cache = o.cache && model.names.size() <= 4;
+        AmortizedSolverGpu solver(assets, model.names.size(), model.terms, cache ? full : 0);
+        std::printf("response_bytes=%llu\n", (unsigned long long)solver.response_bytes());
         SolverGpu exact(ctx);
         const auto lit = model.uniform(white);
         solver.step_frame(full, lit);
@@ -632,6 +636,15 @@ namespace {
                             t.solve_step_gpu_ms + t.patch_update_gpu_ms, last.psnr(gt), err, last.mean, gt.mean);
                 view.save(first, prefix + "_switch");
                 view.save(last, prefix + "_converged");
+                if (name == "off" && cache) {
+                    solver.step_frame(1, lit);
+                    Image on(view.render(solver.flight_scene(), solver.flight_field(), g));
+                    Image original(view.render(input.gpu.scene, input.gpu.field, g));
+                    const auto restored = on.psnr(original);
+                    std::printf("restored g=%d k=1 psnr=%.5f mean=%.9g\n", g, restored, on.mean);
+                    if (!(restored > 80) || first.mean != 0 || first_err != 0)
+                        throw std::runtime_error("cached off/on retained stale light");
+                }
                 if (test.response)
                     step_response(solver, view, g, model, target, ref, gt, name, full);
             }
@@ -641,7 +654,7 @@ namespace {
     int program(int argc, char** argv) {
         if (argc == 1 || std::string(argv[1]) == "--help") {
             std::puts("vk_hybrid_amortized_check [--device N] [--validation] [--n N --K K --g G --width W --height H] "
-                      "[--solve-only] [--both-g] [--out DIR] SCENE | --snapshot FILE");
+                      "[--solve-only] [--both-g] [--uncached] [--out DIR] SCENE | --snapshot FILE");
             return 0;
         }
         auto o = parse(argc, argv);
