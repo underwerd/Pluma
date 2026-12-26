@@ -1,0 +1,370 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Share Flight's camera, grid, material, alpha and texture conventions. No caustic projection.
+#define BOLT_PROJECT_PLACES
+#include "flight_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const uint PASS = 0u; // 0 = static probes, 1 = actor, 2 = room delta
+
+struct Vertex { vec4 position_part; vec4 normal_material; };
+struct Cell { vec4 lo; vec4 hi; };
+layout(binding = 29) uniform accelerationStructureEXT combined_tlas;
+layout(binding = 30) uniform accelerationStructureEXT region_tlas;
+layout(std430, binding = 31) readonly buffer Current { Vertex curr_verts[]; };
+layout(std430, binding = 32) readonly buffer Previous { vec4 prev_verts[]; };
+layout(std430, binding = 33) readonly buffer Frame {
+    GpuCamera previous;
+    vec4 model[3];
+    vec4 prior[3];
+    vec4 base_scale;
+};
+layout(std430, binding = 34) readonly buffer Cells { Cell cells[]; };
+layout(std430, binding = 35) buffer Probes { vec4 irradiance[]; };
+layout(std430, binding = 36) readonly buffer Flight { float room_rgb[]; };
+layout(std430, binding = 37) writeonly buffer Composite { vec4 result[]; };
+layout(std430, binding = 38) writeonly buffer Motion { uint velocity[]; };
+layout(std430, binding = 39) writeonly buffer Inspection { vec4 indirect[]; };
+
+const uint ACTOR_ID = 0x00ffffffu;
+const uint ACTOR_MASK = 2u;
+const uint BOTH = 3u;
+const float EPS = 0.00025;
+const uvec3 GRID = uvec3(24, 16, 24);
+
+vec3 transform(vec4 m[3], vec3 p, float w) {
+    vec4 v = vec4(p, w);
+    return vec3(dot(v, m[0]), dot(v, m[1]), dot(v, m[2]));
+}
+
+vec3 barycentric(vec2 b) { return vec3(1.0 - b.x - b.y, b); }
+
+// Motion points from this pixel centre to its previous-frame sample, in pixels.
+// Interpolate positions before projecting so W is correct on moving and deforming triangles.
+void reproject(uint index, vec2 pixel, vec3 old_p) {
+    vec4 clip = bolt_project_pinhole(previous, old_p);
+    vec2 uv = (clip.xy / max(clip.w, 1e-6) + 1.0) * 0.5;
+    vec2 delta = uv * vec2(previous.dims.xy) - pixel;
+    velocity[index] = packHalf2x16(clamp(delta, vec2(-65504), vec2(65504)));
+}
+
+// GpuScene builds non-opaque room geometry. Preserve the pegboard's masked holes.
+bool covered(uint cell, uint primitive, vec2 bary) {
+    if (cell == ACTOR_ID) return true;
+    uint id = uint(cell_tri_offset[cell]) + primitive;
+    GpuMaterial mat = mats[tris[id].ids0.x];
+    if (mat.tex1.y == BOLT_ALPHA_OPAQUE) return true;
+    return tri_coverage(mat, tri_uv_at(tris[id], barycentric(bary))) >= 0.5;
+}
+
+RayHit closest(accelerationStructureEXT tree, vec3 p, vec3 d) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tree, gl_RayFlagsNoneEXT, 0xff, p, EPS, d, 4.0 * info.aabb_min_radius.w);
+    while (rayQueryProceedEXT(q)) {
+        if (covered(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false),
+                    rayQueryGetIntersectionPrimitiveIndexEXT(q, false), rayQueryGetIntersectionBarycentricsEXT(q, false)))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    RayHit h;
+    h.hit = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
+    if (h.hit) {
+        h.cell_id = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+        h.tri_id = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+        if (h.cell_id != ACTOR_ID) h.tri_id += uint(cell_tri_offset[h.cell_id]);
+        h.t = rayQueryGetIntersectionTEXT(q, true);
+        h.bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+        h.back = !rayQueryGetIntersectionFrontFaceEXT(q, true);
+    }
+    return h;
+}
+
+bool occluded(accelerationStructureEXT tree, vec3 origin, vec3 d, float dist, int light) {
+    if (dist <= 3.0 * EPS) return false;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tree, gl_RayFlagsTerminateOnFirstHitEXT, BOTH, origin, EPS, d, dist - EPS);
+    while (rayQueryProceedEXT(q)) {
+        uint cell = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+        uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(q, false);
+        if (cell != ACTOR_ID && cell_tri_offset[cell] + int(prim) == light) continue;
+        if (covered(cell, prim, rayQueryGetIntersectionBarycentricsEXT(q, false))) rayQueryConfirmIntersectionEXT(q);
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
+}
+
+float actor_distance(vec3 p, vec3 d, float limit) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, combined_tlas, gl_RayFlagsOpaqueEXT, ACTOR_MASK, p, EPS, d, limit);
+    while (rayQueryProceedEXT(q)) {}
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT ?
+           rayQueryGetIntersectionTEXT(q, true) : limit;
+}
+
+// One quadrature point per emitting triangle, with projected solid angle and inverse square falloff.
+BoltLampDraw lamp(uint i, vec3 p, vec3 b, out int light) {
+    light = -1;
+    if (i < info.counts1.x) return bolt_eval_point_lamp(point_lamps[i], p);
+    i -= info.counts1.x;
+    if (i < info.counts1.y) return bolt_eval_spot_lamp(spot_lamps[i], p);
+    i -= info.counts1.y;
+    if (i < info.counts1.z) return bolt_eval_directional_lamp(dir_lamps[i], vec2(0.5));
+    i -= info.counts1.z;
+    light = area_lights[i].ids.x;
+    GpuTriangleMeta t = tris[light];
+    vec3 v = b.x * t.p0_u0.xyz + b.y * t.p1_v0.xyz + b.z * t.p2_u1.xyz - p;
+    float r2 = max(dot(v,v), EPS * EPS);
+    BoltLampDraw l;
+    l.distance = sqrt(r2);
+    l.direction = v / l.distance;
+    float c = dot(-l.direction, t.geo_n_v1.xyz);
+    if ((t.ids0.z & TRI_FLAG_TWO_SIDED) != 0) c = abs(c);
+    l.value = mats[t.ids0.x].emitted_roughness.xyz * min(2.0 * BOLT_PI, max(0.0, c) * area_lights[i].metrics.x / r2);
+    return l;
+}
+
+uint lamp_count() { return info.counts0.w + info.counts1.x + info.counts1.y + info.counts1.z; }
+
+vec3 direct(accelerationStructureEXT tree, vec3 p, vec3 n, vec3 view, float gloss) {
+    vec3 e = vec3(0);
+    vec3 origin = p + EPS * n;
+    for (uint i = 0; i < lamp_count(); ++i) {
+        int light;
+        BoltLampDraw l = lamp(i, origin, vec3(1.0/3.0), light);
+        float c = dot(n, l.direction);
+        if (c <= 0.0 || bolt_max3(l.value) <= 0.0) continue;
+        if (occluded(tree, origin, l.direction, l.distance, light)) continue;
+        vec3 half_v = bolt_normalize(view + l.direction);
+        float spec = 20.0 * pow(max(0.0, dot(n, half_v)), 72.0);
+        e += l.value * (c * mix(1.0, spec, gloss));
+    }
+    return e;
+}
+
+// Outgoing diffuse radiance from a real static surface. The complementary field excludes direct light.
+// Track the field-only luminance separately for the checker.
+vec4 bounce(RayHit h, vec3 p, vec3 d) {
+    GpuTriangleMeta t = tris[h.tri_id];
+    GpuMaterial m = mats[t.ids0.x];
+    vec3 n = faceforward(t.geo_n_v1.xyz, d, t.geo_n_v1.xyz);
+    vec2 uv = tri_uv_at(t, barycentric(h.bary));
+    vec3 f = BOLT_INV_PI * tri_base_colour(t, m, uv) * (1.0 - m.rho_metallic.w);
+    vec3 multi = f * lookup_complement_irradiance(h.cell_id, h.tri_id, p, n);
+    return vec4(multi + f * direct(scene_tlas, p, n, -d, 0.0), dot(multi, vec3(.2126, .715, .0724)));
+}
+
+uint node(uvec3 q) { return 6u * ((q.z * GRID.y + q.y) * GRID.x + q.x); }
+
+// Most free-space cells have no surface cubature. Once per static field integrate the visible
+// patch grids into six cosine lobes at each node. No actor or camera dependence.
+void bake(uvec3 q) {
+    vec3 p = mix(info.aabb_min_radius.xyz, info.aabb_max_pad.xyz, vec3(q) / vec3(GRID - 1u));
+    vec4 bins[6];
+    for (int k = 0; k < 6; ++k) bins[k] = vec4(0);
+    const int samples = 96;
+    for (int i = 0; i < samples; ++i) {
+        float y = 2.0 * (float(i) + 0.5) / float(samples) - 1.0;
+        float a = float(i) * 2.39996323;
+        float r = sqrt(1.0 - y*y);
+        vec3 d = vec3(r * cos(a), y, r * sin(a));
+        RayHit h = closest(scene_tlas, p, d);
+        if (!h.hit || tris[h.tri_id].ids0.w >= 0) continue;
+        vec4 L = bounce(h, p + h.t * d, d);
+        for (int k = 0; k < 3; ++k) {
+            bins[k*2] += L * max(d[k], 0.0);
+            bins[k*2+1] += L * max(-d[k], 0.0);
+        }
+    }
+    for (uint k = 0; k < 6; ++k) irradiance[node(q) + k] = bins[k] * (4.0 * BOLT_PI / float(samples));
+}
+
+vec4 interior(vec3 p, vec3 n) {
+    vec3 bounds = max(vec3(EPS), info.aabb_max_pad.xyz - info.aabb_min_radius.xyz);
+    vec3 f = clamp((p - info.aabb_min_radius.xyz) / bounds, 0.0, 1.0) * vec3(GRID - 1u);
+    uvec3 base = min(uvec3(f), GRID - 2u);
+    f -= vec3(base);
+    vec4 sum = vec4(0);
+    uvec3 side = uvec3(0, 2, 4) + uvec3(lessThan(n, vec3(0)));
+    for (uint i = 0; i < 8; ++i) {
+        uvec3 c = (uvec3(i) >> uvec3(0,1,2)) & 1u;
+        uint b = node(base + c);
+        vec3 w = mix(1.0 - f, f, vec3(c));
+        sum += (w.x * w.y * w.z) * (n.x*n.x * irradiance[b + side.x] +
+                                    n.y*n.y * irradiance[b + side.y] + n.z*n.z * irradiance[b + side.z]);
+    }
+    return sum;
+}
+
+uint region(vec3 p, vec3 d) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, region_tlas, gl_RayFlagsOpaqueEXT, 0xff, p, 0.0, d, 4.0 * info.aabb_min_radius.w);
+    while (rayQueryProceedEXT(q)) {}
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT ?
+           rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) : BOLT_INVALID_ID;
+}
+
+// Confirm an enclosing convex region with opposing exit rays. In free space use the facing
+// region, or the nearest bounded surface cell if the ray exits the scene.
+uint surface_cell(vec3 p, vec3 n) {
+    uint c = region(p, n);
+    if (c < info.counts2.z) {
+        Cell box = cells[c];
+        if (all(greaterThanEqual(p, box.lo.xyz)) && all(lessThanEqual(p, box.hi.xyz)) && region(p, -n) == c)
+            return c;
+        if (cell_ranges[c].patch_count != 0u) return c;
+    }
+    float best = 1e30;
+    for (uint i = 0; i < info.counts2.z; ++i) {
+        if (cells[i].lo.w == 0.0 || cell_ranges[i].patch_count == 0u) continue;
+        vec3 v = clamp(p, cells[i].lo.xyz, cells[i].hi.xyz) - p;
+        float d2 = dot(v,v);
+        if (d2 < best) { best = d2; c = i; }
+    }
+    return c;
+}
+
+vec4 gather(vec3 p, vec3 n) {
+    vec4 e = interior(p, n);
+    uint cell = surface_cell(p, n);
+    if (cell >= info.counts2.z || cell_ranges[cell].patch_count == 0u) return e;
+    GpuCellGridDesc gd = grid_descs[cell];
+    uvec3 dim = gd.dims_cell_offset.xyz;
+    if (any(equal(dim, uvec3(0)))) return e;
+    vec3 inv_step = vec3(gd.origin_inv_dx.w, gd.inv_dy_inv_dz_pad.xy);
+    uvec3 q = uvec3(clamp(floor((p - gd.origin_inv_dx.xyz) * inv_step), vec3(0), vec3(dim - 1u)));
+    uint v = gd.dims_cell_offset.w + (q.z * dim.y + q.y) * dim.x + q.x;
+    uint start = grid_voxel_ptr[v], count = grid_voxel_ptr[v+1] - start;
+    // Bound the work even for a dense grid voxel. Stratify across the whole list.
+    uint taps = min(count, 12u);
+    vec3 sum = vec3(0);
+    float den = 0;
+    for (uint i = 0; i < taps; ++i) {
+        GpuPatchField pf = patches[grid_patch_idx[start + ((2*i+1)*count)/(2*taps)]];
+        vec3 d = pf.centroid_radius.xyz - p;
+        float d2 = max(dot(d,d), EPS * EPS);
+        vec3 wi = d * inversesqrt(d2);
+        float weight = max(dot(n, wi), 0.0) * max(dot(-wi, pf.normal_area.xyz), 0.0);
+        float r = pf.centroid_radius.w;
+        weight *= pf.normal_area.w / (d2 + r*r);
+        sum += weight * pf.irradiance_pad.rgb;
+        den += weight;
+    }
+    // A surface patch stores incident E. Blend it as a near-field estimate, with the visible
+    // outgoing lobes dominating away from the surface and through sparse grid regions.
+    if (den > 1e-6) {
+        float amount = 0.16 * den / (1.0 + den);
+        e = mix(e, vec4(sum / den, dot(sum / den, vec3(.2126, .715, .0724))), amount);
+    }
+    return e;
+}
+
+const vec3 albedo[8] = vec3[8](vec3(.83), vec3(.24,.29,.36), vec3(.88,.49,.14), vec3(.045,.08,.125),
+                               vec3(.08,.7,.84), vec3(.032,.27,.42), vec3(.98,.53,.08), vec3(.038,.047,.058));
+
+vec3 reflected(vec3 p, vec3 d, vec3 fallback) {
+    RayHit h = closest(combined_tlas, p, d);
+    if (!h.hit) return eval_env_sky(d);
+    if (h.cell_id == ACTOR_ID) return albedo[int(curr_verts[3u*h.tri_id].normal_material.w)] * fallback;
+    GpuTriangleMeta t = tris[h.tri_id];
+    GpuMaterial m = mats[t.ids0.x];
+    vec3 rho = tri_base_colour(t, m, tri_uv_at(t, barycentric(h.bary)));
+    vec3 n = faceforward(t.geo_n_v1.xyz, d, t.geo_n_v1.xyz);
+    vec3 hit = p + d * h.t;
+    return m.emitted_roughness.xyz + BOLT_INV_PI * rho *
+           (tri_field_irradiance[h.tri_id].xyz + direct(combined_tlas, hit, n, -d, 0.0));
+}
+
+void shade_actor(uint idx, vec2 pixel, uint tri, vec3 b) {
+    uint i = tri * 3u;
+    Vertex a = curr_verts[i], c = curr_verts[i+1], d = curr_verts[i+2];
+    vec3 local = b.x*a.position_part.xyz + b.y*c.position_part.xyz + b.z*d.position_part.xyz;
+    vec3 p = transform(model, local, 1);
+    vec3 old = b.x*prev_verts[i].xyz + b.y*prev_verts[i+1].xyz + b.z*prev_verts[i+2].xyz;
+    reproject(idx, pixel, transform(prior, old, 1));
+    vec3 normal = b.x*a.normal_material.xyz + b.y*c.normal_material.xyz + b.z*d.normal_material.xyz;
+    vec3 n = normalize(transform(model, normal, 0));
+    vec3 view = normalize(pc.cam.eye_tanx.xyz - p);
+    if (dot(n, view) < 0.0) n = -n;
+    int finish = int(a.normal_material.w);
+    bool metal = finish >= 1 && finish <= 3;
+    vec4 e = gather(p, n);
+    indirect[idx] = vec4(e.rgb, n.x);
+    vec3 L = BOLT_INV_PI * albedo[finish] * (e.rgb + direct(combined_tlas, p, n, view, metal ? .72 : 0.0));
+    if (metal) {
+        vec3 r = reflect(-view, n);
+        vec3 spec = reflected(p + n * EPS, r, e.rgb * BOLT_INV_PI);
+        vec3 f = mix(albedo[finish], vec3(1), pow(1.0 - clamp(dot(view,n), 0.0, 1.0), 5.0));
+        L = 0.56 * L + 0.62 * f * spec;
+    }
+    if (finish == 4) L += vec3(.08, 2.4, 3.6);
+    result[idx] = vec4(L, e.w);
+}
+
+// A conservative box for all poses including the trailing cape.
+bool intersects(vec3 p, vec3 d, float dist) {
+    vec3 half_ext = base_scale.w * vec3(.79, .9, .79);
+    vec3 delta = base_scale.xyz + vec3(0, .87 * base_scale.w, 0) - p;
+    vec3 inv = 1.0 / mix(d, vec3(1e-20), lessThan(abs(d), vec3(1e-20)));
+    vec3 a = (delta - half_ext) * inv, b = (delta + half_ext) * inv;
+    vec3 lo = min(a,b), hi = max(a,b);
+    return max(max(lo.x, lo.y), max(lo.z, 0.0)) < min(min(hi.x, hi.y), min(hi.z, dist));
+}
+
+float contact(vec3 p, vec3 n) {
+    float radius = .27 * base_scale.w;
+    vec3 rel = (p - base_scale.xyz) / base_scale.w;
+    if (dot(rel.xz, rel.xz) > 1.1 || rel.y > 2.0 || rel.y < -.3) return 0.0;
+    vec3 tangent = normalize(cross(n, abs(n.y) > .9 ? vec3(1,0,0) : vec3(0,1,0)));
+    vec3 side = .48 * tangent + .36 * cross(n, tangent);
+    float a = actor_distance(p, n * .8 + side, radius);
+    float b = actor_distance(p, n * .8 - side, radius);
+    return 1.0 - .5 * (smoothstep(0.0, radius, a) + smoothstep(0.0, radius, b));
+}
+
+void shade_room(uint idx, vec2 pixel, uint tri, vec3 b) {
+    vec3 rgb = vec3(room_rgb[3*idx], room_rgb[3*idx+1], room_rgb[3*idx+2]);
+    if (tri == BOLT_INVALID_ID) {
+        vec3 d = bolt_camera_ray_dir(pc.cam, uint(pixel.x), uint(pixel.y), .5, .5);
+        reproject(idx, pixel, previous.eye_tanx.xyz + d);
+        result[idx] = vec4(rgb, 0);
+        return;
+    }
+    GpuTriangleMeta t = tris[tri];
+    vec3 p = b.x*t.p0_u0.xyz + b.y*t.p1_v0.xyz + b.z*t.p2_u1.xyz;
+    reproject(idx, pixel, p);
+    if (t.ids0.w >= 0) {
+        result[idx] = vec4(rgb, 0);
+        return;
+    }
+    vec3 n = faceforward(t.geo_n_v1.xyz, p - pc.cam.eye_tanx.xyz, t.geo_n_v1.xyz);
+    p += n * EPS;
+    vec3 blocked = vec3(0), total = vec3(0);
+    for (uint i = 0; i < lamp_count(); ++i) {
+        int light;
+        BoltLampDraw l = lamp(i, p, vec3(1.0/3.0), light);
+        float c = dot(n, l.direction);
+        if (c <= 0.0 || bolt_max3(l.value) <= 0.0 || l.distance <= EPS) continue;
+        vec3 e = c * l.value;
+        total += e;
+        if (intersects(p, l.direction, l.distance) && actor_distance(p, l.direction, l.distance) < l.distance)
+            blocked += e;
+    }
+    float ao = contact(p, n);
+    // Preserve the Flight estimate of the indirect share in shadow. Contact rays attenuate both.
+    vec3 loss = blocked / max(total + tri_field_irradiance[tri].rgb, vec3(1e-6));
+    result[idx] = vec4(rgb * (1.0 - min(loss, vec3(.96))) * (1.0 - .65 * ao), ao);
+}
+
+void main() {
+    if (PASS == 0u) {
+        bake(gl_GlobalInvocationID);
+        return;
+    }
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, pc.cam.dims.xy))) return;
+    uvec4 v = imageLoad(vis_img, ivec2(pixel));
+    bool actor = v.x != BOLT_INVALID_ID && (v.x & 0x80000000u) != 0u;
+    uint idx = pixel.y * pc.cam.dims.x + pixel.x;
+    vec3 b = barycentric(uintBitsToFloat(v.zw));
+    if (PASS == 1u && actor) shade_actor(idx, vec2(pixel)+.5, v.y, b);
+    if (PASS == 2u && !actor) shade_room(idx, vec2(pixel)+.5, v.y, b);
+}
