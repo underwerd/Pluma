@@ -518,6 +518,158 @@ namespace {
     }
 
 
+    // One request per distinct sector of one warp instruction. Buffer bases are synthetic,
+    // line aligned and contiguous. The low bits hold the sector number within that layout.
+    enum Stream : U { Weight, Index, Header, X, Source, Dest, Rhs, Partial };
+    constexpr U store = 1u << 31, kind_shift = 28, address_mask = (1u << kind_shift) - 1;
+    struct Trace {
+        std::vector<U> sectors;
+        U next = 0;
+        U reserve(Stream kind, Count bytes) {
+            U base = next;
+            next += 4 * ((bytes + 127) / 128);
+            require(next <= address_mask, "trace exceeds sector address space");
+            return base | (U(kind) << kind_shift);
+        }
+        U x, src, dst, b, partial, groups;
+        explicit Trace(U n)
+            : x(reserve(X, 16ull * n)), src(reserve(Source, 16ull * n)), dst(reserve(Dest, 16ull * n)),
+              b(reserve(Rhs, 16ull * n)), partial(reserve(Partial, 4 * 32 * partial_groups(n))),
+              groups(partial_groups(n)) {}
+        void span(U base, U start, U end) {
+            for (U s = start; s < end; ++s)
+                sectors.push_back(base + s);
+        }
+        void reduce(U n) {
+            // Grid-stride loops in increasing k, followed by workgroup partials.
+            for (U i = 0; i < n; i += 32) {
+                const U first = i / 2, end = (std::min(i + 32, n) + 1) / 2;
+                for (U buf : {dst, src, x | store, b, src | store})
+                    span(buf, first, end);
+            }
+            span(partial | store, 0, groups);
+        }
+    };
+
+    struct Lanes {
+        std::array<U, 32> ids;
+        U size = 0;
+        void push(U i) { ids[size++] = i; }
+        void sort() { std::sort(ids.begin(), ids.begin() + size); }
+        void issue(Trace& trace, U base, U shift) const {
+            U prev = UINT32_MAX;
+            for (U lane = 0; lane < size; ++lane) {
+                const U sector = ids[lane] >> shift;
+                if (prev != sector)
+                    trace.sectors.push_back(base + sector);
+                prev = sector;
+            }
+        }
+    };
+
+    struct Gather {
+        Count steps = 0, active = 0, distinct = 0, sectors = 0, lines = 0, ideal32 = 0, ideal128 = 0, staged = 0;
+        void step(Trace& trace, U base, Lanes& x) {
+            ++steps;
+            active += x.size;
+            ideal32 += (x.size + 1) / 2;
+            ideal128 += (x.size + 7) / 8;
+            x.sort();
+            for (U i = 0; i < x.size; ++i) {
+                const U v = x.ids[i], prev = i ? x.ids[i - 1] : UINT32_MAX;
+                distinct += v != prev;
+                lines += (v >> 3) != (prev >> 3);
+                if ((v >> 1) != (prev >> 1)) {
+                    trace.sectors.push_back(base + (v >> 1));
+                    ++sectors;
+                }
+            }
+        }
+        void report(char id, U lanes) const {
+            if (!steps)
+                return;
+            std::cout << "warp " << id << " b=" << lanes << " steps=" << steps << " active=" << active
+                      << " distinct=" << distinct << " sec=" << sectors << " lines=" << lines << " i32=" << ideal32
+                      << " i128=" << ideal128 << " staged=" << staged << " use=" << 1200.0L * distinct / (32 * sectors)
+                      << " lane=" << 100.0L * active / (32 * steps) << '\n';
+        }
+    };
+
+    void trace_matrix(Trace& t, const Matrix& m, bool half) {
+        const auto& rb = m.buckets;
+        const U info = t.reserve(Header, 16 * m.rows.size());
+        const U index = t.reserve(Index, 4 * m.nnz());
+        const U weight = t.reserve(Weight, m.weight_bytes(half));
+        const bool h = m.id == 'H';
+        const U x = h ? t.src : t.x, input = h ? t.src : t.dst, output = h ? t.x : t.dst;
+        // H half2[j/2] gives the same sector as a 2-byte element j.
+        const U shift = (h ? 3 : 1) + U(half);
+        Count visited = 0;
+        for (U lanes : {1u, 8u, 32u}) {
+            const U start = lanes == 1 ? rb.b1_offset : lanes == 8 ? rb.b8_offset : rb.b32_offset;
+            const U count = lanes == 1 ? rb.b1_count : lanes == 8 ? rb.b8_count : rb.b32_count;
+            Gather g;
+            for (U first = start; first < start + count; first += 32 / lanes) {
+                const U end = std::min(start + count, first + 32 / lanes);
+                t.span(info, first / 2, (end + 1) / 2);
+                const auto& front = m.rows[first];
+                const U len = front.end - front.begin;
+                bool staged = m.id == 'F' && lanes == 1 && end - first == 32;
+                if (m.id == 'F' && lanes == 1)
+                    t.sectors.push_back(info + first / 2);  // finfo broadcast
+                Lanes targets;
+                for (U i = first; i < end; ++i) {
+                    const Row& r = m.rows[i];
+                    staged &= r.end - r.begin == len && r.begin == front.begin + (i - first) * len;
+                    targets.push(r.target);
+                }
+                if (staged) {
+                    ++g.staged;
+                    for (U j = front.begin; j < front.begin + 32 * len; j += 32) {
+                        t.span(index, j / 8, (j + 31) / 8 + 1);
+                        t.span(weight, j >> shift, ((j + 31) >> shift) + 1);
+                    }
+                }
+                for (U step = 0;; step += lanes) {
+                    Lanes indices, cols;
+                    for (U i = first; i < end; ++i) {
+                        const auto& r = m.rows[i];
+                        for (U j = r.begin + step; j < std::min(r.end, r.begin + step + lanes); ++j) {
+                            indices.push(j);
+                            cols.push(m.col[j]);
+                        }
+                    }
+                    if (!cols.size)
+                        break;
+                    if (!staged) {
+                        indices.sort();
+                        indices.issue(t, index, 3);
+                        indices.issue(t, weight, shift);
+                    }
+                    g.step(t, x, cols);
+                }
+                targets.sort();
+                targets.issue(t, input, 1);
+                targets.issue(t, output | store, 1);
+            }
+            visited += g.active;
+            if (half)
+                g.report(m.id, lanes);
+        }
+        require(visited == m.nnz(), "warp trace does not cover CSR");
+    }
+
+    Trace trace_round(const Matrices& matrices, U n, bool half) {
+        Trace trace(n);
+        for (const Matrix& m : matrices)
+            trace_matrix(trace, m, half);
+        trace.reduce(n);
+        std::cout << "trace " << (half ? 16 : 32) << " sectors=" << trace.sectors.size() << " ws=" << 32ull * trace.next
+                  << std::endl;
+        return trace;
+    }
+
+
     void audit(const VkContext& ctx, const std::string& name, int n, int k) {
         std::cout << "scene " << name << " n=" << n << " K=" << k << std::endl;
         Upload single(ctx), half(ctx);
@@ -541,6 +693,8 @@ namespace {
         precision(solver, single, lamp, matrices, ref);
         structure(matrices[0], single.t.entry_count);
         structure(matrices[1], size);
+        for (bool is_half : {true, false})
+            trace_round(matrices, size, is_half);
     }
 }  // namespace
 
