@@ -24,7 +24,7 @@ namespace bolt::vk {
         constexpr uint32_t cell_limit = 1024, item_limit = 1u << 22;
         struct Header {
             char magic[8] = {'P', 'L', 'U', 'M', 'A', 'G', 'P', 'U'};
-            uint32_t version = 1, endian = 0x01020304;
+            uint32_t version = 2, endian = 0x01020304;
             uint64_t bytes = 0;
             uint32_t crc = 0, header_crc = 0;
         };
@@ -125,9 +125,6 @@ namespace bolt::vk {
             auto& f = a.faces;
             auto& num = a.numbering;
             fields(io, num.entry_count, num.unknown_count);
-            io.count(num.in_global, cell_limit, 4);
-            for (auto& in : num.in_global)
-                table(io, in);
             tables(io, a.face_cell_of, a.handover.rows, a.handover.cols, a.handover.vals, f.cell_K, f.face_start,
                    f.face_nu, f.face_nv, f.piece_entry_start);
             io.count(f.regions, cell_limit, 8);
@@ -162,14 +159,18 @@ namespace bolt::vk {
                     table(io, bin);
             }
 
-            auto& r = s.relation;
-            auto& h = s.cached.H;
-            fields(io, r.entries, r.unknowns);
-            tables(io, r.col_start, r.col_in, r.col_weight, h.start, h.cols, h.vals, s.source, s.laid_in, s.cells,
-                   s.targets, s.rows, s.columns, s.weights, s.records);
-            auto& b = s.buckets;
-            fields(io, b.total_rows, b.non_empty_rows, b.empty_rows, b.b1_offset, b.b1_count, b.b8_offset, b.b8_count,
-                   b.b32_offset, b.b32_count, b.b1_nnz, b.b8_nnz, b.b32_nnz, b.total_nnz);
+            auto buckets = [&](auto& b) {
+                fields(io, b.total_rows, b.non_empty_rows, b.empty_rows, b.b1_offset, b.b1_count, b.b8_offset,
+                       b.b8_count, b.b32_offset, b.b32_count, b.b1_nnz, b.b8_nnz, b.b32_nnz, b.total_nnz);
+            };
+            fields(io, s.has_relation);
+            table(io, s.is_in);
+            for (auto* link : {&s.relation, &s.h}) {
+                tables(io, link->rows, link->columns, link->weights, link->records);
+                buckets(link->buckets);
+            }
+            tables(io, s.source, s.laid_in, s.cells, s.targets, s.rows, s.columns, s.weights, s.records);
+            buckets(s.buckets);
             tables(io, s.ranges, s.patches, s.irradiance, s.grids, s.voxels, s.refs, s.sides, s.samples, s.places);
             fields(io, s.projected, s.place_draws, s.beams, s.sheets);
         }
@@ -191,10 +192,9 @@ namespace bolt::vk {
             require(num.entry_count > 0 && num.unknown_count >= num.entry_count && num.unknown_count <= (1 << 22),
                     "invalid numbering");
             const size_t e = num.entry_count, n = num.unknown_count;
-            require(num.in_global.size() == s.cells.size() && a.face_cell_of.size() == s.cells.size(),
-                    "inconsistent cell numbering");
-            for (const auto& in : num.in_global)
-                indices(in, e);
+            require(a.face_cell_of.size() == s.cells.size() && s.is_in.size() == n && s.has_relation <= 1,
+                    "inconsistent cell numbering or IN mask");
+            indices(s.is_in, 2);
             require(ho.rows.size() == ho.vals.size() && ho.cols.size() == ho.vals.size(), "invalid handover");
             indices(ho.rows, e);
             indices(ho.cols, e);
@@ -230,33 +230,37 @@ namespace bolt::vk {
                 }
             }
 
-            const auto& r = s.relation;
-            require(r.col_in.size() == r.col_weight.size(), "G weights mismatch");
-            if (s.links()) {
-                require(size_t(r.entries) == e && size_t(r.unknowns) == n, "invalid G numbering");
-                offsets(r.col_start, n, r.col_in.size());
-                indices(r.col_in, n);
-            } else {
-                require(r.col_in.empty(), "missing G offsets");
+            auto check_buckets = [](const RowBuckets& b, size_t rows, size_t nnz, size_t records) {
+                require(b.total_nnz == nnz && b.total_rows == rows && b.non_empty_rows == records &&
+                            b.non_empty_rows + size_t(b.empty_rows) == rows && !b.b1_offset &&
+                            b.b8_offset == b.b1_count && b.b32_offset == size_t(b.b8_offset) + b.b8_count &&
+                            size_t(b.b32_offset) + b.b32_count == b.non_empty_rows,
+                        "invalid row buckets");
+            };
+            require(s.has_relation || s.relation.columns.empty(), "unexpected G columns");
+            for (const auto* link : {&s.relation, &s.h}) {
+                const bool scalar = link == &s.h;
+                const size_t count = scalar ? e : n, nnz = link->columns.size();
+                offsets(link->rows, count, nnz);
+                indices(link->columns, count);
+                const size_t words = scalar ? (s.fp16 ? (nnz + 1) / 2 : nnz) : nnz * (s.fp16 ? 2 : 4);
+                require(link->weights.size() == words, "bad packed link size");
+                check_buckets(link->buckets, count, nnz, link->records.size());
+                for (const auto& r : link->records)
+                    require(r.target < count && r.cell == r.target && r.begin < r.end &&
+                                r.begin == link->rows[r.target] && r.end == link->rows[r.target + 1],
+                            "bad link bucket");
             }
-            const auto& h = s.cached.H;
-            offsets(h.start, e, h.cols.size());
-            indices(h.cols, e);
-            require(h.vals.size() == h.cols.size(), "H weights mismatch");
 
             require(s.source.size() == n && (s.laid_in.empty() || s.laid_in.size() == n) && s.reference_u.size() == n &&
                         !s.cells.empty(),
                     "invalid solver vectors");
-            const auto& b = s.buckets;
             const size_t rows = s.targets.size(), nnz = s.columns.size();
             offsets(s.rows, rows, nnz);
             indices(s.targets, n);
             indices(s.columns, n);
-            require(s.weights.size() == nnz * (s.fp16 ? 2 : 4) && b.total_nnz == nnz && b.total_rows == rows &&
-                        b.non_empty_rows == s.records.size() && b.non_empty_rows + size_t(b.empty_rows) == rows &&
-                        !b.b1_offset && b.b8_offset == b.b1_count && b.b32_offset == size_t(b.b8_offset) + b.b8_count &&
-                        size_t(b.b32_offset) + b.b32_count == b.non_empty_rows,
-                    "invalid F layout");
+            require(s.weights.size() == nnz * (s.fp16 ? 2 : 4), "invalid F weights");
+            check_buckets(s.buckets, rows, nnz, s.records.size());
             for (const auto& c : s.cells)
                 require(size_t(c.row_begin) + c.row_count <= rows && size_t(c.nnz_begin) + c.nnz_count <= nnz,
                         "invalid cell slice");
@@ -364,8 +368,8 @@ namespace bolt::vk {
     }  // namespace
 
     void capture_tables(FrameSnapshot& s, const VkContext& ctx, const Scene& scene, const GpuScene& gpu,
-                        const AssembledScene& assembled, const EntryRelation* relation, const GpuCellAssetTable& assets,
-                        const GpuFlightField& field, const GpuUnfoundCaustics& caustics) {
+                        const AssembledScene& assembled, const GpuCellAssetTable& assets, const GpuFlightField& field,
+                        const GpuUnfoundCaustics& caustics) {
         const auto& m = gpu.info;
         s.info = m;
         s.camera = make_gpu_camera(scene.camera, m.scene_radius);
@@ -411,7 +415,6 @@ namespace bolt::vk {
         auto& a = s.transport;
         a.numbering.entry_count = assembled.numbering.entry_count;
         a.numbering.unknown_count = assembled.numbering.unknown_count;
-        a.numbering.in_global = assembled.numbering.in_global;
         a.face_cell_of = assembled.face_cell_of;
         a.handover = assembled.handover;
         const auto& src = assembled.faces;
@@ -435,13 +438,6 @@ namespace bolt::vk {
                 dst.planes.push_back({frame.m, rect.origin, frame.t1, true, frame.t2});
             }
         }
-        if (relation) {
-            s.relation.entries = relation->entries;
-            s.relation.unknowns = relation->unknowns;
-            s.relation.col_start = relation->col_start;
-            s.relation.col_in = relation->col_in;
-            s.relation.col_weight = relation->col_weight;
-        }
         s.targets = assets.host_row_target;
         s.rows = assets.host_row_ptr;
         s.records = assets.host_bucket_info;
@@ -464,6 +460,24 @@ namespace bolt::vk {
         s.place_draws = caustics.place_draws;
         s.beams = caustics.beams;
         s.sheets = caustics.sheets;
+    }
+
+    void capture_links(FrameSnapshot& s, const VkContext& ctx, const GpuTransportLinks& links) {
+        require(s.fp16 == links.fp16_weights, "inconsistent transport precision");
+        s.has_relation = links.has_relation;
+        capture(ctx, links.is_in_entry, s.is_in, links.unknown_count);
+        auto& g = s.relation;
+        g.buckets = links.g_buckets;
+        capture(ctx, links.g_row_ptr, g.rows, links.unknown_count + 1);
+        capture(ctx, links.g_col_idx, g.columns, links.g_nnz);
+        capture(ctx, s.fp16 ? links.g_val_rgb_f16 : links.g_val_rgb, g.weights, size_t(links.g_nnz) * (s.fp16 ? 2 : 4));
+        capture(ctx, links.g_bucket_info, g.records, g.buckets.non_empty_rows);
+        auto& h = s.h;
+        h.buckets = links.h_buckets;
+        capture(ctx, links.h_row_ptr, h.rows, links.entry_count + 1);
+        capture(ctx, links.h_col_idx, h.columns, links.h_nnz);
+        capture(ctx, links.h_vals, h.weights, s.fp16 ? (links.h_nnz + 1) / 2 : links.h_nnz);
+        capture(ctx, links.h_bucket_info, h.records, h.buckets.non_empty_rows);
     }
 
     uint32_t snapshot_crc(const std::vector<float>& rgb) {
@@ -750,7 +764,16 @@ namespace bolt::vk {
         auto& g = gpu.scene;
         require(!g.tri_meta && !gpu.assets.cell_descs, "destination already in use");
         Upload upload(ctx);
-        std::vector<uint32_t> packed;
+        std::vector<uint32_t> packed_f, packed_g, packed_h;
+        auto weights = [&](GpuBuffer& dst, const std::vector<uint32_t>& src, std::vector<uint32_t>& packed,
+                           uint64_t& bytes) {
+            if (fp16 && !s.fp16) {
+                packed.resize((src.size() + 1) / 2);
+                for (size_t i = 0; i < src.size(); ++i)
+                    packed[i / 2] |= half(src[i]) << ((i % 2) * 16);
+            }
+            upload.add(dst, packed.empty() ? src : packed, bytes);
+        };
         if (stage != SnapshotStage::Solve) {
             g.info = s.info;
             g.host_cell_tri_offset = s.offsets;
@@ -790,14 +813,28 @@ namespace bolt::vk {
             upload.add(a.row_ptr, s.rows, a.vram_bytes);
             upload.add(a.col_idx, s.columns, a.vram_bytes);
             upload.add(a.bucket_info, s.records, a.vram_bytes);
-            if (fp16 && !s.fp16) {
-                packed.resize(s.weights.size() / 2);
-                for (size_t i = 0; i < packed.size(); ++i)
-                    packed[i] = half(s.weights[2 * i]) | (half(s.weights[2 * i + 1]) << 16);
+            weights(fp16 ? a.val_rgb_f16 : a.val_rgb, s.weights, packed_f, a.vram_bytes);
+            auto& links = gpu.links;
+            links.fp16_weights = fp16;
+            links.unknown_count = a.unknown_count;
+            links.entry_count = a.entry_count;
+            links.has_relation = s.has_relation;
+            links.g_buckets = s.relation.buckets;
+            links.g_nnz = s.relation.columns.size();
+            auto& bytes = links.vram_bytes;
+            upload.add(links.is_in_entry, s.is_in, bytes);
+            upload.add(links.g_row_ptr, s.relation.rows, bytes);
+            upload.add(links.g_col_idx, s.relation.columns, bytes);
+            upload.add(links.g_bucket_info, s.relation.records, bytes);
+            weights(fp16 ? links.g_val_rgb_f16 : links.g_val_rgb, s.relation.weights, packed_g, bytes);
+            if (stage == SnapshotStage::Solve) {
+                links.h_buckets = s.h.buckets;
+                links.h_nnz = s.h.columns.size();
+                upload.add(links.h_row_ptr, s.h.rows, bytes);
+                upload.add(links.h_col_idx, s.h.columns, bytes);
+                upload.add(links.h_bucket_info, s.h.records, bytes);
+                weights(links.h_vals, s.h.weights, packed_h, bytes);
             }
-            upload.add(fp16 ? a.val_rgb_f16 : a.val_rgb, packed.empty() ? s.weights : packed, a.vram_bytes);
-            if (stage == SnapshotStage::Solve)
-                gpu.links = upload_transport_links(ctx, s.cached, s.transport, s.links(), fp16);
         }
         if (stage == SnapshotStage::All || stage == SnapshotStage::Read) {
             auto& f = gpu.field;

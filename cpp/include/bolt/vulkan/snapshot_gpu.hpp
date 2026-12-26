@@ -39,11 +39,16 @@ namespace bolt::vk {
         std::vector<SpotLamp> shadow_lamps;  // original angles, avoiding acos(cos(angle))
         std::vector<uint32_t> opaque_triangles;
 
-        // Only fields consumed by TransportBuilderGpu and upload_transport_links are populated.
+        // The geometry inputs of TransportBuilderGpu plus the solver's ready-to-bind CSR layouts.
         AssembledScene transport;
-        EntryRelation relation;
-        Transport cached;  // dump's H CSR for isolated solve only
-        const EntryRelation* links() const { return relation.col_start.empty() ? nullptr : &relation; }
+        struct LinkTable {
+            std::vector<uint32_t> rows, columns, weights;
+            std::vector<GpuBucketRecord> records;
+            RowBuckets buckets{};
+        };
+        LinkTable h, relation;  // h is consumed exclusively by solve-only replay
+        uint32_t has_relation = 0;
+        std::vector<uint32_t> is_in;
         std::vector<Colour> source, laid_in;
         std::vector<GpuCellDesc> cells;
         std::vector<uint32_t> targets, rows, columns, weights;
@@ -64,8 +69,9 @@ namespace bolt::vk {
 
     // Capture the exact uploaded layouts once, including precomputed complementary light.
     void capture_tables(FrameSnapshot& s, const VkContext& ctx, const Scene& scene, const GpuScene& gpu,
-                        const AssembledScene& assembled, const EntryRelation* relation, const GpuCellAssetTable& assets,
-                        const GpuFlightField& field, const GpuUnfoundCaustics& caustics);
+                        const AssembledScene& assembled, const GpuCellAssetTable& assets, const GpuFlightField& field,
+                        const GpuUnfoundCaustics& caustics);
+    void capture_links(FrameSnapshot& s, const VkContext& ctx, const GpuTransportLinks& links);
     uint32_t snapshot_crc(const std::vector<float>& rgb);
     void save_snapshot(const std::filesystem::path& path, const FrameSnapshot& snapshot);
     FrameSnapshot load_snapshot(const std::filesystem::path& path);

@@ -232,8 +232,23 @@ namespace {
             if (builder) {
                 builder->run();
                 if (!gpu.links.h_row_ptr) {
-                    gpu.links = builder->build_solver_links(a, relation, fp16);
-                    static_links_ms = gpu.links.upload_ms - builder->last_stats().pack_wall_ms;
+                    auto first = builder->build_solver_links(a, relation, fp16);
+                    static_links_ms = first.upload_ms - builder->last_stats().pack_wall_ms;
+                    if (gpu.links.is_in_entry) {
+                        // The snapshot owns G and IN. Adopt just the fresh GPU H from the first pack.
+                        auto& dst = gpu.links;
+                        dst.h_buckets = first.h_buckets;
+                        dst.h_nnz = first.h_nnz;
+                        std::swap(dst.h_row_ptr, first.h_row_ptr);
+                        std::swap(dst.h_col_idx, first.h_col_idx);
+                        std::swap(dst.h_vals, first.h_vals);
+                        std::swap(dst.h_bucket_info, first.h_bucket_info);
+                        dst.vram_bytes +=
+                            dst.h_row_ptr.size + dst.h_col_idx.size + dst.h_vals.size + dst.h_bucket_info.size;
+                        destroy_transport_links(ctx, first);
+                    } else {
+                        gpu.links = first;
+                    }
                 } else
                     builder->repack_solver_links(gpu.links);
             }
@@ -274,7 +289,9 @@ namespace {
                     gpu.links.g_nnz, static_cast<unsigned long long>(t.rays_traced), builder ? 32 : 0, static_links_ms,
                     result.solve.rounds);
         if (dump)
-            s.cached.H = builder->download_transport().H;
+            capture_links(s, ctx, gpu.links);
+        else if (builder && gpu.links.h_nnz != s.h.columns.size())
+            throw std::runtime_error("rebuilt H count differs from snapshot");
         return result;
     }
 
@@ -375,7 +392,7 @@ namespace {
             Reader reader(rf.carrier(), inputs, options);
             gpu.caustics = upload_unfound_caustics(ctx, *rf.scene, rf.carrier(), gpu.scene, reader);
         }
-        capture_tables(s, ctx, *rf.scene, gpu.scene, a, relation, gpu.assets, gpu.field, gpu.caustics);
+        capture_tables(s, ctx, *rf.scene, gpu.scene, a, gpu.assets, gpu.field, gpu.caustics);
         auto result = run(gpu, s, o, a, relation, *rf.scene);
         // Same CPU comparison as vk_read_scene, kept separate from replay-vs-live error.
         SolveOptions cpu;
@@ -443,7 +460,7 @@ namespace {
                         o.interval ? o.interval : s.check_interval, s.with_caustics,
                         double(fs::file_size(o.replay)) / 1e6, s.cpu_setup_ms, load_ms, upload_ms,
                         gpu.scene.blas_build_ms, gpu.scene.tlas_build_ms, load_ms + upload_ms);
-            auto result = run(gpu, s, o, s.transport, s.links(), lamps);
+            auto result = run(gpu, s, o, s.transport, nullptr, lamps);
             check(s, o, result);
         }
         return 0;
