@@ -1122,10 +1122,11 @@ namespace {
             }
         };
         using Results = std::vector<GpuLayers>;
-        void verify(const TauCapture::Batch& b, const Results& out, size_t& overflow, size_t& recovered, size_t& hits) {
+        void verify(const std::vector<Piece>& pieces, std::span<const Ray> rays, const Results& out, size_t& overflow,
+                    size_t& recovered, size_t& hits) {
             std::vector<std::array<Vec3, 3>> triangles;
             std::vector<int> planes, ids;
-            for (auto& p : b.pieces) {
+            for (auto& p : pieces) {
                 if (p.face < 0)
                     ids.push_back(int(planes.size()));
                 triangles.push_back(p.p);
@@ -1133,8 +1134,8 @@ namespace {
             }
             bolt::detail::TriangleTree tree(triangles, planes, std::move(ids));
             bolt::detail::TriangleTree::Layers expected;
-            for (size_t i = 0; i < b.rays.size(); ++i) {
-                auto& r = b.rays[i];
+            for (size_t i = 0; i < rays.size(); ++i) {
+                auto& r = rays[i];
                 tree.all_hits(r.origin, r.direction, r.t_max, &expected);
                 if (r.t_min > 0)
                     std::erase_if(expected, [&](auto h) { return h.first <= r.t_min; });
@@ -1160,22 +1161,44 @@ namespace {
         }
         // The same production module runs with and without recovery. Each mode
         // reuses resident rays, clipped pieces, tree, result stride and dispatch size.
-        void study(AuditFrame& f, const Options& opt) {
+        void study(AuditFrame& f, const Options& opt, bool region) {
             const auto& ctx = f.ctx;
             const auto& g = f.gpu;
             Resources pipes(ctx);
             auto& a = pipes.pipeline("bench_rt_multihit.comp", sizeof(Push), layout(), 0);
             auto& b = pipes.pipeline("bench_rt_multihit.comp", sizeof(Push), layout(), 1);
             auto& cd = pipes.pipeline("cell_tau_build.comp", sizeof(Push), layout());
-            std::vector<uint32_t> global(g.host_tri_meta.size(), NONE);
-            for (size_t i = 0; i < global.size(); ++i)
-                global.at(g.host_tri_meta[i].orig_tri_idx) = uint32_t(i);
+            std::vector<uint32_t> global;
+            // Region is a geometry control. Its BLAS primitives are already
+            // clipped boundary triangles, not parents of scene surfaces.
+            // Use the actual AS inputs in order and one piece per primitive.
+            using Vertex = std::array<float, 4>;
+            std::vector<Vertex> boundary;
+            std::vector<Piece> faces;
+            if (region) {
+                require(g.region_vertices.size % 48 == 0, "invalid region vertex layout");
+                boundary = download<Vertex>(ctx, g.region_vertices, g.region_vertices.size / sizeof(Vertex));
+                faces.resize(boundary.size() / 3);
+                global.resize(faces.size());
+                std::iota(global.begin(), global.end(), 0u);
+            } else {
+                global.resize(g.host_tri_meta.size(), NONE);
+                for (size_t i = 0; i < global.size(); ++i)
+                    global.at(g.host_tri_meta[i].orig_tri_idx) = uint32_t(i);
+            }
             size_t rays = 0, overflow = 0, recovered = 0, hits = 0;
-            std::array<size_t, 6> stored{};
-            std::array<double, 6> total{};
-            // Six matched trials per batch: Scene A/B/C/D and Region A/B.
-            for (auto& batch : f.tau->batches) {
-                Cell cell(batch.pieces, global);
+            std::array<size_t, 4> stored{};
+            std::array<double, 4> total{};
+            for (const auto& batch : f.tau->batches) {
+                for (size_t i = 0; i < faces.size(); ++i) {
+                    faces[i].triangle = faces[i].plane = int(i);
+                    for (size_t k = 0; k < 3; ++k) {
+                        auto v = boundary[3 * i + k];
+                        faces[i].p[k] = Vec3{v[0], v[1], v[2]} - batch.origin;
+                    }
+                }
+                const auto& geometry = region ? faces : batch.pieces;
+                Cell cell(geometry, global);
                 require(!cell.local.empty(), "empty formula cell submitted");
                 Resources inputs(ctx);
                 auto& ray = inputs.upload(batch.rays);
@@ -1189,9 +1212,8 @@ namespace {
                 rays += n;
                 Push pc{batch.origin, n, cell.first, uint32_t(cell.heads.size()), 0};
                 uint32_t repeats = std::clamp(262144u / n, 1u, 64u);
-                for (int mode = 0; mode < 6; ++mode) {
-                    bool region = mode >= 4;
-                    auto& p = mode % 4 == 0 ? a : mode % 4 == 1 ? b : cd;
+                for (int mode = 0; mode < 4; ++mode) {
+                    auto& p = mode == 0 ? a : mode == 1 ? b : cd;
                     inputs.tlas(p, region ? g.region_tlas : g.scene_tlas);
                     inputs.buffer(p, 1, region ? g.cell_region_tri_offset : g.cell_tri_offset);
                     inputs.buffer(p, 2, ray);
@@ -1220,15 +1242,16 @@ namespace {
                     for (const auto& r : records)
                         stored[mode] += r.count;
                     if (mode == 3)
-                        verify(batch, records, overflow, recovered, hits);
+                        verify(geometry, batch.rays, records, overflow, recovered, hits);
                 }
             }
-            std::printf("TAU rays=%zu cpuHits=%zu recovered=%zu replay=%zu\n", rays, hits, recovered, overflow);
+            const char* name = region ? "region" : "scene";
+            std::printf("TAU %s rays=%zu cpuHits=%zu recovered=%zu replay=%zu\n", name, rays, hits, recovered,
+                        overflow);
             if (rays)
-                for (int mode = 0; mode < 6; mode++)
-                    std::printf("HIT %s %c %.7f %.6f %.4f %zu\n", mode < 4 ? "scene" : "region", 'A' + mode % 4,
-                                total[mode], rays / (1e6 * total[mode]), total[mode] / total[mode < 4 ? 0 : 4],
-                                stored[mode]);
+                for (int mode = 0; mode < 4; mode++)
+                    std::printf("HIT %s %c %.7f %.6f %.4f %zu\n", name, 'A' + mode, total[mode],
+                                rays / (1e6 * total[mode]), total[mode] / total[0], stored[mode]);
         }
     }  // namespace tau
 
@@ -1341,7 +1364,8 @@ namespace {
                     (unsigned long long)ref.sharp_pixels, (unsigned long long)ref.sharp_fallback_pixels, o.trials);
         FlightProbe(f, o).audit(ref);
         coherence(f, o);
-        tau::study(f, o);
+        tau::study(f, o, false);
+        tau::study(f, o, true);
         async_study(f, o, ref);
     }
 }  // namespace
