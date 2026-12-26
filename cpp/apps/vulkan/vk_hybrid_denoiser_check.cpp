@@ -1,5 +1,6 @@
 // Matched-camera Flight comparison, temporal probes and path-traced reference.
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <climits>
 #include <cmath>
@@ -420,6 +421,55 @@ namespace {
         std::fflush(stdout);
     }
 
+    // Compare actual moving-camera samples to a double-precision CPU projection
+    // of the raster barycentrics. Check disocclusion without a global reset.
+    void motion_check(Flight& flight, const HybridDenoiserInput& input, const HybridDenoiserBuffers& b) {
+        const auto& cam = input.camera;
+        const size_t pixels = size_t(cam.width) * cam.height;
+        std::vector<uint32_t> vis;
+        Image depth;
+        flight.raster.download_visibility(flight.vis, vis, depth);
+        auto motion = download(flight.ctx, b.motion, 2*pixels);
+        auto stats = download(flight.ctx, b.moments, 4*pixels);
+        size_t samples = 0, outside = 0, reused = 0;
+        double max_error = 0;
+        for (size_t i = 0; i < pixels; ++i) {
+            double x = double(i % cam.width) + motion[2*i];
+            double y = double(i / cam.width) + motion[2*i+1];
+            bool offscreen = x < -0.5 || y < -0.5 || x >= cam.width - 0.5 || y >= cam.height - 0.5;
+            if (offscreen) {
+                ++outside;
+                if (stats[4*i+2] != 1) throw std::runtime_error("off-screen history reached the filter");
+            }
+            if (stats[4*i+2] > 1) ++reused;
+            if (offscreen || i % 13 != 0 || vis[4*i+1] >= input.scene.host_tri_meta.size()) continue;
+            const auto& t = input.scene.host_tri_meta[vis[4*i+1]];
+            double u = std::bit_cast<float>(vis[4*i+2]), v = std::bit_cast<float>(vis[4*i+3]);
+            auto project = [&](const GpuCamera& c, PixelJitter j) {
+                double right = 0, up = 0, forward = 0;
+                for (int k = 0; k < 3; ++k) {
+                    double r = (1-u-v)*t.p0[k] + u*t.p1[k] + v*t.p2[k] - c.eye[k];
+                    right += c.right[k]*r;
+                    up += c.up[k]*r;
+                    forward += c.forward[k]*r;
+                }
+                return std::array<double, 2>{0.5*c.width*right/(forward*c.tan_half_x) - j[0],
+                                             -0.5*c.height*up/(forward*c.tan_half_y) - j[1]};
+            };
+            auto old = project(input.previous_camera, input.previous_jitter);
+            auto now = project(cam, input.jitter);
+            for (int k = 0; k < 2; ++k) {
+                double error = std::abs(old[k] - now[k] - motion[2*i+k]);
+                if (!std::isfinite(error)) throw std::runtime_error("invalid CPU motion reference");
+                max_error = std::max(max_error, error);
+            }
+            ++samples;
+        }
+        std::printf("dolly_samples=%zu dolly_max_px=%.9g offscreen_reset=%zu retained=%zu\n",
+                    samples, max_error, outside, reused);
+        if (max_error > 0.01) throw std::runtime_error("moving-camera reprojection error exceeds 0.01 px");
+    }
+
     void probes(const FrameSnapshot& s, Flight& flight, HybridDenoiserGpu& d) {
         const auto& scene = flight.gpu.scene;
         const auto& ctx = flight.ctx;
@@ -493,9 +543,14 @@ namespace {
         ctx.immediate_submit([&](VkCommandBuffer cmd){ d.record(cmd, dark, config); });
         if (check_reset() || output() != raw) throw std::runtime_error("motion rejection or composition failure");
 
+        config.atrous_passes = 3;
         render();
+        input.camera = viewpoint(cam, 0.75f, scene.info.scene_radius);
+        input.jitter = halton_jitter(3);
         render();
-        input.previous_camera = cam;
+        motion_check(flight, input, d.buffers());
+        input.previous_camera = input.camera;
+        input.previous_jitter = input.jitter;
         input.camera = viewpoint(cam, 10.f, scene.info.scene_radius);
         input.jitter = {};
         render();
