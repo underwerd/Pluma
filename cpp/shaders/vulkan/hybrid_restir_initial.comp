@@ -13,10 +13,23 @@ void main() {
         Surface s = surface_at(h, pixel);
         h.shading_normal = packSnorm4x8(vec4(s.n.diffuse, 0));
         uint rng = stream(i, 0u);
+        uint tile = stream(index_of(gl_WorkGroupID.xy), 6u);
+        // An independent pilot estimates proximity to the emitting geometry.
+        // Keep independent strata for close-ups where a few pixels can carry
+        // most of the frame's energy. Neither branch changes the marginal PMF.
+        bool shared_strata = false;
+        if (pc.light_count > 32u) {
+            uint pilot = min(uint(random01(tile) * float(pc.light_count)), pc.light_count - 1u);
+            shared_strata = distance(s.p, lights[pilot].origin) > 0.10 * info.aabb_min_radius.w;
+        }
         float sum = 0.0;
-        for (uint j = 0; j < pc.candidates; ++j) {
-            // Stratification over columns leaves the mixture PMF unchanged.
-            float u = (float(j) + random01(rng)) / float(pc.candidates);
+        for (uint j = 0; j < r.M; ++j) {
+            // For large tables, share eight jittered sub-strata per tile. Each
+            // pixel independently selects a sub-stratum, alias and barycentrics.
+            // The marginal within each column stratum is still uniform.
+            float jitter = random01(rng);
+            if (shared_strata) jitter = 0.125 * (floor(8.0 * jitter) + random01(tile));
+            float u = (float(j) + jitter) / float(r.M);
             uint col = min(uint(u * float(pc.light_count)), pc.light_count - 1u);
             Alias a = aliases[col];
             uint id = random01(rng) < a.threshold ? col : a.other;
