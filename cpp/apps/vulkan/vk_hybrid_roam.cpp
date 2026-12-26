@@ -236,8 +236,10 @@ namespace bolt::vk::roam {
 
     class Engine {
     public:
-        Engine(const VkContext& ctx, const fs::path& dir)
-            : ctx_(ctx), dir_(dir), presenter_(ctx), raster_(ctx), reader_(ctx), denoiser_(ctx) {}
+        Engine(const VkContext& ctx, const fs::path& dir, uint32_t pt_batch, uint64_t pt_stream)
+            : ctx_(ctx), dir_(dir), presenter_(ctx), raster_(ctx), reader_(ctx), denoiser_(ctx), pt_batch_(pt_batch) {
+            pt_options_.stream = pt_stream;
+        }
 
         void frame(const Request& r, FILE* output, int rgb_fd) {
             const auto start = Clock::now();
@@ -326,7 +328,7 @@ namespace bolt::vk::roam {
             }
             if (r.uses(Pathtrace)) {
                 t.pt_reset = cut || !previous_.uses(Pathtrace) || previous_.lens != r.lens;
-                const auto step = w.trace->step_progressive(cam, 1, t.pt_reset);
+                const auto step = w.trace->step_progressive(cam, pt_batch_, t.pt_reset, pt_options_);
                 t.pt = step.batch_gpu_ms;
                 t.spp = step.spp_completed;
                 t.invalid_paths = step.shader_nan_samples;
@@ -374,6 +376,8 @@ namespace bolt::vk::roam {
         GpuCamera last_cam_{};
         PixelJitter last_jitter_{};
         uint64_t frame_ = 0;
+        const uint32_t pt_batch_;
+        PathTraceOptions pt_options_{};
     };
 
 }  // namespace bolt::vk::roam
@@ -384,6 +388,8 @@ int main(int argc, char** argv) try {
     ContextConfig config;
     config.device_index = 0;
     int rgb_fd = -1;
+    int pt_batch = 1;
+    uint64_t pt_stream = 0;
     std::filesystem::path dir = std::filesystem::path(BOLT_OUT_DIR) / "roam-cache";
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -391,6 +397,10 @@ int main(int argc, char** argv) try {
             config.device_index = std::stoi(argv[++i]);
         else if (arg == "--validation")
             config.enable_validation = true;
+        else if (arg == "--pt-batch" && i + 1 < argc)
+            pt_batch = std::stoi(argv[++i]);
+        else if (arg == "--pt-stream" && i + 1 < argc)
+            pt_stream = std::stoull(argv[++i]);
         else if (arg == "--rgb-fd" && i + 1 < argc) {
             rgb_fd = std::stoi(argv[++i]);
             struct stat st {};
@@ -400,11 +410,14 @@ int main(int argc, char** argv) try {
             dir = argv[++i];
         else if (arg == "--help") {
             std::puts("vk_hybrid_roam [--device N] [--validation] [--cache-dir DIR] [--rgb-fd FD]\n"
+                      "               [--pt-batch 1..16] [--pt-stream N]\n"
                       "Run tools/vk_web_roam/server.py for the browser UI and automatic snapshot setup.");
             return 0;
         } else
             throw std::invalid_argument("invalid option " + arg);
     }
+    if (pt_batch < 1 || pt_batch > 16)
+        throw std::invalid_argument("expected 1 to 16 PT samples per frame");
     if (config.device_index < 0)
         throw std::invalid_argument("expected nonnegative device index");
     if (config.enable_validation) {
@@ -418,7 +431,7 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("cannot open frame stream");
     VkContext ctx(config);
     std::cerr << "Roam GPU " << config.device_index << " " << ctx.features().device_name << "\n";
-    Engine engine(ctx, dir);
+    Engine engine(ctx, dir, static_cast<uint32_t>(pt_batch), pt_stream);
     std::string line;
     while (std::getline(std::cin, line))
         engine.frame(parse(line), output.get(), rgb_fd);
