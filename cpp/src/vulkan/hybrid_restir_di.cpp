@@ -131,7 +131,8 @@ namespace bolt::vk {
         static_assert(sizeof(Push) == 128);
 
         void barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst) {
-            VkMemoryBarrier mem{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            VkMemoryBarrier mem{};
+            mem.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             mem.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
             mem.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
             vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &mem, 0, nullptr, 0, nullptr);
@@ -149,11 +150,12 @@ namespace bolt::vk {
             return result;
         }
 
+        // All descriptors stay fixed for the lifetime of the scene and visibility target.
         void bind_resources(const VkContext& ctx, VkDescriptorSet set, const GpuScene& scene,
                             const GpuVisibilityBuffer& vis,
                             const std::array<const GpuBuffer*, binding_count - 2>& buffers) {
-            VkWriteDescriptorSetAccelerationStructureKHR as{
-                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+            VkWriteDescriptorSetAccelerationStructureKHR as{};
+            as.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
             as.accelerationStructureCount = 1;
             as.pAccelerationStructures = &scene.scene_tlas.handle;
             const VkDescriptorImageInfo image{VK_NULL_HANDLE, vis.vis_image.view, VK_IMAGE_LAYOUT_GENERAL};
