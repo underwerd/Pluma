@@ -313,3 +313,74 @@ Phase 4 closes the remaining CPU-to-GPU data-transfer and optics gaps across fou
 1. **GPU Cell-Operator Material BRDF & Accumulation Synthesis**: Move the `29.54%` material response evaluation and segment accumulation identified in `P4-W1` onto GPU compute to eliminate the remaining multi-second offline CPU operator-build step.
 2. **Option 2 `sources` GPU Offload**: Accelerate the remaining CPU `sources` stage inside `gaze::solve_from()` now that `region + light` achieves `3.33×`.
 3. **Offline Field Snapshot / Replay Mode & External glTF Scenes for `SpectraSim-RT` / `SpectraSim-GF`**: Serialize solved operators/fields so simulators can capture pure GPU frames (`transport_build` + `pack` + `solve_gpu` + `VkRenderPass` + `Flight`) directly without CPU setup latency, and extend to multi-million-triangle glTF architectural scenes (e.g., Sponza).
+
+---
+
+## 9. Phase 5: Offline GPU Snapshot Replay, Large/glTF Scenes & GPU Operator Synthesis
+
+Phase 5 prepares `VK_PLUMA` for fast, zero-CPU-wait simulator trace capture (`SpectraSim-RT` / `SpectraSim-GF`), expands workload coverage past 1.39M triangles and native glTF assets, and evaluates GPU offloading of cell-operator material synthesis and Option 2 `sources` visibility. Full standalone reports live in [docs/p56_w1_snapshot_report.md](p56_w1_snapshot_report.md) and [docs/p56_w2_opsynth_report.md](p56_w2_opsynth_report.md).
+
+### 9.1 Offline GPU Frame Snapshot & Pure-GPU Replay (`snapshot_gpu.{hpp,cpp}`, `vk_snapshot_replay.cpp`)
+
+- **Binary Format (`.pluma_snap` v2)**: 32-byte header (`PLUMAGPU`, endian check, payload size, IEEE CRC32 of payload + header), strict pre-allocation size/index/monotone/SSBO-limit validation (**10/10 malformed snapshot rejection tests PASS**). Stores `GpuScene` host tables, minimal `AssembledScene` transport inputs, `GpuCellAssetTable` (`F`), `GpuTransportLinks` (`H`, `G`, `IN`), `GpuFlightField`, optional `GpuUnfoundCaustics`, and reference checksums with zero Vulkan handles or driver AS blobs.
+- **Stage-Selective Replay (`--stage all|transport|solve|read --frames N --no-readback`)**: Completely eliminates CPU scene cutting, operator construction, Carrier creation, and Flight field preparation during replay.
+- **Startup Speedup & Multi-Scene 1080p Coverage (RTX 3090, `n=8 K=4`, `fp16 ci=4`)**:
+  - `enclosure` (`36.6K` tris, `19.0 MB`): `10.81 s -> 65–99 ms` (**`109×–166×`**), `read_total = 1.12 ms`.
+  - `blog_spheres` (`146K` tris, `59.6 MB`): `15.45 s -> 139–237 ms` (**`65×–111×`**), `read_total = 2.91 ms`.
+  - `workshop` (`267K` tris, `343.7 MB`): `106.36 s -> 432–1,059 ms` (**`100×–246×`**), `transport = 2.99 ms`, `pack = 0.055 ms`, `solve = 12.39 ms`, `read_total = 5.36 ms`.
+  - `reading_room` (`225K` tris, `178` cells, **`3,904` area lights**, `547.9 MB`): `117.75 s -> 885–1,000 ms` (**`118×–133×`**), `transport = 7.85 ms`, `solve = 14.96 ms`, `read_total = 4.48 ms` (**`223 FPS`**).
+  - `arcade` (**`1,393,276` triangles**, `39` cells, `481.1 MB`): `81.54 s -> 705–716 ms` (**`114×–116×`**), `transport = 4.28 ms`, `solve = 4.68 ms`, `read_total = 2.30 ms` (**`436 FPS`**).
+  - Native textured `.gltf` (`card.gltf` + `.regions` sidecar): offline pure-GPU replay verified after moving original source assets away.
+- **Bit-Exact Parity**: `max_abs = 0.0` (byte-identical 1080p linear RGB & CRC32) across all 6 scenes vs dump and vs live `vk_read_scene` (`enclosure`, `blog_spheres`, `workshop`); `u_rel_L2 = 0.0` in `--stage solve` and `<= 3.6e-8` with freshly rebuilt GPU `H`.
+
+### 9.2 GPU Formula-Operator Synthesis & Opt-In Gaze Source Visibility (`operator_synth_gpu.{hpp,cpp}`, `gaze_sources_gpu.{hpp,cpp}`, `vk_operator_synth_check.cpp`)
+
+- **Operator Synthesis (`cell_tau_synth.comp`, `p56_w2_segments.comp`, `p56_w2_balance.comp`)**:
+  - Offloads primary Lambert/mirror/metallic-roughness BRDF lobe projection (`1.06M` arrivals on `workshop`), zero-atomic equal-key segment reduction (`3.19M` triples), and range-reduced reciprocal log-row balancing (`6,784` GPU sweeps) with automatic CPU fallback for media/fog/unsupported lattices (`cell_medium`, `glass_ball_in_fog`, `K=5` verified).
+  - Accuracy: aggregate `block_rel_L2 <= 1.172e-6`, `F*x <= 2.917e-7`, `solve_gpu u <= 7.680e-8`, `0` NaN/Inf.
+  - Honest Speedup (`n=8 K=4`): **`1.55×`** (`enclosure`), **`1.37×`** (`blog_spheres`), **`1.27×`** (`workshop`) over CPU (`1.19×–1.25×` over Phase 4 traversal-only). Host gap-ledger assembly, sorting, texture/glass lookups, and sparse insertion remain the next CPU target if offline preparation must be accelerated beyond snapshot replay.
+- **Opt-In Gaze `sources` Visibility (`gaze_sources_vis.comp`, pure-backend `Hooks::source_regions`)**:
+  - `0` backend layering violations (`backend_includes.py = 0`); `1,451,128` audited region queries across 6 views with `0` `CellLight` error and infinite sRGB PSNR (byte-identical PPMs).
+  - Honest Finding: Halves `sources` time on `enclosure` (**`1.93×–2.10×`**), but on `blog_spheres` (`way` solid-angle sampling = 81% of `sources`) and `workshop` (`narrow-line` follow + cell ray answers = 62% of `sources`), batching only first-region visibility adds slight overhead (`0.87×–0.98×`). Therefore kept **opt-in** rather than enabled globally.
+
+---
+
+## 10. Phase 6: Real-Silicon RTX 3090 Hardware Bottleneck Characterization (Architecture Limit Study)
+
+Phase 6 shifts from software optimization to rigorous computer-architecture characterization of **software-unsolvable hardware bottlenecks** on RTX 3090 (`GA102`: 82 SMs, 82 Gen2 RT Cores, 6 MiB L2, 32-lane warps, 328 Tensor Cores, dedicated Async Compute queue family). Complete methodologies, quartile spreads, and per-bucket appendices live in [docs/arch_bottleneck_solve_report.md](arch_bottleneck_solve_report.md) and [docs/arch_bottleneck_rt_report.md](arch_bottleneck_rt_report.md).
+
+### 10.1 Sparse Field Solver Limits (`vk_hw_bottleneck_solve`, Solo GPU 1, 7 Scenes `n=8 K=4`, 21 Samples/Series)
+
+1. **Roofline & Metadata Bandwidth Tax**: FP16 useful operational intensity is **`0.167–0.201 FLOP/B`** (`189×–228×` below GA102's `38.03 FLOP/B` nominal ridge). Inside sparse arrays, **`uint32` column indices + bucket records consume `39.39%–69.21%` of sparse bytes** (`23.53%–32.03%` of modeled external DRAM traffic on spilling scenes).
+2. **L2 Capacity Wall & Unexpected Gather Locality**:
+   - FP16 working sets span `3.63 MiB` (`two_lamps`) to **`276.0 MiB` (`workshop`, `46×` L2)** and **`500.7 MiB` (`reading_room`, `83.5×` L2)**; even a **256 MiB L2** still misses `29.18%` (`workshop`) and `37.91%` (`reading_room`).
+   - Controlled `Oracle-L2-Resident` (matched row work folded into `<= 3 MiB`) speeds up `workshop` sparse replay **`1.91×`** (`13.78 -> 7.22 ms`, `2,074 GB/s`), `reading_room` **`1.67×`**, `arcade` **`1.65×`** (vs `1.04×` on L2-fitting `two_lamps`).
+   - **Key Discovery**: `Oracle-Coalesced-Gather` actually **slows down** `workshop` (`0.76×`) and `reading_room` (`0.84×`) because real Pluma optical operators have heavy within-warp column broadcast reuse (`0.955×` sector amplification on `reading_room`) that naive sequentialization destroys.
+   - **Launch/Barrier Tax**: On small scenes (`two_lamps`), `24` separate submits (`0.323 ms`) vs `batched` (`0.122 ms`) vs `fused` (`0.032 ms`) reveals `~0.29 ms` (`~12.7–13.8 µs/boundary`) of launch/barrier overhead.
+3. **Tensor Core 0% Utilization Proof**: `0` explicit MMA ops in SPIR-V; nonempty `16×16` tiles waste **`92.19%–99.44%`** zeros (`13×–177×` expansion); under `2:4` structured sparsity, `H` wastes `43%–47%` retained slots as padding and `F` violates `2:4` in up to **`32.07%`** of occupied quartets (`reading_room`).
+4. **Hardware Precision & Delta-Index Breakthrough**:
+   - Per-row **Linear `U8`** optical weights pass `< 0.5%` on **all 7 scenes** (worst case **`0.154%`** `u_rel_L2`, `reading_room` **`0.025%`**; Log `U8` worst case `0.428%`; unscaled `E4M3` passes only 3/7).
+   - Lossless `16-bit` column deltas need only **`2.00–2.05 B/nnz`**, shrinking sparse storage **`1.57×–2.17×`**. On real RTX 3090, synthetic 3B `Oracle-Packed` reaches **`1.44×` (`workshop`) / `1.55×` (`arcade`) / `2.21×` (`reading_room`)**, and a realizable color-preserving `Decoded-RGB8` shader already reaches **`1.14×` / `1.32×` / `1.45×`**.
+
+### 10.2 RT Tail Latency, Software Compaction Proof, Async-Compute L2 Pollution & Multi-Hit Cliff (`vk_hw_bottleneck_rt`, Solo GPU 2, 1080p)
+
+1. **Warp Tail-Divergence & Active-Lane Collapse (`bench_rt_diag.comp`)**:
+   - `workshop` `Q2(sharp)` (`10,082` hollow-glass pixels = `0.486%` of 1080p, `3.85 warps/SM`) collapses to **`4.37%` active-lane utilization at depth 16**, and for the **final `35.18%`** of the gated dispatch (`53.43%` ungated `s4`), the GPU has **`< 1` unfinished warp per SM** (`Avg warps/SM = 2.14`).
+   - On `blog_spheres s4`, workgroup `Max/p50 = 13.20×` and the final 10% of workgroups consume `65.38%` of elapsed time.
+2. **Bit-Exact Software Mid-Bounce Compaction Proof (`bench_q2_midbounce.comp`)**:
+   - Real per-segment ping-pong SSBO compaction matched static `Q2` **bit-for-bit (`0` unequal RGB out of `6,220,800`, NaN-poisoned test PASS)** across all 4 policies — and was **strictly slower on every single case**:
+     - `workshop gated`: `2.392 -> 5.697 ms` (**`2.38×` slower**); `workshop s4`: `6.450 -> 10.039 ms` (**`1.56×` slower**).
+     - `blog_spheres gated`: `1.260 -> 2.290 ms` (**`1.82×` slower**); `blog_spheres s4`: `2.338 -> 4.154 ms` (**`1.78×` slower**).
+   - Steps `16–63` hold only `17.1%` of ray visits yet burn **`68.4%` (`3.903 ms`)** of total time because `< 82` dense warps remain after step 20 (`49` lanes at step 40 still pay `81.9 µs`). Proves **hardware sub-warp continuation / RTU autonomous ray-splitting queues** are needed to capture the `1.80×–1.87×` (local-rate) to `12.9×–21.9×` (peak-rate) headroom.
+3. **Async-Compute Cross-Engine Overlap & Shared Memory-Hierarchy Interference**:
+   - Running `solve_gpu` (`Queue Family 0`) concurrently with `transport_build` or `Flight` (`Queue Family 2`, dedicated Async Compute) on `workshop` (`250.5 MiB` tables) slows `solve` by only `1.01×–1.10×`, while **slowing `transport` by `1.77×`** and **`Flight` by `1.69×`** (net GPU-only overlap `1.047×` / `1.008×`, wall speedup `1.31×` / `1.29×`).
+   - **Controlled Footprint Isolation** (`alu` vs `1 MiB` ring vs `64 MiB` ring on Queue A holding Queue B fixed): `workshop` `Flight` slowdown jumps **`1.07× -> 1.17× -> 1.72×`** (`enclosure` `Flight`: **`1.12× -> 1.25× -> 2.00×`**), directly implicating **shared L2/DRAM memory-hierarchy interference** rather than SM ALU contention and motivating **RTU BVH Cache Pinning / L2 Way Isolation** in `SpectraSim-RT`/`SpectraSim-GF`.
+4. **Fixed-Function RT Core Ordered Multi-Hit Cliff vs Bundle Coherence (`bench_rt_multihit.comp`)**:
+   - On `workshop Scene-TLAS` (`1.66M` real `formula_tau` rays): `Mode A` opaque closest-hit **`2.430 Grays/s`** (`0.684 ms`) -> `Mode B` non-opaque candidates `1.454 Grays/s` (`1.67×`) -> `Mode C` in-shader sort + Möller-Trumbore `1.080 Grays/s` (`2.25×`, **silently missing `100,080` = `3.94%` closed-edge hits**) -> `Mode D` exact closed-edge stackless local BVH recovery **`0.0659 Grays/s` (`25.2 ms`, `36.89×` slower; `93.9%` of runtime spent solely on closed-edge recovery!)**.
+   - **Coherence Reality Check**: Sweeping `1..256` consecutive stratified rays vs fully shuffled rays on `Region-TLAS` (`216` faces) yields `0.965×–1.018×` (`~8.0 Grays/s`), proving the tiny convex-hull TLAS already fits in cache; **conservative boundary reporting + hardware K-Hit ordered multi-hit** has vastly higher architectural ROI than a small-TLAS packet unit.
+
+### 10.3 Integrated Main-Branch Verification (All 15 Vulkan Targets, `feat/vulkan`)
+
+- **Build**: All **15 Vulkan executables** (`vk_probe`, `vk_scene_check`, `vk_solve_check`, `vk_raster_check`, `vk_material_check`, `vk_read_scene`, `vk_pathtrace`, `vk_render_gaze`, `vk_arch_profile`, `vk_operator_build_check`, `vk_caustic_check`, `vk_snapshot_replay`, `vk_operator_synth_check`, `vk_hw_bottleneck_solve`, `vk_hw_bottleneck_rt`) built with **`0` compiler warnings** (`-Wall -Wextra -Wpedantic`); all **43 SPIR-V modules** compiled with `-O` and validated with `spirv-val --target-env vulkan1.3`.
+- **Backend Layering**: `python3 tools/backend_includes.py` = **`0` violations** (`368 files, 8,535 includes`).
+- **Integrated Genuine Khronos + Sync Validation (`libVkLayer_khronos_validation.so` + `SYNCHRONIZATION_VALIDATION_EXT`)**: **`0` errors / `0` sync hazards / `0` leaks** across `vk_snapshot_replay` (`enclosure`, `workshop`), `vk_operator_synth_check` (`enclosure --audit`), `vk_hw_bottleneck_solve` (`enclosure`), and `vk_hw_bottleneck_rt` (`enclosure`, including multi-queue async sync). Visual replay of `reading_room` (`178` cells, `3,904` lights) and `arcade` (`1.39M` tris) verified artifact-free with bit-exact CRC32 parity.
