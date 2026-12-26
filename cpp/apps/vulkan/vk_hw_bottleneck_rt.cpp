@@ -1153,6 +1153,104 @@ namespace {
         }
     }  // namespace tau
 
+    // Transport-style spatial strata on actual exposed pieces, with the
+    // same projected-solid-angle square map and segment limits as the builder.
+    // Hold the complete ray set fixed. Only permute the resident SSBO.
+    std::vector<Ray> make_bundles(const AuditFrame& f, uint32_t count) {
+        const auto& itf = f.cpu.frame->scene().faces;
+        std::vector<const PositionPiece*> exposed;
+        for (const auto& p : itf.pieces)
+            if (!itf.parts[p.part].shared && !p.polygons.empty() && p.polygons[0].size() >= 3)
+                exposed.push_back(&p);
+        require(!exposed.empty(), "no exposed transport pieces");
+        std::mt19937 rng(11);
+        auto random = [&]() { return float(rng() >> 8) * 0x1p-24f; };
+        std::vector<Ray> rays;
+        rays.reserve(count);
+        float r = f.gpu.info.scene_radius;
+        // 256 rays per sampled face entry. Stratify a 4x4 position lattice
+        // and a 4x4 direction lattice and vary the face and square per packet.
+        while (rays.size() < count) {
+            auto& p = *exposed[rng() % exposed.size()];
+            auto& poly = p.polygons.front();
+            auto face = itf.regions[p.cell].face(p.face);
+            auto frame = itf.regions[p.cell].frame(p.face);
+            uint32_t K = itf.K_of(p.cell), x = rng() % K, y = rng() % K;
+            for (uint32_t i = 0; i < 256; ++i) {
+                auto stratum = [&](int shift) { return (float((i >> shift) & 3) + random()) / 4; };
+                Vec2 st = bolt::detail::triangle_map(poly[0], poly[1], poly[2], stratum(0), stratum(2));
+                Vec2 uv{(x + stratum(4)) / K, (y + stratum(6)) / K};
+                rays.push_back(
+                    {face.point(st), std::max(1e-5f, 1e-5f * r), normalize(square_direction(frame, uv)), 4 * r});
+            }
+        }
+        return rays;
+    }
+
+    void coherence(AuditFrame& f, const Options& opt) {
+        constexpr uint32_t n = 1u << 20;
+        auto& ctx = f.ctx;
+        auto rays = make_bundles(f, n);
+        Resources res(ctx);
+        auto& p = res.pipeline("bench_rt_multihit.comp", sizeof(tau::Push), tau::layout(), 2);
+        auto& buf = res.allocate(n * sizeof(Ray));
+        auto& dist = res.allocate(n * sizeof(float));
+        auto& dummy = res.allocate(16);
+        res.buffer(p, 2, buf);
+        for (uint32_t i = 3; i <= 6; i++)
+            res.buffer(p, i, dummy);
+        res.buffer(p, 7, dist);
+        std::vector<uint32_t> order(n);
+        std::vector<Ray> input(n);
+        std::vector<float> gold(n);
+        const tau::Push push{{}, n, 0, 0, 0};
+        std::mt19937 rng(42);
+        for (bool region : {true, false}) {
+            res.tlas(p, region ? f.gpu.region_tlas : f.gpu.scene_tlas);
+            res.buffer(p, 1, region ? f.gpu.cell_region_tri_offset : f.gpu.cell_tri_offset);
+            for (uint32_t packet : {0u, 1u, 4u, 16u, 64u, 256u}) {
+                if (packet == 0) {
+                    std::iota(order.begin(), order.end(), 0);
+                    rng.seed(42);
+                    std::shuffle(order.begin(), order.end(), rng);
+                } else {
+                    // Interleave 4096 independent face entries at this granularity.
+                    for (uint32_t i = 0; i < n; ++i) {
+                        uint32_t chunk = i / packet;
+                        order[i] = (chunk % (n / 256)) * 256 + (chunk / (n / 256)) * packet + i % packet;
+                    }
+                }
+                for (uint32_t i = 0; i < n; ++i)
+                    input[i] = rays[order[i]];
+                ctx.upload_buffer(buf, input.data(), buf.size);
+                auto dispatch = [&](VkCommandBuffer cmd) {
+                    bind_compute(cmd, p, push);
+                    vkCmdDispatch(cmd, groups(n), 1, 1);
+                };
+                auto until = Clock::now() + std::chrono::milliseconds(packet ? 40 : 800);
+                do {
+                    res.time_gpu(dispatch);
+                } while (Clock::now() < until);
+                std::vector<double> times;
+                for (int j = 0; j < opt.trials; ++j)
+                    times.push_back(res.time_gpu(dispatch));
+                auto t = download<float>(ctx, dist, n);
+                uint32_t hits = 0;
+                for (uint32_t i = 0; i < n; ++i) {
+                    require(std::isfinite(t[i]), "nonfinite bundle distance");
+                    hits += t[i] >= 0;
+                    if (packet == 0)
+                        gold[order[i]] = t[i];
+                    else
+                        require(t[i] == gold[order[i]], "reordered TLAS hit distance changed");
+                }
+                std::printf("BUNDLE %s %u rays=%u hits=%u ms=%.6f rate=%.6f lo=%.6f hi=%.6f\n",
+                            region ? "region" : "scene", packet, n, hits, quantile(times), n / (1e6 * quantile(times)),
+                            quantile(times, 0.1), quantile(times, 0.9));
+            }
+        }
+    }
+
     void run(AuditFrame& f, const Options& o) {
         FlightReaderGpu reader(f.ctx);
         auto ref = reader.read(f.gpu, f.camera, f.vis, f.field, f.read);
@@ -1164,6 +1262,7 @@ namespace {
                     (unsigned long long)ref.sharp_pixels, (unsigned long long)ref.sharp_fallback_pixels, o.trials);
         FlightProbe(f, o).audit(ref);
         tau::study(f, o);
+        coherence(f, o);
         async_study(f, o, ref);
     }
 }  // namespace
