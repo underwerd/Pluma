@@ -24,7 +24,7 @@ namespace {
     struct Options {
         ContextConfig context;
         HybridRestirOptions di;
-        int width = 1920, height = 1080, iterations = 21, spp = 256;
+        int width = 1920, height = 1080, iterations = 21, spp = 256, trials = 1;
         bool timing_only = false, flight = true;
         std::string scene;
         std::filesystem::path out = std::filesystem::path(BOLT_OUT_DIR) / "restir";
@@ -60,6 +60,8 @@ namespace {
                 o.iterations = number(1, 10000);
             else if (arg == "--spp")
                 o.spp = number(1, 4096);
+            else if (arg == "--trials")
+                o.trials = number(1, 1000);
             else if (arg == "--seed")
                 o.di.seed = number(0, std::numeric_limits<int>::max());
             else if (arg == "--candidates") {
@@ -265,7 +267,36 @@ namespace {
         out.exceptions(std::ios::failbit | std::ios::badbit);
         out << encode_png(preview);
         out.close();
-        return std::abs(rel);
+        return rel;
+    }
+
+    struct MeanErrors {
+        double sum = 0, sum2 = 0, worst = 0;
+        int outside = 0;
+
+        void add(double error) {
+            sum += error;
+            sum2 += error * error;
+            worst = std::max(worst, std::abs(error));
+            outside += std::abs(error) >= 0.01L;
+        }
+        bool report(const char* name, int count) const {
+            double avg = sum / count;
+            double se = std::sqrt(std::max(double{0}, (sum2 / count - avg * avg) / (count - 1)));
+            std::printf("repeat=%s n=%d signed_mean=%.8g stderr=%.8g max_abs=%.8g outside_1pct=%d\n", name, count, avg,
+                        se, worst, outside);
+            return std::abs(avg) < 0.01L;
+        }
+    };
+
+    double energy(const Rgb& image) {
+        double total = 0;
+        for (float v : image) {
+            if (!std::isfinite(v) || v < 0)
+                throw std::runtime_error("Invalid trial radiance");
+            total += v;
+        }
+        return total;
     }
 
     void benchmark(HybridRestirDiGpu& di, const GpuCamera& cam, const Options& o) {
@@ -305,6 +336,28 @@ namespace {
         std::puts("chained_record=PASS scale_zero=PASS");
     }
 
+    std::array<Rgb, 3> capture(HybridRestirDiGpu& di, const Targets& t, GpuCamera cam, HybridRestirOptions opt) {
+        const auto passes = opt.spatial_passes;
+        opt.download_rgb = true;
+        opt.temporal = false;
+        opt.spatial_passes = 0;
+        auto initial = di.render(cam, opt);
+        opt.spatial_passes = passes;
+        auto spatial = di.render(cam, opt);
+        opt.temporal = true;
+        HybridRestirResult st;
+        for (int k = 0; k < 16; ++k) {
+            // Dolly sideways over 0.4% of the scene radius. The final pose exactly matches all references.
+            GpuCamera moving = cam;
+            for (int a = 0; a < 3; ++a)
+                moving.eye[a] += cam.right[a] * (0.004f * t.scene.info.scene_radius * (k - 15) / 15);
+            t.raster.render_camera_visibility(t.scene, moving, t.vis);
+            opt.download_rgb = k == 15;
+            st = di.render(moving, opt);
+        }
+        return {std::move(initial.direct_rgb), std::move(spatial.direct_rgb), std::move(st.direct_rgb)};
+    }
+
     int run(int argc, char** argv) {
         const auto o = parse(argc, argv);
         std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -329,32 +382,37 @@ namespace {
         }
 
         std::filesystem::create_directories(o.out);
-        auto opt = o.di;
-        opt.download_rgb = true;
-        opt.temporal = false;
-        opt.spatial_passes = 0;
-        auto initial = di.render(cam, opt);
-        opt.spatial_passes = o.di.spatial_passes;
-        auto spatial = di.render(cam, opt);
-        opt.temporal = true;
-        HybridRestirResult st;
-        for (int k = 0; k < 16; ++k) {
-            // Dolly sideways over 0.4% of the scene radius. The final pose exactly matches all references.
-            GpuCamera moving = cam;
-            for (int a = 0; a < 3; ++a)
-                moving.eye[a] += cam.right[a] * (0.004f * info.scene_radius * (k - 15) / 15);
-            t.raster.render_camera_visibility(t.scene, moving, t.vis);
-            opt.download_rgb = k == 15;
-            st = di.render(moving, opt);
-        }
-        benchmark(di, cam, o);
-        check_record(ctx, di, cam);
         Reference ref(t);
         const auto gt = ref.run(cam, o.spp, false, o.di.seed + 1000);
         check_image(o, "gt", gt, gt);
-        bool passed = check_image(o, "initial", initial.direct_rgb, gt) < 0.01L;
-        passed &= check_image(o, "spatial", spatial.direct_rgb, gt) < 0.01L;
-        passed &= check_image(o, "st16", st.direct_rgb, gt) < 0.01L;
+        const double truth = energy(gt);
+        const char* modes[] = {"initial", "spatial", "st16"};
+        MeanErrors errors[3]{};
+        bool passed = true;
+        for (int trial = 0; trial < o.trials; ++trial) {
+            auto opt = o.di;
+            opt.seed += trial;
+            auto images = capture(di, t, cam, opt);
+            for (int i = 0; i < 3; ++i) {
+                // The primary capture always has to pass on its own. Repeats estimate
+                // sampling variability at fixed GT and never alter the saved images.
+                if (trial == 0) {
+                    double error = check_image(o, modes[i], images[i], gt);
+                    passed &= std::abs(error) < 0.01L;
+                    errors[i].add(error);
+                } else {
+                    double measured = energy(images[i]);
+                    if (truth == 0 && measured != 0)
+                        throw std::runtime_error("Expected zero direct illumination");
+                    errors[i].add(truth == 0 ? 0 : measured / truth - 1);
+                }
+            }
+        }
+        if (o.trials > 1)
+            for (int i = 0; i < 3; ++i)
+                passed &= errors[i].report(modes[i], o.trials);
+        benchmark(di, cam, o);
+        check_record(ctx, di, cam);
         check_image(o, "nee1", ref.run(cam, 1, false, o.di.seed + 2000), gt);
         check_image(o, "nee16", ref.run(cam, 16, false, o.di.seed + 3000), gt);
         if (o.flight) {
