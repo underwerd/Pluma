@@ -36,6 +36,10 @@ namespace bolt::vk {
         HybridRestirDiGpu(const HybridRestirDiGpu&) = delete;
         HybridRestirDiGpu& operator=(const HybridRestirDiGpu&) = delete;
 
+        // Update a point emitter that had nonzero probability at setup. Keeps
+        // the original proposal PMF and resets reuse. Wait for any prior use.
+        void update_point_lamp(uint32_t index, const GpuPointLamp& lamp);
+
         // Record once per frame and submit in order on one queue. No CPU waits or readbacks.
         // Callers must complete all uses before destruction. History advances when recorded.
         void record(VkCommandBuffer cmd, const GpuCamera& camera, const HybridRestirOptions& options = {});
@@ -50,6 +54,7 @@ namespace bolt::vk {
 
         const VkContext& ctx_;
         uint32_t width_, height_, light_count_ = 0, frame_ = 0;
+        std::vector<float> point_pmf_;
         bool history_ = false;
         std::array<ComputePipeline, 4> pipes_{};
         std::array<GpuBuffer, 2> hits_{}, history_res_{};

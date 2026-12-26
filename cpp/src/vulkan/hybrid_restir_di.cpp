@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <numbers>
 #include <numeric>
 #include <stdexcept>
@@ -194,6 +195,9 @@ namespace bolt::vk {
             auto lights = gather_lights(ctx, scene);
             const auto aliases = build_alias(lights);
             light_count_ = static_cast<uint32_t>(lights.size());
+            for (const auto& light : lights)
+                if (light.triangle == -1)
+                    point_pmf_.push_back(light.pmf);
             constexpr auto storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
             constexpr auto local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
             lights_ = ctx.create_device_buffer(lights, storage);
@@ -238,6 +242,24 @@ namespace bolt::vk {
             ctx_.destroy_buffer(res);
         for (auto* buf : {&lights_, &aliases_, &initial_, &spatial_, &output_, &prev_camera_})
             ctx_.destroy_buffer(*buf);
+    }
+
+    void HybridRestirDiGpu::update_point_lamp(uint32_t index, const GpuPointLamp& lamp) {
+        if (index >= point_pmf_.size() || !(point_pmf_[index] > 0))
+            throw std::invalid_argument("ReSTIR: point lamp outside sampling support");
+        for (int i = 0; i < 3; ++i)
+            if (!std::isfinite(lamp.position[i]) || !std::isfinite(lamp.intensity[i]) || lamp.intensity[i] < 0)
+                throw std::invalid_argument("ReSTIR: invalid point lamp");
+        // gather_lights appends the point lamps last. Only overwrite the two float3 fields:
+        // the alias table, represented probability and light type are still valid.
+        const VkDeviceSize offset = (light_count_ - point_pmf_.size() + index) * sizeof(Light);
+        ctx_.immediate_submit([&](VkCommandBuffer cmd) {
+            barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            vkCmdUpdateBuffer(cmd, lights_.handle, offset + offsetof(Light, origin), sizeof(lamp.position), lamp.position);
+            vkCmdUpdateBuffer(cmd, lights_.handle, offset + offsetof(Light, energy), sizeof(lamp.intensity), lamp.intensity);
+            barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        });
+        history_ = false;
     }
 
     void HybridRestirDiGpu::dispatch(VkCommandBuffer cmd, const GpuCamera& camera, const HybridRestirOptions& o,
