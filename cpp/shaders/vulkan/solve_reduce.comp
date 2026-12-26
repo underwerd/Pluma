@@ -1,18 +1,29 @@
 #version 460
-// Workgroup shared-memory reduction of per-channel sum |next_u - u| and sum |next_u|.
-// Grid-stride loop over n; each workgroup writes two vec4s (32 bytes: change.xyz, total.xyz)
-// into slot `pc.slot` at (slot * num_workgroups + workgroup) * 2. Summed on the host per batch.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Fused convergence reduction + next-round state initialization.
+// Invariant before round j: u_src holds u^(j), u_dst holds b, x_buf holds u^(j).
+// This pass reads u_new = u_dst[k] and u_old = u_src[k], accumulates |u_new - u_old| and |u_new|,
+// and writes x_buf[k] = u_new (next round's x_buf base) and u_src[k] = b (next round's u_dst, pre-set to b).
+// Each k is visited by exactly one invocation, so read-then-write of u_src[k] is race-free.
+// Uses subgroupAdd within subgroups and a single shared-memory combine across subgroup leaders.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer NextU {
     vec4 v[];
 } next_u;
-layout(std430, set = 0, binding = 1) readonly buffer UBuf {
+layout(std430, set = 0, binding = 1) buffer UBuf {
     vec4 v[];
 } u_buf;
 layout(std430, set = 0, binding = 2) writeonly buffer Partials {
     vec4 v[];
 } partials;
+layout(std430, set = 0, binding = 3) writeonly buffer XBuf {
+    vec4 v[];
+} x_buf;
+layout(std430, set = 0, binding = 4) readonly buffer BBuf {
+    vec4 v[];
+} b_buf;
 
 layout(push_constant) uniform Push {
     uint n;
@@ -36,20 +47,30 @@ void main() {
         tot.x += abs(v.x);
         tot.y += abs(v.y);
         tot.z += abs(v.z);
+        x_buf.v[k] = vec4(v.xyz, 0.0);
+        u_buf.v[k] = b_buf.v[k];
     }
-    s_change[lid] = chg;
-    s_total[lid] = tot;
+    chg = vec4(subgroupAdd(chg.xyz), 0.0);
+    tot = vec4(subgroupAdd(tot.xyz), 0.0);
+
+    uint sg_size = max(gl_SubgroupSize, 1u);
+    uint sg_lane = gl_SubgroupInvocationID;
+    uint sg_id = lid / sg_size;
+    if (sg_lane == 0u && sg_id < 256u) {
+        s_change[sg_id] = chg;
+        s_total[sg_id] = tot;
+    }
     barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (lid < s) {
-            s_change[lid] += s_change[lid + s];
-            s_total[lid] += s_total[lid + s];
-        }
-        barrier();
-    }
+    uint num_sg = min(256u, (256u + sg_size - 1u) / sg_size);
     if (lid == 0u) {
+        vec4 c = vec4(0.0);
+        vec4 t = vec4(0.0);
+        for (uint i = 0u; i < num_sg; ++i) {
+            c += s_change[i];
+            t += s_total[i];
+        }
         uint base = (pc.slot * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 2u;
-        partials.v[base] = s_change[0];
-        partials.v[base + 1u] = s_total[0];
+        partials.v[base] = c;
+        partials.v[base + 1u] = t;
     }
 }
