@@ -1,6 +1,14 @@
 #version 460
-// EntryRelation G (and H rows on private unknowns) target-row CSR: one thread per unknown k < n.
-// Row sum is accumulated in column order (matching CPU apply_relation), then added once into next_u[k].
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// EntryRelation G target-row CSR in one single dispatch covering all non-empty row buckets:
+//   wg <  g1_end          : 1 lane per row   (1 <= nnz <= 16)
+//   g1_end <= wg < g8_end : 8 lanes per row  (17 <= nnz <= 128), subgroupShuffleDown reduction
+//   wg >= g8_end          : subgroup per row (nnz > 128), subgroupAdd reduction
+// Bucket records are uvec4(begin, end, k, k) with global unknown index k = target; all k in the bucket lists
+// are distinct and empty rows are skipped, so writes into next_u[k] need no atomics and have zero conflicts
+// within this pass. Each branch is workgroup-uniform and subgroup reductions are unbranched after loop merge.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) buffer NextU {
@@ -18,23 +26,107 @@ layout(std430, set = 0, binding = 3) readonly buffer GColIdx {
 layout(std430, set = 0, binding = 4) readonly buffer GValRgb {
     vec4 v[];
 } g_val_rgb;
+layout(std430, set = 0, binding = 5) readonly buffer GValRgbF16 {
+    uvec2 v[];
+} g_val_rgb_f16;
+layout(std430, set = 0, binding = 6) readonly buffer BucketInfo {
+    uvec4 v[];
+} bucket_info;
 
 layout(push_constant) uniform Push {
-    uint n;
+    uint g1_end;
+    uint g8_end;
+    uint b1_offset;
+    uint b8_offset;
+    uint b32_offset;
+    uint b1_count;
+    uint b8_count;
+    uint b32_count;
+    uint flags;        // bit 0: packed fp16 weights in g_val_rgb_f16
+    uint pad0;
 } pc;
 
+vec3 weight_f16(uvec2 p) {
+    vec2 rg = unpackHalf2x16(p.x);
+    return vec3(rg, unpackHalf2x16(p.y).x);
+}
+
 void main() {
-    uint k = gl_GlobalInvocationID.x;
-    if (k >= pc.n) {
-        return;
+    const bool fp16_w = (pc.flags & 1u) != 0u;
+    const uint wg = gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint wgs = gl_WorkGroupSize.x;
+
+    if (wg < pc.g1_end) {
+        uint idx = wg * wgs + lid;
+        if (idx >= pc.b1_count) {
+            return;
+        }
+        uvec4 info = bucket_info.v[pc.b1_offset + idx];
+        uint begin = info.x;
+        uint end = info.y;
+        vec3 acc = vec3(0.0);
+        if (fp16_w) {
+            for (uint j = begin; j < end; ++j) {
+                acc += weight_f16(g_val_rgb_f16.v[j]) * x_buf.v[g_col_idx.v[j]].xyz;
+            }
+        } else {
+            for (uint j = begin; j < end; ++j) {
+                acc += g_val_rgb.v[j].xyz * x_buf.v[g_col_idx.v[j]].xyz;
+            }
+        }
+        next_u.v[info.z] = vec4(next_u.v[info.z].xyz + acc, 0.0);
+    } else if (wg < pc.g8_end) {
+        uint r_idx = (wg - pc.g1_end) * (wgs / 8u) + (lid / 8u);
+        uint lane_in_row = lid % 8u;
+        bool row_active = (r_idx < pc.b8_count);
+        uvec4 info = uvec4(0u);
+        if (row_active) {
+            info = bucket_info.v[pc.b8_offset + r_idx];
+        }
+        uint begin = info.x;
+        uint end = info.y;
+        vec3 acc = vec3(0.0);
+        if (fp16_w) {
+            for (uint j = begin + lane_in_row; j < end; j += 8u) {
+                acc += weight_f16(g_val_rgb_f16.v[j]) * x_buf.v[g_col_idx.v[j]].xyz;
+            }
+        } else {
+            for (uint j = begin + lane_in_row; j < end; j += 8u) {
+                acc += g_val_rgb.v[j].xyz * x_buf.v[g_col_idx.v[j]].xyz;
+            }
+        }
+        acc += subgroupShuffleDown(acc, 4);
+        acc += subgroupShuffleDown(acc, 2);
+        acc += subgroupShuffleDown(acc, 1);
+        if (row_active && lane_in_row == 0u) {
+            next_u.v[info.z] = vec4(next_u.v[info.z].xyz + acc, 0.0);
+        }
+    } else {
+        uint sg_size = max(gl_SubgroupSize, 1u);
+        uint sg_lane = gl_SubgroupInvocationID;
+        uint rows_per_wg = max(1u, wgs / min(sg_size, wgs));
+        uint r_idx = (wg - pc.g8_end) * rows_per_wg + (lid / min(sg_size, wgs));
+        bool row_active = (r_idx < pc.b32_count);
+        uvec4 info = uvec4(0u);
+        if (row_active) {
+            info = bucket_info.v[pc.b32_offset + r_idx];
+        }
+        uint begin = info.x;
+        uint end = info.y;
+        vec3 acc = vec3(0.0);
+        if (fp16_w) {
+            for (uint j = begin + sg_lane; j < end; j += sg_size) {
+                acc += weight_f16(g_val_rgb_f16.v[j]) * x_buf.v[g_col_idx.v[j]].xyz;
+            }
+        } else {
+            for (uint j = begin + sg_lane; j < end; j += sg_size) {
+                acc += g_val_rgb.v[j].xyz * x_buf.v[g_col_idx.v[j]].xyz;
+            }
+        }
+        acc = subgroupAdd(acc);
+        if (row_active && sg_lane == 0u) {
+            next_u.v[info.z] = vec4(next_u.v[info.z].xyz + acc, 0.0);
+        }
     }
-    vec4 sum = vec4(0.0);
-    uint begin = g_row_ptr.v[k];
-    uint end = g_row_ptr.v[k + 1u];
-    for (uint j = begin; j < end; ++j) {
-        vec4 xv = x_buf.v[g_col_idx.v[j]];
-        sum += vec4(g_val_rgb.v[j].xyz, 0.0) * vec4(xv.xyz, 0.0);
-    }
-    vec4 out_v = next_u.v[k] + sum;
-    next_u.v[k] = vec4(out_v.xyz, 0.0);
 }

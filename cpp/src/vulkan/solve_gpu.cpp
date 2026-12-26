@@ -31,6 +31,75 @@ namespace bolt::vk {
         };
         static_assert(sizeof(ReduceSlot) == 32, "ReduceSlot must be two vec4s (32 bytes)");
 
+        struct CsrPush {
+            uint32_t g1_end;
+            uint32_t g8_end;
+            uint32_t b1_offset;
+            uint32_t b8_offset;
+            uint32_t b32_offset;
+            uint32_t b1_count;
+            uint32_t b8_count;
+            uint32_t b32_count;
+            uint32_t flags;
+            uint32_t pad0;
+        };
+        static_assert(sizeof(CsrPush) == 40, "CsrPush must be 40 bytes");
+
+        struct TransportPush {
+            uint32_t mode;
+            uint32_t n;
+            uint32_t entry_count;
+            uint32_t has_relation;
+            uint32_t g1_end;
+            uint32_t g8_end;
+            uint32_t b1_offset;
+            uint32_t b8_offset;
+            uint32_t b32_offset;
+            uint32_t b1_count;
+            uint32_t b8_count;
+            uint32_t b32_count;
+            uint32_t h_fp16;
+            uint32_t pad0;
+            uint32_t pad1;
+            uint32_t pad2;
+        };
+        static_assert(sizeof(TransportPush) == 64, "TransportPush must be 64 bytes");
+
+        constexpr uint32_t kCellLocalSize = 128u;   // matches solve_cell_apply.comp local_size_x
+        constexpr uint32_t kSpmvLocalSize = 256u;   // matches solve_relation.comp and solve_transport.comp local_size_x
+
+        uint32_t bucket1_groups(uint32_t count, uint32_t local_size) {
+            return (count + local_size - 1u) / local_size;
+        }
+
+        uint32_t bucket8_groups(uint32_t count, uint32_t local_size) {
+            return (count + (local_size / 8u) - 1u) / (local_size / 8u);
+        }
+
+        uint32_t bucket32_rows_per_wg(uint32_t sg_size, uint32_t local_size) {
+            return std::max(1u, local_size / std::max(1u, std::min(sg_size, local_size)));
+        }
+
+        uint32_t bucket32_groups(uint32_t count, uint32_t sg_size, uint32_t local_size) {
+            const uint32_t rpw = bucket32_rows_per_wg(sg_size, local_size);
+            return (count + rpw - 1u) / rpw;
+        }
+
+        CsrPush make_csr_push(const RowBuckets& rb, uint32_t flags, uint32_t local_size) {
+            const uint32_t g1 = bucket1_groups(rb.b1_count, local_size);
+            const uint32_t g8 = bucket8_groups(rb.b8_count, local_size);
+            return CsrPush{g1, g1 + g8, rb.b1_offset, rb.b8_offset, rb.b32_offset,
+                           rb.b1_count, rb.b8_count, rb.b32_count, flags, 0u};
+        }
+
+        TransportPush make_transport_push(uint32_t mode, uint32_t n, uint32_t entry_count, uint32_t has_rel,
+                                          const RowBuckets& hb, uint32_t h_fp16) {
+            const uint32_t g1 = bucket1_groups(hb.b1_count, kSpmvLocalSize);
+            const uint32_t g8 = bucket8_groups(hb.b8_count, kSpmvLocalSize);
+            return TransportPush{mode, n, entry_count, has_rel, g1, g1 + g8, hb.b1_offset, hb.b8_offset,
+                                 hb.b32_offset, hb.b1_count, hb.b8_count, hb.b32_count, h_fp16, 0u, 0u, 0u};
+        }
+
         std::vector<Vec4f> pack_colours(const std::vector<Colour>& src) {
             std::vector<Vec4f> out(src.size());
             for (std::size_t i = 0; i < src.size(); ++i) {
@@ -56,6 +125,10 @@ namespace bolt::vk {
                 b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
             }
             return b;
+        }
+
+        const GpuBuffer& valid_or(const GpuBuffer& a, const GpuBuffer& b) {
+            return a.handle != VK_NULL_HANDLE ? a : b;
         }
 
         // Allocates `count` descriptor sets on a private pool of `pipe` and writes buffer bindings per set.
@@ -101,6 +174,23 @@ namespace bolt::vk {
             }
             vkUpdateDescriptorSets(ctx.device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
             return pool;
+        }
+
+        // Compute-only barrier covering all shader read/write hazards between dependent passes.
+        void barrier_compute(VkCommandBuffer cmd) {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                                 &mb, 0, nullptr, 0, nullptr);
+        }
+
+        void barrier_compute_to_transfer(VkCommandBuffer cmd) {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb,
+                                 0, nullptr, 0, nullptr);
         }
 
         void barrier_all(VkCommandBuffer cmd) {
@@ -173,14 +263,24 @@ namespace bolt::vk {
 
         void bind_and_dispatch(VkCommandBuffer cmd, const ComputePipeline& pipe, VkDescriptorSet set,
                                const void* push_data, uint32_t push_size, uint32_t groups_x) {
+            if (groups_x == 0u) {
+                return;
+            }
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &set, 0, nullptr);
             if (push_size > 0) {
                 vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push_data);
             }
-            if (groups_x > 0) {
-                vkCmdDispatch(cmd, groups_x, 1, 1);
-            }
+            vkCmdDispatch(cmd, groups_x, 1, 1);
+        }
+
+        void dispatch_csr_pass(VkCommandBuffer cmd, const ComputePipeline& pipe, VkDescriptorSet set,
+                               const RowBuckets& rb, uint32_t flags, uint32_t sg_size, uint32_t local_size) {
+            const uint32_t g1 = bucket1_groups(rb.b1_count, local_size);
+            const uint32_t g8 = bucket8_groups(rb.b8_count, local_size);
+            const uint32_t g32 = bucket32_groups(rb.b32_count, sg_size, local_size);
+            const CsrPush cp = make_csr_push(rb, flags, local_size);
+            bind_and_dispatch(cmd, pipe, set, &cp, sizeof(CsrPush), g1 + g8 + g32);
         }
 
     }  // namespace
@@ -208,9 +308,11 @@ namespace bolt::vk {
         const VkDeviceSize vec_bytes = static_cast<VkDeviceSize>(n) * sizeof(Vec4f);
         const VkBufferUsageFlags vec_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                             VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        const uint32_t entry_groups = (n + 255u) / 256u;
-        const uint32_t row_groups = (assets.total_rows + 255u) / 256u;
-        const uint32_t wg_count = std::max(1u, std::min(entry_groups, 128u));
+        const uint32_t n_groups = (n + kSpmvLocalSize - 1u) / kSpmvLocalSize;
+        const uint32_t wg_count = std::max(1u, std::min((n + 255u) / 256u, 128u));
+        const uint32_t sg_size = ctx.features().subgroup_size > 0u ? ctx.features().subgroup_size : 32u;
+        const uint32_t cell_flags = assets.fp16_weights ? 1u : 0u;
+        const uint32_t rel_flags = links.fp16_weights ? 1u : 0u;
         const VkDeviceSize slot_bytes = static_cast<VkDeviceSize>(wg_count) * sizeof(ReduceSlot);
         constexpr uint32_t MAX_BATCH_ROUNDS = 128;
         const int check_interval = std::max(1, options.check_interval);
@@ -277,20 +379,21 @@ namespace bolt::vk {
                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             partials_host = ctx.create_buffer(
                 static_cast<VkDeviceSize>(MAX_BATCH_ROUNDS) * slot_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
 
-            // Pipelines.
-            const auto b_transport = ssbo_bindings(9);
-            const auto b_cell = ssbo_bindings(6);
-            const auto b_rel = ssbo_bindings(5);
-            const auto b_red = ssbo_bindings(3);
+            // Pipelines (created once per solve_gpu call, outside the round loop).
+            const auto b_transport = ssbo_bindings(11);
+            const auto b_cell = ssbo_bindings(8);
+            const auto b_rel = ssbo_bindings(7);
+            const auto b_red = ssbo_bindings(5);
 
             pipe_t = ctx.create_compute_pipeline(VkContext::shader_path("solve_transport.comp.spv"), b_transport,
-                                                 4u * sizeof(uint32_t));
+                                                 sizeof(TransportPush));
             pipe_c = ctx.create_compute_pipeline(VkContext::shader_path("solve_cell_apply.comp.spv"), b_cell,
-                                                 sizeof(uint32_t));
+                                                 sizeof(CsrPush));
             pipe_g = ctx.create_compute_pipeline(VkContext::shader_path("solve_relation.comp.spv"), b_rel,
-                                                 sizeof(uint32_t));
+                                                 sizeof(CsrPush));
             pipe_r = ctx.create_compute_pipeline(VkContext::shader_path("solve_reduce.comp.spv"), b_red,
                                                  2u * sizeof(uint32_t));
 
@@ -306,7 +409,9 @@ namespace bolt::vk {
                         case 5: return links.h_row_ptr;
                         case 6: return links.h_col_idx;
                         case 7: return links.h_vals;
-                        default: return links.is_in_entry;
+                        case 8: return links.is_in_entry;
+                        case 9: return links.h_bucket_info;
+                        default: return links.h_vals;
                     }
                 },
                 sets_t);
@@ -324,7 +429,9 @@ namespace bolt::vk {
                         case 2: return assets.row_target;
                         case 3: return assets.row_ptr;
                         case 4: return assets.col_idx;
-                        default: return assets.val_rgb;
+                        case 5: return valid_or(assets.val_rgb, assets.val_rgb_f16);
+                        case 6: return valid_or(assets.val_rgb_f16, assets.val_rgb);
+                        default: return assets.bucket_info;
                     }
                 },
                 sets_c);
@@ -341,7 +448,9 @@ namespace bolt::vk {
                     switch (binding) {
                         case 2: return links.g_row_ptr;
                         case 3: return links.g_col_idx;
-                        default: return links.g_val_rgb;
+                        case 4: return valid_or(links.g_val_rgb, links.g_val_rgb_f16);
+                        case 5: return valid_or(links.g_val_rgb_f16, links.g_val_rgb);
+                        default: return links.g_bucket_info;
                     }
                 },
                 sets_g);
@@ -350,10 +459,16 @@ namespace bolt::vk {
                 ctx, pipe_r, b_red, 2,
                 [&](uint32_t s, uint32_t binding) -> const GpuBuffer& {
                     if (binding == 0) {
-                        return s == 0 ? next_u : bufs.u;  // u_dst
+                        return s == 0 ? next_u : bufs.u;  // u_dst (new u)
                     }
                     if (binding == 1) {
-                        return s == 0 ? bufs.u : next_u;  // u_cur
+                        return s == 0 ? bufs.u : next_u;  // u_cur (old u -> reset to b for next round's u_dst)
+                    }
+                    if (binding == 3) {
+                        return x_buf;  // next round's x_buf base = new u
+                    }
+                    if (binding == 4) {
+                        return bufs.b;
                     }
                     return partials_dev;
                 },
@@ -363,22 +478,23 @@ namespace bolt::vk {
             profiler = ctx.create_profiler(1024);
             have_profiler = true;
 
-            // GPU-resident b = S + (F + G) laid_in, and u = b (next_u = b as scratch).
+            // GPU-resident b = S + (F + G) laid_in and u = b (next_u holds S + F laid_in + G laid_in).
             runner.run([&](VkCommandBuffer cmd) {
                 barrier_all(cmd);
                 VkBufferCopy cp{0, 0, vec_bytes};
                 vkCmdCopyBuffer(cmd, bufs.b.handle, next_u.handle, 1, &cp);
                 barrier_all(cmd);
-                const uint32_t total_rows = assets.total_rows;
-                bind_and_dispatch(cmd, pipe_c, sets_c[2], &total_rows, sizeof(uint32_t), row_groups);
-                barrier_all(cmd);
-                if (links.has_relation) {
-                    bind_and_dispatch(cmd, pipe_g, sets_g[2], &n, sizeof(uint32_t), entry_groups);
-                    barrier_all(cmd);
+                dispatch_csr_pass(cmd, pipe_c, sets_c[2], assets.buckets, cell_flags, sg_size, kCellLocalSize);
+                barrier_compute(cmd);
+                if (links.has_relation && links.g_buckets.non_empty_rows > 0u) {
+                    dispatch_csr_pass(cmd, pipe_g, sets_g[2], links.g_buckets, rel_flags, sg_size, kSpmvLocalSize);
+                    barrier_compute(cmd);
                 }
-                VkBufferCopy cps[2] = {{0, 0, vec_bytes}, {0, 0, vec_bytes}};
+                barrier_all(cmd);
+                VkBufferCopy cps[3] = {{0, 0, vec_bytes}, {0, 0, vec_bytes}, {0, 0, vec_bytes}};
                 vkCmdCopyBuffer(cmd, next_u.handle, bufs.b.handle, 1, &cps[0]);
                 vkCmdCopyBuffer(cmd, next_u.handle, bufs.u.handle, 1, &cps[1]);
+                vkCmdCopyBuffer(cmd, next_u.handle, x_buf.handle, 1, &cps[2]);
                 barrier_all(cmd);
             });
 
@@ -396,45 +512,45 @@ namespace bolt::vk {
                 runner.run([&](VkCommandBuffer cmd) {
                     profiler.reset(cmd);
                     const uint32_t batch_scope =
-                        profiler.begin(cmd, "batch_total", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                        profiler.begin(cmd, "batch_total", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
                     for (uint32_t j = 0; j < batch_rounds; ++j) {
                         const uint32_t parity = static_cast<uint32_t>((rounds_done + static_cast<int>(j)) & 1);
-                        const GpuBuffer& u_dst = (parity == 0) ? next_u : bufs.u;
 
-                        barrier_all(cmd);
-                        uint32_t s = profiler.begin(cmd, "transport", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                        const uint32_t t_push[4] = {n, assets.entry_count, has_rel, 0u};
-                        bind_and_dispatch(cmd, pipe_t, sets_t[parity], t_push, sizeof(t_push), entry_groups);
-                        profiler.end(cmd, s, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-
-                        barrier_all(cmd);
-                        VkBufferCopy cp{0, 0, vec_bytes};
-                        vkCmdCopyBuffer(cmd, bufs.b.handle, u_dst.handle, 1, &cp);
-                        barrier_all(cmd);
-
-                        s = profiler.begin(cmd, "cell_apply", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                        const uint32_t total_rows = assets.total_rows;
-                        bind_and_dispatch(cmd, pipe_c, sets_c[parity], &total_rows, sizeof(uint32_t), row_groups);
-                        profiler.end(cmd, s, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-
-                        barrier_all(cmd);
-                        s = profiler.begin(cmd, "relation", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                        if (links.has_relation) {
-                            bind_and_dispatch(cmd, pipe_g, sets_g[parity], &n, sizeof(uint32_t), entry_groups);
+                        barrier_compute(cmd);
+                        uint32_t s = profiler.begin(cmd, "transport", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+                        if (links.h_buckets.non_empty_rows > 0u) {
+                            const TransportPush hp = make_transport_push(0u, n, assets.entry_count, has_rel,
+                                                                         links.h_buckets, links.fp16_weights ? 1u : 0u);
+                            const RowBuckets& hb = links.h_buckets;
+                            const uint32_t hgroups = bucket1_groups(hb.b1_count, kSpmvLocalSize) +
+                                                     bucket8_groups(hb.b8_count, kSpmvLocalSize) +
+                                                     bucket32_groups(hb.b32_count, sg_size, kSpmvLocalSize);
+                            bind_and_dispatch(cmd, pipe_t, sets_t[parity], &hp, sizeof(TransportPush), hgroups);
                         }
-                        profiler.end(cmd, s, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                        profiler.end(cmd, s, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
-                        barrier_all(cmd);
-                        s = profiler.begin(cmd, "reduce", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                        barrier_compute(cmd);
+                        s = profiler.begin(cmd, "cell_apply", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+                        dispatch_csr_pass(cmd, pipe_c, sets_c[parity], assets.buckets, cell_flags, sg_size, kCellLocalSize);
+                        profiler.end(cmd, s, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+
+                        barrier_compute(cmd);
+                        s = profiler.begin(cmd, "relation", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+                        if (links.has_relation && links.g_buckets.non_empty_rows > 0u) {
+                            dispatch_csr_pass(cmd, pipe_g, sets_g[parity], links.g_buckets, rel_flags, sg_size, kSpmvLocalSize);
+                        }
+                        profiler.end(cmd, s, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+
+                        barrier_compute(cmd);
+                        s = profiler.begin(cmd, "reduce", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
                         const uint32_t r_push[2] = {n, j};
                         bind_and_dispatch(cmd, pipe_r, sets_r[parity], r_push, sizeof(r_push), wg_count);
-                        profiler.end(cmd, s, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-
-                        barrier_all(cmd);
+                        profiler.end(cmd, s, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
                     }
+                    barrier_compute_to_transfer(cmd);
                     VkBufferCopy rcp{0, 0, static_cast<VkDeviceSize>(batch_rounds) * slot_bytes};
                     vkCmdCopyBuffer(cmd, partials_dev.handle, partials_host.handle, 1, &rcp);
-                    profiler.end(cmd, batch_scope, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    profiler.end(cmd, batch_scope, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
                     barrier_host_read(cmd);
                 });
 
@@ -487,11 +603,11 @@ namespace bolt::vk {
             const bool need_u_copy = (final_set != 0u);
             runner.run([&](VkCommandBuffer cmd) {
                 profiler.reset(cmd);
-                const uint32_t s_pub = profiler.begin(cmd, "publish", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                const uint32_t p_push[4] = {n, assets.entry_count, has_rel, 1u};
+                const uint32_t s_pub = profiler.begin(cmd, "publish", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+                const TransportPush p_push = make_transport_push(1u, n, assets.entry_count, has_rel, links.h_buckets, links.fp16_weights ? 1u : 0u);
                 barrier_all(cmd);
-                bind_and_dispatch(cmd, pipe_t, sets_t[final_set], p_push, sizeof(p_push), entry_groups);
-                profiler.end(cmd, s_pub, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                bind_and_dispatch(cmd, pipe_t, sets_t[final_set], &p_push, sizeof(p_push), n_groups);
+                profiler.end(cmd, s_pub, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
                 barrier_all(cmd);
                 if (need_u_copy) {
                     VkBufferCopy cp{0, 0, vec_bytes};

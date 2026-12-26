@@ -1,8 +1,15 @@
 #version 460
-// Transport pass of the GPU-resident field solve (H scalar CSR on entry_count rows).
-//   mode 0 (iterate): x[k] = u[k] + H_row(k) . u for k < n.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Inter-cell transport H in one single dispatch (plus a separate one-shot publish mode).
+// Before iterate dispatch, x_buf is pre-initialized to u (u[k] for all k) by solve_reduce (and init pass),
+// so only non-empty H rows overwrite x_buf[k] with u[k] + H_row(k) . u (row values k are distinct).
+//   mode 0 (iterate): wg < g1_end -> H bucket_1 (1 lane/row), g1_end <= wg < g8_end -> H bucket_8 (8 lanes/row),
+//                     wg >= g8_end -> H bucket_32 (subgroup per row, subgroupAdd).
 //   mode 1 (publish): xu[k] = H_row(k) . u, in_field[k] = xu[k] + laid_in[k] (+ u[k] on IN if has_relation),
 //                     and u[k] = 0 on IN entries if has_relation (solve.cpp publish contract).
+// When h_fp16 != 0, scalar H weights are stored as packed half2 pairs in h_vals_packed (2 weights per uint32_t).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) buffer UBuf {
@@ -32,42 +39,127 @@ layout(std430, set = 0, binding = 7) readonly buffer HVals {
 layout(std430, set = 0, binding = 8) readonly buffer IsInEntry {
     uint v[];
 } is_in_entry;
+layout(std430, set = 0, binding = 9) readonly buffer HBucketInfo {
+    uvec4 v[];
+} h_bucket_info;
+layout(std430, set = 0, binding = 10) readonly buffer HValsPacked {
+    uint v[];
+} h_vals_packed;
 
 layout(push_constant) uniform Push {
+    uint mode;
     uint n;
     uint entry_count;
     uint has_relation;
-    uint mode;
+    uint g1_end;
+    uint g8_end;
+    uint b1_offset;
+    uint b8_offset;
+    uint b32_offset;
+    uint b1_count;
+    uint b8_count;
+    uint b32_count;
+    uint h_fp16;
+    uint pad0;
+    uint pad1;
+    uint pad2;
 } pc;
 
+float h_weight(uint j) {
+    if (pc.h_fp16 != 0u) {
+        vec2 hw = unpackHalf2x16(h_vals_packed.v[j >> 1u]);
+        return (j & 1u) != 0u ? hw.y : hw.x;
+    }
+    return h_vals.v[j];
+}
+
 void main() {
-    uint k = gl_GlobalInvocationID.x;
-    if (k >= pc.n) {
-        return;
-    }
-    vec4 uk = u_buf.v[k];
-    vec4 hu = vec4(0.0);
-    if (k < pc.entry_count) {
-        uint begin = h_row_ptr.v[k];
-        uint end = h_row_ptr.v[k + 1u];
-        for (uint j = begin; j < end; ++j) {
-            hu += h_vals.v[j] * u_buf.v[h_col_idx.v[j]];
+    if (pc.mode != 0u) {
+        uint k = gl_GlobalInvocationID.x;
+        if (k >= pc.n) {
+            return;
         }
-    }
-    hu.w = 0.0;
-    if (pc.mode == 0u) {
-        vec4 xk = uk + hu;
-        xk.w = 0.0;
-        x_buf.v[k] = xk;
-    } else {
-        xu_buf.v[k] = hu;
+        vec4 uk = u_buf.v[k];
+        vec3 hu = vec3(0.0);
+        if (k < pc.entry_count) {
+            uint begin = h_row_ptr.v[k];
+            uint end = h_row_ptr.v[k + 1u];
+            for (uint j = begin; j < end; ++j) {
+                hu += h_weight(j) * u_buf.v[h_col_idx.v[j]].xyz;
+            }
+        }
+        xu_buf.v[k] = vec4(hu, 0.0);
         uint in_flag = is_in_entry.v[k];
         bool add_rel = (pc.has_relation != 0u && in_flag != 0u);
-        vec4 in_f = (hu + laid_in_buf.v[k]) + (add_rel ? uk : vec4(0.0));
-        in_f.w = 0.0;
-        in_field_buf.v[k] = in_f;
+        vec3 in_f = (hu + laid_in_buf.v[k].xyz) + (add_rel ? uk.xyz : vec3(0.0));
+        in_field_buf.v[k] = vec4(in_f, 0.0);
         if (add_rel) {
             u_buf.v[k] = vec4(0.0);
+        }
+        return;
+    }
+
+    const uint wg = gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint wgs = gl_WorkGroupSize.x;
+
+    if (wg < pc.g1_end) {
+        uint idx = wg * wgs + lid;
+        if (idx >= pc.b1_count) {
+            return;
+        }
+        uvec4 info = h_bucket_info.v[pc.b1_offset + idx];
+        uint k = info.z;
+        uint begin = info.x;
+        uint end = info.y;
+        vec3 hu = vec3(0.0);
+        for (uint j = begin; j < end; ++j) {
+            hu += h_weight(j) * u_buf.v[h_col_idx.v[j]].xyz;
+        }
+        x_buf.v[k] = vec4(u_buf.v[k].xyz + hu, 0.0);
+    } else if (wg < pc.g8_end) {
+        uint r_idx = (wg - pc.g1_end) * (wgs / 8u) + (lid / 8u);
+        uint lane_in_row = lid % 8u;
+        bool row_active = (r_idx < pc.b8_count);
+        uvec4 info = uvec4(0u);
+        if (row_active) {
+            info = h_bucket_info.v[pc.b8_offset + r_idx];
+        }
+        uint begin = info.x;
+        uint end = info.y;
+        vec3 hu = vec3(0.0);
+        if (row_active) {
+            for (uint j = begin + lane_in_row; j < end; j += 8u) {
+                hu += h_weight(j) * u_buf.v[h_col_idx.v[j]].xyz;
+            }
+        }
+        hu += subgroupShuffleDown(hu, 4);
+        hu += subgroupShuffleDown(hu, 2);
+        hu += subgroupShuffleDown(hu, 1);
+        if (row_active && lane_in_row == 0u) {
+            x_buf.v[info.z] = vec4(u_buf.v[info.z].xyz + hu, 0.0);
+        }
+    } else {
+        uint sg_size = max(gl_SubgroupSize, 1u);
+        uint sg_lane = gl_SubgroupInvocationID;
+        uint rows_per_wg = max(1u, wgs / min(sg_size, wgs));
+        uint r_idx = (wg - pc.g8_end) * rows_per_wg + (lid / min(sg_size, wgs));
+        bool row_active = (r_idx < pc.b32_count);
+        uvec4 info = uvec4(0u);
+        if (row_active) {
+            info = h_bucket_info.v[pc.b32_offset + r_idx];
+        }
+        uint begin = info.x;
+        uint end = info.y;
+        vec3 hu = vec3(0.0);
+        if (row_active) {
+            for (uint j = begin + sg_lane; j < end; j += sg_size) {
+                hu += h_weight(j) * u_buf.v[h_col_idx.v[j]].xyz;
+            }
+        }
+        hu = subgroupAdd(hu);
+        if (row_active && sg_lane == 0u) {
+            x_buf.v[info.z] = vec4(u_buf.v[info.z].xyz + hu, 0.0);
         }
     }
 }

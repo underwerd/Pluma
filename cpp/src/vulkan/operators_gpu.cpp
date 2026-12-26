@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -21,6 +23,125 @@ namespace bolt::vk {
             float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f;
         };
         static_assert(sizeof(Vec4f) == 16, "Vec4f must match GLSL vec4");
+
+        struct alignas(8) Uvec2 {
+            uint32_t x = 0, y = 0;
+        };
+        static_assert(sizeof(Uvec2) == 8, "Uvec2 must match GLSL uvec2");
+
+        struct alignas(16) Uvec4 {
+            uint32_t x = 0, y = 0, z = 0, w = 0;
+        };
+        static_assert(sizeof(Uvec4) == 16, "Uvec4 must match GLSL uvec4");
+
+        // IEEE-754 binary16 round-to-nearest-even encoding matching GLSL packHalf2x16.
+        uint16_t float_to_half_bits(float f) {
+            if (std::isnan(f)) {
+                return 0u;
+            }
+            f = std::max(-65504.0f, std::min(65504.0f, f));
+            uint32_t bits = 0;
+            std::memcpy(&bits, &f, sizeof(bits));
+            const uint32_t sign = (bits >> 16) & 0x8000u;
+            const uint32_t exp = (bits >> 23) & 0xFFu;
+            const uint32_t mant = bits & 0x7FFFFFu;
+            if (exp == 0xFFu) {
+                return static_cast<uint16_t>(sign | 0x7BFFu);
+            }
+            const int new_exp = static_cast<int>(exp) - 127 + 15;
+            if (new_exp >= 31) {
+                return static_cast<uint16_t>(sign | 0x7BFFu);
+            }
+            if (new_exp <= 0) {
+                if (new_exp < -10) {
+                    return static_cast<uint16_t>(sign);
+                }
+                const uint32_t m = mant | 0x800000u;
+                const int shift = 14 - new_exp;
+                uint32_t half_m = m >> shift;
+                const uint32_t rem = m & ((1u << shift) - 1u);
+                const uint32_t halfway = 1u << (shift - 1);
+                if (rem > halfway || (rem == halfway && (half_m & 1u) != 0u)) {
+                    ++half_m;
+                }
+                return static_cast<uint16_t>(sign | half_m);
+            }
+            uint32_t out = sign | (static_cast<uint32_t>(new_exp) << 10) | (mant >> 13);
+            const uint32_t rem = mant & 0x1FFFu;
+            if (rem > 0x1000u || (rem == 0x1000u && (out & 1u) != 0u)) {
+                ++out;
+            }
+            return static_cast<uint16_t>(out);
+        }
+
+        Uvec2 pack_rgb_f16(const Vec4f& c) {
+            const uint32_t rg = static_cast<uint32_t>(float_to_half_bits(c.x)) |
+                                (static_cast<uint32_t>(float_to_half_bits(c.y)) << 16);
+            const uint32_t b0 = static_cast<uint32_t>(float_to_half_bits(c.z));
+            return Uvec2{rg, b0};
+        }
+
+        void build_row_buckets(const std::vector<uint32_t>& row_ptr, uint32_t row_count, uint32_t subgroup_size,
+                               const std::vector<uint32_t>* row_target, std::vector<Uvec4>& out_info,
+                               RowBuckets& rb) {
+            const bool can_b8 = subgroup_size >= 8u && (subgroup_size & (subgroup_size - 1u)) == 0u;
+            std::vector<uint32_t> b1, b8, b32;
+            b1.reserve(row_count);
+            b8.reserve(row_count / 4);
+            b32.reserve(row_count / 32);
+            uint32_t empty = 0;
+            uint64_t total_nnz = 0;
+            for (uint32_t r = 0; r < row_count; ++r) {
+                const uint32_t begin = row_ptr[r];
+                const uint32_t end = row_ptr[r + 1];
+                const uint32_t len = end >= begin ? end - begin : 0u;
+                total_nnz += len;
+                if (len == 0u) {
+                    ++empty;
+                } else if (len <= 16u) {
+                    b1.push_back(r);
+                } else if (can_b8 && len <= 128u) {
+                    b8.push_back(r);
+                } else {
+                    b32.push_back(r);
+                }
+            }
+            const auto by_len_then_row = [&row_ptr](uint32_t a, uint32_t c) {
+                const uint32_t la = row_ptr[a + 1] - row_ptr[a];
+                const uint32_t lc = row_ptr[c + 1] - row_ptr[c];
+                return la != lc ? la < lc : a < c;
+            };
+            std::sort(b1.begin(), b1.end(), by_len_then_row);
+            std::sort(b8.begin(), b8.end(), by_len_then_row);
+            std::sort(b32.begin(), b32.end(), by_len_then_row);
+
+            rb = RowBuckets{};
+            rb.total_rows = row_count;
+            rb.empty_rows = empty;
+            rb.b1_offset = 0;
+            rb.b1_count = static_cast<uint32_t>(b1.size());
+            rb.b8_offset = rb.b1_offset + rb.b1_count;
+            rb.b8_count = static_cast<uint32_t>(b8.size());
+            rb.b32_offset = rb.b8_offset + rb.b8_count;
+            rb.b32_count = static_cast<uint32_t>(b32.size());
+            rb.non_empty_rows = rb.b32_offset + rb.b32_count;
+            rb.total_nnz = total_nnz;
+
+            out_info.clear();
+            out_info.reserve(rb.non_empty_rows);
+            auto append = [&](const std::vector<uint32_t>& v, uint64_t& nnz_sum) {
+                for (uint32_t r : v) {
+                    const uint32_t begin = row_ptr[r];
+                    const uint32_t end = row_ptr[r + 1];
+                    const uint32_t target = row_target != nullptr ? (*row_target)[r] : r;
+                    out_info.push_back(Uvec4{begin, end, target, r});
+                    nnz_sum += static_cast<uint64_t>(end - begin);
+                }
+            };
+            append(b1, rb.b1_nnz);
+            append(b8, rb.b8_nnz);
+            append(b32, rb.b32_nnz);
+        }
 
         struct RawEntry {
             uint32_t target = 0;
@@ -98,7 +219,7 @@ namespace bolt::vk {
     }  // namespace
 
     GpuCellAssetTable upload_cell_assets(const VkContext& ctx, const Operators& ops, const AssembledScene& scene,
-                                         const EntryRelation* relation) {
+                                         const EntryRelation* relation, bool pack_fp16) {
         const auto t0 = Clock::now();
         const EntryNumbering& num = scene.numbering;
         const uint32_t unknown_count = static_cast<uint32_t>(num.unknown_count);
@@ -112,6 +233,7 @@ namespace bolt::vk {
         std::vector<uint32_t> row_target_all, row_ptr_all;
         std::vector<uint32_t> col_idx_all;
         std::vector<Vec4f> val_rgb_all;
+        std::vector<Uvec2> val_rgb_f16_all;
         row_ptr_all.push_back(0u);
 
         for (std::size_t c = 0; c < ops.parts.size(); ++c) {
@@ -179,14 +301,17 @@ namespace bolt::vk {
                 return a.target != b.target ? a.target < b.target : a.col < b.col;
             });
 
+            std::vector<uint32_t> cell_target, cell_off, cell_col;
+            std::vector<Vec4f> cell_val;
+            cell_off.push_back(0u);
             std::size_t i = 0;
             while (i < raw.size()) {
                 const uint32_t target = raw[i].target;
-                row_target_all.push_back(target);
                 std::size_t row_end = i;
                 while (row_end < raw.size() && raw[row_end].target == target) {
                     ++row_end;
                 }
+                cell_target.push_back(target);
                 std::size_t j = i;
                 while (j < row_end) {
                     const uint32_t col = raw[j].col;
@@ -198,12 +323,35 @@ namespace bolt::vk {
                         b += raw[m].b;
                         ++m;
                     }
-                    col_idx_all.push_back(col);
-                    val_rgb_all.push_back(Vec4f{r, g, b, 0.0f});
+                    cell_col.push_back(col);
+                    cell_val.push_back(Vec4f{r, g, b, 0.0f});
                     j = m;
                 }
-                row_ptr_all.push_back(static_cast<uint32_t>(col_idx_all.size()));
+                cell_off.push_back(static_cast<uint32_t>(cell_col.size()));
                 i = row_end;
+            }
+            // Order rows within this cell by (nnz, target): preserves GpuCellDesc slice bounds and CSR
+            // monotonicity while making equal-length rows contiguous in col_idx/val for coalesced tiling.
+            std::vector<uint32_t> row_order(cell_target.size());
+            for (std::size_t r = 0; r < row_order.size(); ++r) {
+                row_order[r] = static_cast<uint32_t>(r);
+            }
+            std::sort(row_order.begin(), row_order.end(), [&](uint32_t a, uint32_t b) {
+                const uint32_t la = cell_off[a + 1] - cell_off[a];
+                const uint32_t lb = cell_off[b + 1] - cell_off[b];
+                return la != lb ? la < lb : cell_target[a] < cell_target[b];
+            });
+            for (uint32_t r : row_order) {
+                row_target_all.push_back(cell_target[r]);
+                for (uint32_t k = cell_off[r]; k < cell_off[r + 1]; ++k) {
+                    col_idx_all.push_back(cell_col[k]);
+                    if (pack_fp16) {
+                        val_rgb_f16_all.push_back(pack_rgb_f16(cell_val[k]));
+                    } else {
+                        val_rgb_all.push_back(cell_val[k]);
+                    }
+                }
+                row_ptr_all.push_back(static_cast<uint32_t>(col_idx_all.size()));
             }
 
             desc.row_count = static_cast<uint32_t>(row_target_all.size()) - desc.row_begin;
@@ -233,20 +381,32 @@ namespace bolt::vk {
         table.total_nnz = static_cast<uint32_t>(col_idx_all.size());
 
         const VkBufferUsageFlags ssbo = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        table.fp16_weights = pack_fp16;
+        std::vector<Uvec4> bucket_info_vec;
+        build_row_buckets(row_ptr_all, table.total_rows, ctx.features().subgroup_size, &row_target_all,
+                          bucket_info_vec, table.buckets);
+
         table.cell_descs = ctx.create_device_buffer(descs, ssbo);
         table.row_target = ctx.create_device_buffer(row_target_all, ssbo);
         table.row_ptr = ctx.create_device_buffer(row_ptr_all, ssbo);
         table.col_idx = ctx.create_device_buffer(col_idx_all, ssbo);
-        table.val_rgb = ctx.create_device_buffer(val_rgb_all, ssbo);
+        if (pack_fp16) {
+            table.val_rgb_f16 = ctx.create_device_buffer(val_rgb_f16_all, ssbo);
+        } else {
+            table.val_rgb = ctx.create_device_buffer(val_rgb_all, ssbo);
+        }
+        table.bucket_info = ctx.create_device_buffer(bucket_info_vec, ssbo);
 
-        table.vram_bytes = static_cast<uint64_t>(table.cell_descs.size + table.row_target.size + table.row_ptr.size +
-                                                 table.col_idx.size + table.val_rgb.size);
+        table.vram_bytes = static_cast<uint64_t>(
+            table.cell_descs.size + table.row_target.size + table.row_ptr.size + table.col_idx.size +
+            table.val_rgb.size + table.val_rgb_f16.size + table.bucket_info.size);
         table.upload_ms = ms_since(t0);
         return table;
     }
 
     GpuTransportLinks upload_transport_links(const VkContext& ctx, const Transport& transport,
-                                             const AssembledScene& scene, const EntryRelation* relation) {
+                                             const AssembledScene& scene, const EntryRelation* relation,
+                                             bool pack_fp16) {
         const auto t0 = Clock::now();
         const EntryNumbering& num = scene.numbering;
         const uint32_t entry_count = static_cast<uint32_t>(num.entry_count);
@@ -261,16 +421,32 @@ namespace bolt::vk {
         links.entry_count = entry_count;
         links.unknown_count = unknown_count;
         links.h_nnz = static_cast<uint32_t>(transport.H.vals.size());
+        links.fp16_weights = pack_fp16;
 
         const std::vector<uint32_t> h_row_ptr = to_u32(transport.H.start);
         const std::vector<uint32_t> h_col_idx = to_u32(transport.H.cols);
-        std::vector<float> h_vals(transport.H.vals.size());
-        for (std::size_t i = 0; i < h_vals.size(); ++i) {
-            h_vals[i] = static_cast<float>(transport.H.vals[i]);
+        std::vector<uint32_t> h_vals_upload;
+        if (pack_fp16) {
+            const std::size_t h_count = transport.H.vals.size();
+            h_vals_upload.assign((h_count + 1) / 2, 0u);
+            for (std::size_t i = 0; i < h_count; ++i) {
+                const uint32_t hb = static_cast<uint32_t>(float_to_half_bits(static_cast<float>(transport.H.vals[i])));
+                if ((i & 1u) == 0u) {
+                    h_vals_upload[i / 2] |= hb;
+                } else {
+                    h_vals_upload[i / 2] |= (hb << 16);
+                }
+            }
+        } else {
+            h_vals_upload.resize(transport.H.vals.size());
+            for (std::size_t i = 0; i < h_vals_upload.size(); ++i) {
+                std::memcpy(&h_vals_upload[i], &transport.H.vals[i], sizeof(float));
+            }
         }
 
         std::vector<uint32_t> g_row_ptr(unknown_count + 1, 0u), g_col_idx;
         std::vector<Vec4f> g_val_rgb;
+        std::vector<Uvec2> g_val_rgb_f16;
         if (relation != nullptr) {
             if (relation->entries != num.entry_count || relation->unknowns != num.unknown_count ||
                 relation->col_start.size() != static_cast<std::size_t>(unknown_count) + 1 ||
@@ -281,9 +457,16 @@ namespace bolt::vk {
             links.g_nnz = static_cast<uint32_t>(relation->col_in.size());
             g_row_ptr = to_u32(relation->col_start);
             g_col_idx = to_u32(relation->col_in);
-            g_val_rgb.resize(relation->col_weight.size());
-            for (std::size_t i = 0; i < g_val_rgb.size(); ++i) {
-                g_val_rgb[i] = pack_rgb(relation->col_weight[i]);
+            if (pack_fp16) {
+                g_val_rgb_f16.reserve(relation->col_weight.size());
+                for (const Colour& w : relation->col_weight) {
+                    g_val_rgb_f16.push_back(pack_rgb_f16(pack_rgb(w)));
+                }
+            } else {
+                g_val_rgb.resize(relation->col_weight.size());
+                for (std::size_t i = 0; i < g_val_rgb.size(); ++i) {
+                    g_val_rgb[i] = pack_rgb(relation->col_weight[i]);
+                }
             }
         }
 
@@ -297,18 +480,31 @@ namespace bolt::vk {
             }
         }
 
+        std::vector<Uvec4> h_bucket_info_vec, g_bucket_info_vec;
+        build_row_buckets(h_row_ptr, entry_count, ctx.features().subgroup_size, nullptr, h_bucket_info_vec,
+                          links.h_buckets);
+        build_row_buckets(g_row_ptr, unknown_count, ctx.features().subgroup_size, nullptr, g_bucket_info_vec,
+                          links.g_buckets);
+
         const VkBufferUsageFlags ssbo = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         links.h_row_ptr = ctx.create_device_buffer(h_row_ptr, ssbo);
         links.h_col_idx = ctx.create_device_buffer(h_col_idx, ssbo);
-        links.h_vals = ctx.create_device_buffer(h_vals, ssbo);
+        links.h_vals = ctx.create_device_buffer(h_vals_upload, ssbo);
+        links.h_bucket_info = ctx.create_device_buffer(h_bucket_info_vec, ssbo);
         links.g_row_ptr = ctx.create_device_buffer(g_row_ptr, ssbo);
         links.g_col_idx = ctx.create_device_buffer(g_col_idx, ssbo);
-        links.g_val_rgb = ctx.create_device_buffer(g_val_rgb, ssbo);
+        if (pack_fp16) {
+            links.g_val_rgb_f16 = ctx.create_device_buffer(g_val_rgb_f16, ssbo);
+        } else {
+            links.g_val_rgb = ctx.create_device_buffer(g_val_rgb, ssbo);
+        }
+        links.g_bucket_info = ctx.create_device_buffer(g_bucket_info_vec, ssbo);
         links.is_in_entry = ctx.create_device_buffer(is_in, ssbo);
 
         links.vram_bytes = static_cast<uint64_t>(
-            links.h_row_ptr.size + links.h_col_idx.size + links.h_vals.size + links.g_row_ptr.size +
-            links.g_col_idx.size + links.g_val_rgb.size + links.is_in_entry.size);
+            links.h_row_ptr.size + links.h_col_idx.size + links.h_vals.size + links.h_bucket_info.size +
+            links.g_row_ptr.size + links.g_col_idx.size + links.g_val_rgb.size + links.g_val_rgb_f16.size +
+            links.g_bucket_info.size + links.is_in_entry.size);
         links.upload_ms = ms_since(t0);
         return links;
     }
@@ -319,11 +515,15 @@ namespace bolt::vk {
         ctx.destroy_buffer(table.row_ptr);
         ctx.destroy_buffer(table.col_idx);
         ctx.destroy_buffer(table.val_rgb);
+        ctx.destroy_buffer(table.val_rgb_f16);
+        ctx.destroy_buffer(table.bucket_info);
         table.cell_count = 0;
         table.entry_count = 0;
         table.unknown_count = 0;
         table.total_rows = 0;
         table.total_nnz = 0;
+        table.fp16_weights = false;
+        table.buckets = RowBuckets{};
         table.vram_bytes = 0;
         table.upload_ms = 0.0;
     }
@@ -332,15 +532,21 @@ namespace bolt::vk {
         ctx.destroy_buffer(links.h_row_ptr);
         ctx.destroy_buffer(links.h_col_idx);
         ctx.destroy_buffer(links.h_vals);
+        ctx.destroy_buffer(links.h_bucket_info);
         ctx.destroy_buffer(links.g_row_ptr);
         ctx.destroy_buffer(links.g_col_idx);
         ctx.destroy_buffer(links.g_val_rgb);
+        ctx.destroy_buffer(links.g_val_rgb_f16);
+        ctx.destroy_buffer(links.g_bucket_info);
         ctx.destroy_buffer(links.is_in_entry);
         links.entry_count = 0;
         links.unknown_count = 0;
         links.h_nnz = 0;
         links.has_relation = false;
         links.g_nnz = 0;
+        links.fp16_weights = false;
+        links.h_buckets = RowBuckets{};
+        links.g_buckets = RowBuckets{};
         links.vram_bytes = 0;
         links.upload_ms = 0.0;
     }
