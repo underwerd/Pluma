@@ -75,8 +75,11 @@ namespace bolt::vk {
         // on device. Later steps update direct emitters, patches, slopes and triangle
         // fallbacks before returning control of the queue to Flight. Both input GPU
         // objects must outlive this solver. The two returned views are borrowed.
-        void attach_flight(const AssembledScene&, const GpuScene&, const GpuFlightField&,
-                           const FlightLightGroups& = {});
+        // Optionally supply isolated Flight fields for groups [0, group_count-1)
+        // in the same patch layout. Used only during setup, with cached responses.
+        // The remaining group's residual follows from the all-on reference.
+        void attach_flight(const AssembledScene&, const GpuScene&, const GpuFlightField&, const FlightLightGroups& = {},
+                           const std::vector<const GpuFlightField*>& unit_fields = {});
         const GpuScene& flight_scene() const;
         const GpuFlightField& flight_field() const;
         uint64_t flight_extra_bytes() const;

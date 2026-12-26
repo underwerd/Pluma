@@ -31,7 +31,24 @@ layout(std430, binding=23) writeonly buffer NewPoints { GpuPointLamp new_points[
 layout(std430, binding=24) writeonly buffer NewSpots { GpuSpotLamp new_spots[]; };
 layout(std430, binding=25) writeonly buffer NewSuns { GpuDirectionalLamp new_suns[]; };
 layout(std430, binding=26) writeonly buffer NewSky { float new_sky[]; };
-layout(push_constant) uniform Push { uint mode, cells, groups, capture; } pc;
+layout(std430, binding=27) buffer Corrections { vec4 correction[]; };
+layout(std430, binding=28) readonly buffer UnitPatches { GpuPatchField unit_patch[]; };
+layout(std430, binding=29) readonly buffer UnitTriangles { vec4 unit_tri[]; };
+layout(push_constant) uniform Push {
+    uint mode, cells, groups, capture;
+    uint calibrated, stride, patch_count, unit;
+} pc;
+
+// Calibrate the spatial component missed by a single incident ratio.
+// Subtracting the final group's scale makes the correction vanish for a
+// uniform gain. The sum of the residuals over all groups is zero by design.
+vec3 adjust(vec3 value, uint index) {
+    for (uint g = 0; g < pc.calibrated; ++g) {
+        vec3 delta = lights[g].xyz - lights[pc.groups-1].xyz;
+        value += delta * correction[g * pc.stride + index].xyz;
+    }
+    return value;
+}
 
 // Preserve area-light geometry and sampling probabilities while changing emitted RGB.
 void lamps(uint i) {
@@ -116,7 +133,7 @@ void main() {
             fallback /= float(pc.groups);
         }
         gain[wg] = vec4(mix(fallback, sum / max(base,vec3(eps)), greaterThan(base,vec3(eps))), 1);
-    } else if (pc.mode == 2u) {
+    } else if (pc.mode == 2u || pc.mode == 4u) {
         if (wg < pc.cells) {
             GpuCellFieldRange r = ranges[wg];
             for (uint j = lane; j < r.patch_count; j += gl_WorkGroupSize.x) {
@@ -125,14 +142,33 @@ void main() {
                 p.irradiance_pad.rgb *= gain[wg].rgb;
                 p.slope_u_pad.rgb *= gain[wg].rgb;
                 p.slope_v_pad.rgb *= gain[wg].rgb;
-                dst[i] = p;
+                uint k = 3*i;
+                if (pc.mode == 4u) {
+                    GpuPatchField one = unit_patch[i];
+                    bool match = all(equal(one.centroid_radius, p.centroid_radius))
+                              && all(equal(one.normal_area, p.normal_area));
+                    uint base = pc.unit * pc.stride + k;
+                    correction[base]   = match ? one.irradiance_pad - p.irradiance_pad : vec4(0);
+                    correction[base+1] = match ? one.slope_u_pad - p.slope_u_pad : vec4(0);
+                    correction[base+2] = match ? one.slope_v_pad - p.slope_v_pad : vec4(0);
+                } else {
+                    p.irradiance_pad.xyz = max(adjust(p.irradiance_pad.xyz,k),vec3(0));
+                    p.slope_u_pad.xyz = adjust(p.slope_u_pad.xyz,k+1);
+                    p.slope_v_pad.xyz = adjust(p.slope_v_pad.xyz,k+2);
+                    dst[i] = p;
+                }
             }
         } else {
             // Each contiguous block of up to 128 triangles belongs to one cell.
             uvec4 t = chunks[wg-pc.cells];
             if (lane < t.y) {
                 uint i = t.z + lane;
-                relit[i] = tri[i] * gain[t.x];
+                vec4 value = tri[i] * gain[t.x];
+                uint k = 3*pc.patch_count + i;
+                if (pc.mode == 4u)
+                    correction[pc.unit * pc.stride + k] = unit_tri[i] - value;
+                else
+                    relit[i] = vec4(max(adjust(value.xyz,k),vec3(0)),value.w);
             }
         }
     } else {

@@ -239,9 +239,11 @@ namespace bolt::vk {
             GpuFlightField field;
             ComputePipeline pipe;
             uint32_t cells, lights, tiles, tri_tiles, lamp_tiles;
+            uint32_t calibrated = 0, stride;
 
             LiveFlight(const VkContext& ctx, const AssembledScene& a, const GpuScene& g, const GpuFlightField& f,
-                       const FlightLightGroups& mapping, GpuBuffer incident, GpuBuffer scales, uint32_t count)
+                       const FlightLightGroups& mapping, GpuBuffer incident, GpuBuffer scales, uint32_t count,
+                       uint32_t units)
                 : owned(ctx), field(f), cells(g.info.cell_count), lights(count) {
                 if (!cells || g.host_cell_tri_offset.size() != cells + 1 ||
                     f.cell_ranges.size < cells * sizeof(GpuCellFieldRange) ||
@@ -321,7 +323,13 @@ namespace bolt::vk {
                 field.tri_field_irradiance = owned.alloc(f.tri_field_irradiance.size);
                 field.calibrated_patches = {};
                 field.calibrated_count = 0;
-                pipe = owned.pipeline("hybrid_patch_update.comp.spv", 16,
+                const uint64_t words = 3ull * field.total_patches + info.triangle_count;
+                VkPhysicalDeviceProperties props{};
+                vkGetPhysicalDeviceProperties(ctx.physical_device(), &props);
+                if (words * units * 16 > props.limits.maxStorageBufferRange)
+                    throw std::invalid_argument("Flight correction table exceeds device buffer range");
+                stride = uint32_t(words);
+                pipe = owned.pipeline("hybrid_patch_update.comp.spv", 32,
                                       {incident,
                                        owned.upload(ids),
                                        owned.upload(spans),
@@ -348,7 +356,10 @@ namespace bolt::vk {
                                        scene.point_lamps,
                                        scene.spot_lamps,
                                        scene.directional_lamps,
-                                       scene.sky_rgb});
+                                       scene.sky_rgb,
+                                       owned.alloc(words * units * 16),
+                                       f.patches,
+                                       f.tri_field_irradiance});
                 ctx.immediate_submit([&](VkCommandBuffer cmd) {
                     barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
                     update(cmd, true, true);
@@ -356,13 +367,39 @@ namespace bolt::vk {
                 });
             }
 
-            void update(VkCommandBuffer cmd, bool changed, bool capture = false) const {
+            void bind_unit(const GpuFlightField& unit) const {
+                if (unit.total_patches != field.total_patches ||
+                    unit.tri_field_irradiance.size != field.tri_field_irradiance.size)
+                    throw std::invalid_argument("different patch layout in Flight calibration");
+                uint32_t binding = 28;
+                for (auto b : {unit.patches, unit.tri_field_irradiance}) {
+                    const VkDescriptorBufferInfo info{b.handle, 0, b.size};
+                    const VkWriteDescriptorSet write{
+                        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, pipe.desc_set, binding++, 0, 1,
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,      nullptr, &info,         nullptr};
+                    vkUpdateDescriptorSets(owned.ctx.device(), 1, &write, 0, nullptr);
+                }
+            }
+
+            void calibrate(const GpuFlightField& unit) {
+                bind_unit(unit);
+                owned.ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                    barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    update(cmd, false, false, true);
+                    barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                });
+                ++calibrated;
+            }
+
+            void update(VkCommandBuffer cmd, bool changed, bool capture = false, bool calibrating = false) const {
                 auto run = [&](uint32_t mode, uint32_t size) {
-                    dispatch(cmd, pipe, std::array<uint32_t, 4>{mode, cells, lights, capture}, size);
+                    const std::array<uint32_t, 8> pc{
+                        mode, cells, lights, capture, calibrated, stride, field.total_patches, calibrated};
+                    dispatch(cmd, pipe, pc, size);
                 };
                 run(0, tiles);
                 run(1, cells);
-                run(2, cells + tri_tiles);
+                run(calibrating ? 4 : 2, cells + tri_tiles);
                 if (changed)
                     run(3, lamp_tiles);
             }
@@ -564,14 +601,31 @@ namespace bolt::vk {
         impl_->step(rounds, s, restart);
     }
     void AmortizedSolverGpu::attach_flight(const AssembledScene& a, const GpuScene& scene, const GpuFlightField& field,
-                                           const FlightLightGroups& mapping) {
+                                           const FlightLightGroups& mapping,
+                                           const std::vector<const GpuFlightField*>& units) {
         if (impl_->flight || impl_->previous.empty() ||
             !std::all_of(impl_->previous.begin(), impl_->previous.end(), [](Float4 v) {
                 return v == Float4{1, 1, 1, 0};
             }))
             throw std::logic_error("attach Flight once after a unit-gain solve");
-        impl_->flight = std::make_unique<LiveFlight>(impl_->owned.ctx, a, scene, field, mapping, impl_->incident,
-                                                     impl_->scales, impl_->group_count);
+        if (!units.empty() && (!impl_->cached || units.size() + 1 != impl_->group_count ||
+                               std::find(units.begin(), units.end(), nullptr) != units.end()))
+            throw std::invalid_argument("calibration needs cached responses and all but the last group");
+        auto flight = std::make_unique<LiveFlight>(impl_->owned.ctx, a, scene, field, mapping, impl_->incident,
+                                                   impl_->scales, impl_->group_count, units.size());
+        if (!units.empty()) {
+            const Colour white{1, 1, 1};
+            DynamicLightScale unit{std::vector<Colour>(impl_->group_count)};
+            for (uint32_t i = 0; i < units.size(); ++i) {
+                unit.groups[i] = white;
+                impl_->step(1, unit, false);
+                flight->calibrate(*units[i]);
+                unit.groups[i] = {};
+            }
+            flight->bind_unit(field);
+            impl_->step(1, DynamicLightScale{std::vector<Colour>(impl_->group_count, white)}, false);
+        }
+        impl_->flight = std::move(flight);
     }
     const GpuScene& AmortizedSolverGpu::flight_scene() const {
         return impl_->view().scene;
