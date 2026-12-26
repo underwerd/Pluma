@@ -176,11 +176,12 @@ namespace {
         std::vector<Colour> u, xu, in_field;
     };
 
-    SolveSummary run_solve_once(const VkContext& ctx, const GpuCellAssetTable& assets, const GpuTransportLinks& links,
+    SolveSummary run_solve_once(SolverGpu& solver, const GpuCellAssetTable& assets, const GpuTransportLinks& links,
                                 const std::vector<Colour>& S, const std::vector<Colour>& laid_in, GpuSolveOptions opts,
                                 bool keep_vectors) {
         opts.download_vectors = keep_vectors;
-        GpuSolveResult r = solve_gpu(ctx, assets, links, S, laid_in, opts);
+        opts.keep_gpu_buffers = false;
+        GpuSolveResult r = solver.solve(assets, links, S, laid_in, opts);
         SolveSummary out;
         out.total_gpu_ms = r.total_gpu_ms;
         out.rounds = r.rounds;
@@ -190,7 +191,6 @@ namespace {
             out.xu = std::move(r.xu);
             out.in_field = std::move(r.in_field);
         }
-        destroy_solve_buffers(ctx, r.buffers);
         return out;
     }
 
@@ -621,14 +621,15 @@ namespace {
             g16.stop_tol = 0.0f;
             g16.check_interval = opt.check_interval;
             g16.fp16_weights = true;
+            SolverGpu solver(ctx);
             boost_clocks(warm_opts);
-            (void)run_solve_once(ctx, assets16, links_cpu16, side.S, side.laid_in, g16, false);
+            (void)run_solve_once(solver, assets16, links_cpu16, side.S, side.laid_in, g16, false);
             std::vector<double> s_times;
             for (int bi = 0; bi < opt.bench_iters; ++bi) {
-                SolveSummary sr = run_solve_once(ctx, assets16, links_cpu16, side.S, side.laid_in, g16, false);
+                SolveSummary sr = run_solve_once(solver, assets16, links_cpu16, side.S, side.laid_in, g16, false);
                 s_times.push_back(sr.total_gpu_ms);
             }
-            SolveSummary s16 = run_solve_once(ctx, assets16, links_cpu16, side.S, side.laid_in, g16, true);
+            SolveSummary s16 = run_solve_once(solver, assets16, links_cpu16, side.S, side.laid_in, g16, true);
             const double solve_gpu_ms = median_of(s_times);
             const PassTotals sw = solver_pass_bytes(assets16, links_cpu16, s16.rounds);
             const double eff_gbs = solve_gpu_ms > 0.0 ? (sw.bytes / (solve_gpu_ms * 1e-3)) * 1e-9 : 0.0;
@@ -647,8 +648,8 @@ namespace {
             fopts.stop_tol = -1.0f;
             fopts.check_interval = opt.check_interval;
             fopts.fp16_weights = false;
-            SolveSummary fixed_cpu_h = run_solve_once(ctx, assets32, links_cpu32, side.S, side.laid_in, fopts, true);
-            SolveSummary fixed_gpu_h = run_solve_once(ctx, assets32, links_gpu32, side.S, side.laid_in, fopts, true);
+            SolveSummary fixed_cpu_h = run_solve_once(solver, assets32, links_cpu32, side.S, side.laid_in, fopts, true);
+            SolveSummary fixed_gpu_h = run_solve_once(solver, assets32, links_gpu32, side.S, side.laid_in, fopts, true);
             uint64_t sh_nan = 0;
             const double solve_h_u_rel = rel_l2_colours(fixed_gpu_h.u, fixed_cpu_h.u, &sh_nan);
             uint64_t sh_nan_cpu = 0;
@@ -659,7 +660,7 @@ namespace {
             sh_nan += sh_nan_cpu + xu_nan_a + xu_nan_b;
 
             // Also GPU H in fp16 H-links natural convergence.
-            SolveSummary nat_gpu_h16 = run_solve_once(ctx, assets16, links_gpu16, side.S, side.laid_in, g16, true);
+            SolveSummary nat_gpu_h16 = run_solve_once(solver, assets16, links_gpu16, side.S, side.laid_in, g16, true);
             uint64_t sh16_nan_a = 0, sh16_nan_b = 0;
             const double nat_gpu_h16_rel_cpu = rel_l2_colours(nat_gpu_h16.u, s16.u, &sh16_nan_a);
             const double nat_gpu_h16_rel_ref = rel_l2_colours(nat_gpu_h16.u, cpu_sol.u, &sh16_nan_b);

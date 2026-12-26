@@ -819,7 +819,8 @@ void shade_full_pixel(uint pixel_idx, uint px, uint py) {
                     }
 
                     uint glass_split_depth = (pc.flags >> 8u) & 0xFu;
-                    if (stack_top < BOLT_FLIGHT_STACK_CAP && bounce < glass_split_depth && refl_ok) {
+                    if (stack_top < BOLT_FLIGHT_STACK_CAP && bounce < glass_split_depth && refl_ok &&
+                        bolt_max3(throughput) > 0.25) {
                         vec3 w_refl = throughput * di.fresnel;
                         vec3 w_refr = throughput * ((1.0 - di.fresnel) * bolt_refraction_weight(mat.rho_metallic.xyz, n_i, n_t, true));
                         if (bolt_max3(w_refl) > 1e-4) {

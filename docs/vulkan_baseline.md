@@ -176,3 +176,82 @@ Apples-to-apples comparison on the **exact same RTX 3090**, **exact same `GpuSce
 4. **Honest Limitations & Next-Step Roadmap**:
    - **Systematic Bias Floor**: Unlike asymptotically unbiased PT (`rel_mean -> 0.00%`), Pluma-VK Phase 2 carries a `3.85%` (`workshop`) to `8.63%` (`blog_spheres`) mean-energy bias against unbiased PT due to finite `n=8 K=4` angular/spatial discretization, omitted refractive glass caustics on diffuse receivers (`blog_spheres` floor highlight), and single-order narrow-glossy termination (`workshop` copper pot).
    - **Offline Operator Build Cost (CPU)**: Currently Option 1 builds cell operators (`prepare_operators` + `exit_relation`) on CPU once per static scene (`3.8 s` on `enclosure`, `43.8 s` on `workshop`). Moving operator assembly / dynamic gaze updates to GPU (Option 2 `render_gaze`) and caching persistent solver pipelines are the direct Phase 3 targets.
+
+---
+
+## 7. Phase 3: Persistent Solver, 3-Queue Wavefront, Option 2 Gaze Transfer, GPU Transport Builder & 5-Scene SpectraSim Characterization
+
+Phase 3 completes four coordinated tracks built on top of Phase 2 while preserving **100% SpectraSim-RT / SpectraSim-GF compatibility** (GLSL 460 + `glslc --target-env=vulkan1.3 -O` + `spirv-val`, classic `VkRenderPass`, compute `VK_KHR_ray_query`, `0` `backend_includes.py` violations, and `0` genuine `VK_LAYER_KHRONOS_validation` + Synchronization Validation errors across all 9 Vulkan executables).
+
+### 7.1 Track Overview & Architectural Improvements
+
+1. **Persistent Multi-Frame `SolverGpu` + Option 2 Active-Cell Subset Masking (`P3-W1`, `operators_gpu.{hpp,cpp}`, `solve_gpu.cpp`, `solve_cell_apply.comp`)**:
+   - Eliminates per-call Vulkan pipeline, descriptor pool, command pool, and working-buffer teardown/creation overhead (`options.keep_gpu_buffers = false`), fixing the Phase 2 `enclosure` GPU P-state drop (`9.08 ms -> 1.041 ms` solo / `1.391 ms` inside `vk_read_scene`).
+   - Encodes owning `cell_id` in `bucket_info.w` and adds `build_active_cell_buckets()` + `options.active_cell_mask` (supporting both compact O(`active_nnz`) bucket dispatch and direct `ActiveCellMask` SSBO skipping inside `b8`/`b32` kernels), achieving **1.66×** (`blog_spheres`, ideal `1.65×`) and **1.93×** (`workshop`, ideal `1.93×`) cell-apply speedup at 50% active cells with `rel_L2 < 1e-6` (fp32) / `< 1e-3` (fp16) parity.
+
+2. **3-Queue Material-Classified Indirect Wavefront + `-O` SPIR-V + Throughput-Gated Glass Split (`P3-W2`, `read_gpu.{hpp,cpp}`, `flight_common.glsl`, `flight_diffuse.comp`, `flight_wf_{alpha,metal,sharp}.comp`)**:
+   - Globally enables `glslc --target-env=vulkan1.3 -O` in `cpp/src/vulkan/CMakeLists.txt` (cuts cold NVIDIA driver JIT from ~92 s to ~16 s and yields an immediate bit-exact 20–40% runtime reduction across all Flight compute shaders).
+   - Splits Pass 2 via 3 uniform `subgroupBallot` compactions into disjoint slices of `queue_pixels` (`Q0`: register-only alpha cutout pass-through, `Q1`: register-only 4-ray reverse-LIFO narrow-metal VNDF, `Q2`: mirror/smooth glass + rare Q0/Q1 fallbacks), maintaining **bit-exact parity (`max_abs = 0.000000e+00`)** against `--no-wavefront` unified `flight_read.comp`.
+   - **Hollow-Glass Warp-Tail Fix (`throughput > 0.25` Gate)**: Profiling `Q2(sharp)` on `workshop` revealed that `10,082` glass-bottle pixels (`0.49%` of 1080p) consumed `68%–82%` of total Flight time because `bounce < 4` deterministically re-split weak `~4%` Fresnel reflections into exponential `R^2/R^3` sub-trees (`16` serial tasks/thread, `53×` slower per shadow ray than Pass 1). Gating Fresnel splitting on `bounce < glass_split_depth && bolt_max3(throughput) > 0.25` (default `glass_split_depth = 4`, configurable via `--glass-split N`) preserves deterministic splitting across all 4 walls of hollow glass vessels along the primary transmitted beam (**zero dark-speckle artifacts at 2× zoom**, **`62.26 dB` full-image sRGB PSNR** and exact 6-digit mean radiance `0.109462` vs ungated `s4`) while falling back to unbiased stochastic `bolt_glass_branch` on weak secondary branches — cutting `workshop` `Q2(sharp)` by **2.7×** (`7.10 ms -> 2.30–2.61 ms`).
+
+3. **Option 2 Dynamic View-Driven Transfer (`P3-W3`, `gaze_gpu.{hpp,cpp}`, `gaze_look.comp`, `vk_render_gaze.cpp`)**:
+   - Implements `GazeLookGpu` (`gaze_look.comp` on existing `GpuScene::region_tlas`) accelerating Option 2 `Carrier::first_region` visibility probing by **2,733×–3,416×** vs CPU serial (`0.042–0.050 ms` on RTX 3090, `100.000%` hit/sky parity on `enclosure` & `blog_spheres`, `99.987%` on `workshop`).
+   - End-to-end `vk_render_gaze` driver supports repeatable `--then-cam` multi-view incremental flythrough on a persistent `bolt::gaze::World`: View 1 reuses **100%** of active cell assets (`12/12` on `enclosure`, `33/33` on `workshop`), cutting `measure` by **110×** (`9,759 ms -> 88.3 ms`) and total view build by **2.64×–3.31×**, paired with `155–939 FPS` 1080p GPU Flight readout.
+
+4. **GPU Empty-Space Transport Matrix `H` Builder (`P3-W4`, `transport_gpu.{hpp,cpp}`, `transport_build.comp`)**:
+   - Replaces CPU `assemble()` / `empty_table()` free-passage integration (`0.33–7.12 s`) with a single-submission Vulkan compute + `VK_KHR_ray_query` (on `GpuScene::region_tlas`) stratified tracer + shared-memory open-addressing hash deduplication + GPU indirect CSR builder (`6.7–9.1 Grays/s` end-to-end, `7.2–10.2 Grays/s` trace-only).
+   - Achieves **exact energy conservation `max|sum_in H + sink - 1| = 0.000e+00`** across all 7 tested scenes (`enclosure`, `blog_spheres`, `workshop`, `three_rooms`, `two_lamps`, `slit`, `sun_room`), **980×–2,352× speedup** over CPU `assemble()` / `empty_table()`, and **`0.37%–1.20%` solved field `u` `rel_L2`** when plugged directly into `solve_gpu()`.
+
+---
+
+### 7.2 Phase 3 RTX 3090 1080p Progression (`n=8 K=4`, `g=2 reps=1`, `fp16 ci=4`)
+
+Clean solo RTX 3090 measurements alongside integrated main-branch verification (noted with `*` where shared-host background PyTorch jobs occupied 22%–38% GPU util on the server during final integration verification):
+
+| Scene (1920×1080) | Metric | Phase 1 (v1) | Phase 2 | **Phase 3 (Integrated)** | Gain vs P2 / v1 |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **`enclosure`** | `solve_gpu` (persistent) | `3.98 ms` | `9.08 ms` (P5) | **`1.041 ms`** solo / `1.391 ms`* | **`6.5×–8.7×`** / `3.8×` |
+| | `read_total` (`vis+flight`) | `6.53 ms` | `1.100 ms` | **`0.98–1.126 ms`** (`888–1020 FPS`) | ~parity / `5.8×` |
+| | `solve+read` | `10.51 ms` | `10.18 ms` | **`2.14–2.517 ms`** (**`397–467 FPS`**) | **`4.0×–4.8×`** |
+| **`blog_spheres`** | `solve_gpu` (persistent) | `10.45 ms` | `2.049 ms` | **`1.748 ms`** solo / `2.078 ms`* | **`1.17×`** / `6.0×` |
+| | `read_total` (`vis+flight`) | `42.59 ms` | `4.771 ms` | **`2.73–3.004 ms`** (`333–366 FPS`)* | **`1.59×–1.75×`** / **`14×`** |
+| | — `Q1(metal)` / `Q2(sharp)` | — | unified `3.51 ms` | `0.29–0.51 ms` / `1.235 ms` | `2.8×` sharp |
+| **`workshop`** | `solve_gpu` (persistent) | `100.80 ms` | `13.414 ms` | **`12.799 ms`** solo (`636 GB/s`) | **`1.05×`** / `7.9×` |
+| | `read_total` (legacy `s4`, bit-exact) | `37.13 ms` | `12.954 ms` | **`9.335 ms`** solo (`107 FPS`) | **`1.39×`** / `4.0×` |
+| | `read_total` (`tg_p25`, `62.26 dB`, 0 speckles) | `37.13 ms` | `12.954 ms` | **`5.777 ms`** (`173 FPS`)* (`~5.1 ms` solo) | **`2.24×`** (**`10.6×`** vs CUDA `61 ms`) |
+| | — `diff` / `Q0` / `Q1` / `Q2` | — | `2.14` / unified `11.05` | `2.68` / `0.094` / `0.425` / **`2.298 ms`** | **`4.8×`** on `Q2` |
+| **`three_rooms`** | `solve_gpu` / `read_total` | — | — | **`1.230 ms`** / **`0.857 ms`** (**`1,167 FPS`**) | `2.09 ms` (`479 FPS`) total |
+| **`two_lamps`** | `solve_gpu` / `read_total` | — | — | **`0.508 ms`** / **`1.11–1.31 ms`** (**`765–900 FPS`**) | `1.62–1.85 ms` (`541+ FPS`) total |
+
+---
+
+### 7.3 Five-Scene (+ `slit`, `sun_room`) SpectraSim-RT / SpectraSim-GF Workload Profile (`vk_arch_profile`, RTX 3090 Solo `--device 2`)
+
+Measured by `vk_arch_profile --device 2 --n 8 --K 4 --width 1920 --height 1080 --spp 32 --bench-iters 5` (all 5 core scenes + 2 extended scenes `gates=PASS`, `0` NaN/Inf, `0` Khronos+SyncVal errors):
+
+| Stage / Metric | `enclosure` | `blog_spheres` | `workshop` | `three_rooms` | `two_lamps` | `slit` | `sun_room` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **(1) CPU `assemble()` (ms)** | `1,051.4` | `1,393.9` | `5,233.8` | `474.0` | `329.8` | `411.0` | `582.0` |
+| **(1) GPU `transport_build` (ms)** (`256` rays/entry) | **`0.794`** | **`1.083`** | **`3.115`** | **`0.433`** | **`0.314`** | **`0.415`** | **`0.513`** |
+| **(1) Speedup vs CPU `assemble()`** | **`1,325×`** | **`1,287×`** | **`1,680×`** | **`1,094×`** | **`1,049×`** | **`990×`** | **`1,135×`** |
+| **(1) Trace Throughput (Grays/s)** | `8.70` | `8.38` | `7.24` | `8.73` | `10.20` | — | — |
+| **(1) Energy `max\|sum_in H + sink - 1\|`** | `0.00e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` |
+| **(1) `solve_gpu(H_gpu)` `u rel_L2`** | `0.87%` | `1.19%` | `0.68%` | `1.20%` | `0.85%` | `1.17%` | `0.37%` |
+| **(2) `solve_gpu` fp16 `ci=4` (ms)** | `1.376` | `2.056` | `13.395` | `1.230` | `0.511` | `1.150` | `0.541` |
+| **(2) Effective Bandwidth (GB/s)** | `477.6` | `550.1` | `635.5` | `400.9` | `358.7` | — | — |
+| **(3) `cam_vis` / `spot_map` / `cell_mask` (ms)** | `0.111 / 0 / 0.012` | `0.170 / 0 / 0.014` | `0.173 / 0.078 / 0.164` | `0.124 / 0 / 0.010` | `0.085 / 0 / 0.010` | `— / 0 / 0.009` | `— / 0 / 0.003` |
+| **(4) Flight Read GPU (ms, `vk_arch_profile`)** | `0.980` | `3.240` | `6.878` | `0.702` | `1.024` | `0.772` | `0.768` |
+| **(4) Flight `segs/px` vs PT `32 spp` `segs/px`** | `3.92` vs `268.5` | `5.12` vs `272.7` | `7.56` vs `236.7` | `1.78` vs `299.8` | `4.00` vs `245.7` | `2.14` | `2.91` |
+| **(4) Vulkan-PT `ms/spp` (`Msegs/s`)** | `6.42` (`2712`) | `8.30` (`2131`) | `12.21` (`1256`) | `7.95` (`2444`) | `4.23` (`3766`) | `7.39` (`2560`) | `3.00` (`3510`) |
+| **Heterogeneous RT / SIMT-GF Time Split (%)** | `53.2 / 46.8` | `65.4 / 34.6` | `41.4 / 58.6` | `44.5 / 55.5` | `68.2 / 31.8` | `47.2 / 52.8` | `65.3 / 34.7` |
+
+**SpectraSim-RT / SpectraSim-GF Takeaway**: Across all 7 diverse scenes (closed boxes, glossy/glass spheres, multi-light architectural workshops, 3-room multi-portal indirect interiors, thin slits, and sunlit rooms), Pluma-VK splits GPU execution roughly **41%–68% RT-core ray queries** (`transport_build` coherent 7–10 Grays/s + Flight shadow/sharp rays) vs **32%–59% memory-streaming SIMT/GF compute + fixed-function rasterization** (`solve_gpu` 359–636 GB/s + `VkRenderPass` visibility/shadow maps). Unlike pure path tracing (99%+ incoherent RT), this balanced heterogeneous profile directly exposes RT/SIMT overlap, L2/VRAM bandwidth pressure, and warp-tail divergence opportunities for next-generation GPU architecture studies.
+
+---
+
+### 7.4 Verification & Validation Summary (All 9 Targets)
+
+- **Build**: `cmake --build cpp/out/build --target vk_probe vk_scene_check vk_solve_check vk_raster_check vk_material_check vk_read_scene vk_pathtrace vk_render_gaze vk_arch_profile -j16` — **0 warnings** (`-Wall -Wextra -Wpedantic`), all **23 GLSL 460 shaders** compiled with `glslc --target-env=vulkan1.3 -O` and validated with `spirv-val --target-env vulkan1.3`.
+- **Backend Layering**: `python3 tools/backend_includes.py` — **0 violations** (`368 files ... reaching frontend/, scene/, material/ or pathtracer/: 0`).
+- **Genuine Khronos + Sync Validation**: Confirmed active via `VK_LOADER_DEBUG=layer` (`libVkLayer_khronos_validation.so`) and deliberate WAW negative-control probe (`[SYNC-HAZARD-WRITE-AFTER-WRITE]`); **0 validation errors / 0 sync hazards / 0 leaks** across `vk_solve_check`, `vk_read_scene` (`enclosure`, `workshop`), `vk_render_gaze --validation` (`enclosure` 2 views, `workshop`), and `vk_arch_profile --validate --sync-validation` (`enclosure`, `workshop`).
+- **Remaining CPU Bottleneck for Future Phase 4**: Inside Option 2 `vk_render_gaze`, initial per-cell operator construction (`prepare_operators` / `measure`) and `World` bookkeeping remain on CPU (`4.7 s` on `enclosure`, `15.6 s` on `workshop` View 0; `5.3 s` View 1 with 100% asset reuse). Offloading cell-operator ray measurement onto GPU `Scene-TLAS` + keeping `TransportBuilderGpu` CSR directly device-resident for `SolverGpu` will close the final CPU-to-GPU gap.

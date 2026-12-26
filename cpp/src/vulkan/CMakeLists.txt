@@ -20,7 +20,7 @@ foreach(sh ${BOLT_VK_SHADER_SRCS})
     set(spv "${BOLT_VK_SHADER_OUT_DIR}/${sh_name}.spv")
     add_custom_command(
         OUTPUT "${spv}"
-        COMMAND "${BOLT_GLSLC}" --target-env=vulkan1.3 -I "${BOLT_VK_SHADER_SRC_DIR}" "${sh}" -o "${spv}"
+        COMMAND "${BOLT_GLSLC}" --target-env=vulkan1.3 -O -I "${BOLT_VK_SHADER_SRC_DIR}" "${sh}" -o "${spv}"
         COMMAND "${BOLT_SPIRV_VAL}" --target-env vulkan1.3 "${spv}"
         DEPENDS "${sh}" ${BOLT_VK_GLSL_HEADERS}
         COMMENT "Compiling & validating GLSL shader ${sh_name}"

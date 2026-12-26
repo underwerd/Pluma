@@ -52,10 +52,12 @@ namespace bolt::vk {
         int g = 2;             // g x g direction / direct samples
         int reps = 1;          // repetitions
         int max_sharp_bounces = 16;
-        // Deterministic Fresnel reflection/refraction split depth for smooth glass (default 2:
-        // primary entry + first exit/internal bounce split deterministically; deeper bounces use
-        // unbiased stochastic bolt_glass_branch to avoid exponential R^2/R^3 warp-tail tasks).
-        int glass_split_depth = 2;
+        // Throughput-gated Fresnel reflection/refraction split depth for smooth glass (default 4,
+        // gated on bolt_max3(throughput) > 0.25 in flight_common.glsl: splits all 4 interfaces of
+        // hollow glass along the primary transmitted beam with zero speckle noise while preventing
+        // weak ~4% reflection branches from spawning exponential R^2/R^3 sub-trees; non-split
+        // interactions fall back to unbiased stochastic bolt_glass_branch).
+        int glass_split_depth = 4;
         uint64_t stream = 11;
         bool use_complement = true;
         bool enable_spatial_calibration = false;

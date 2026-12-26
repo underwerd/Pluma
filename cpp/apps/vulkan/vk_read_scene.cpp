@@ -158,6 +158,7 @@ static int program_main(int argc, char** argv) {
     int k_bins = 0;
     int check_interval = 1;
     int bench_iters = 1;
+    int glass_split_depth = 4;
     bool run_cpu_ref = true;
     bool explicit_cpu_ref = false;
     bool bench_1080p = false;
@@ -186,6 +187,8 @@ static int program_main(int argc, char** argv) {
             check_interval = std::max(1, std::atoi(argv[++i]));
         } else if (a == "--bench-iters" && i + 1 < argc) {
             bench_iters = std::max(1, std::atoi(argv[++i]));
+        } else if (a == "--glass-split" && i + 1 < argc) {
+            glass_split_depth = std::clamp(std::atoi(argv[++i]), 0, 15);
         } else if (a == "--out" && i + 1 < argc) {
             out_dir = argv[++i];
         } else if (a == "--tag" && i + 1 < argc) {
@@ -217,7 +220,7 @@ static int program_main(int argc, char** argv) {
             std::printf("Usage: %s [--device N] [--g G] [--reps R] [--n N] [--K K] [--out DIR] [--tag TAG] "
                         "[--cpu-ref|--no-cpu-ref] [--1080p] [--no-complement] [--fp16] [--check-interval N] "
                         "[--no-wavefront] [--no-shadow-cull] [--no-spot-shadow] [--no-cell-mask] "
-                        "[--bench-iters N] SCENE WIDTH HEIGHT\n",
+                        "[--glass-split N] [--bench-iters N] SCENE WIDTH HEIGHT\n",
                         argv[0]);
             return 0;
         } else {
@@ -341,6 +344,7 @@ static int program_main(int argc, char** argv) {
     read_opts.g = g_samples;
     read_opts.reps = reps;
     read_opts.max_sharp_bounces = 16;
+    read_opts.glass_split_depth = glass_split_depth;
     read_opts.stream = rf.stream;
     read_opts.use_complement = use_complement;
     read_opts.use_wavefront = use_wavefront;
@@ -371,6 +375,9 @@ static int program_main(int argc, char** argv) {
         }
     };
 
+    // Persistent multi-frame solver (pipelines + working buffers created once before clock boost).
+    SolverGpu solver(ctx);
+
     if (bench_iters > 1 || bench_1080p) {
         boost_gpu_clocks(vis_buf, gpu_cam);
         if (spot_maps.spot_count > 0) {
@@ -378,8 +385,9 @@ static int program_main(int argc, char** argv) {
         }
     }
 
-    // Solve GPU (with optional median over bench_iters while GPU is already boosted).
-    GpuSolveResult gpu_sol = solve_gpu(ctx, cell_assets, transport_links, vec_S, vec_laid_in, solve_opts);
+    // Solve GPU (with optional median over bench_iters using persistent SolverGpu while GPU is boosted).
+    solve_opts.keep_gpu_buffers = false;
+    GpuSolveResult gpu_sol = solver.solve(cell_assets, transport_links, vec_S, vec_laid_in, solve_opts);
     double solve_med_ms = gpu_sol.total_gpu_ms;
     if (bench_iters > 1) {
         std::vector<double> stimes;
@@ -387,10 +395,10 @@ static int program_main(int argc, char** argv) {
         stimes.push_back(gpu_sol.total_gpu_ms);
         GpuSolveOptions bopts = solve_opts;
         bopts.download_vectors = false;
+        bopts.keep_gpu_buffers = false;
         for (int bi = 1; bi < bench_iters; ++bi) {
-            GpuSolveResult br = solve_gpu(ctx, cell_assets, transport_links, vec_S, vec_laid_in, bopts);
+            GpuSolveResult br = solver.solve(cell_assets, transport_links, vec_S, vec_laid_in, bopts);
             stimes.push_back(br.total_gpu_ms);
-            destroy_solve_buffers(ctx, br.buffers);
         }
         solve_med_ms = median_of(stimes);
     }
