@@ -533,6 +533,17 @@ namespace {
         auto residual = *std::max_element(off.begin(), off.end());
         std::printf("blackout_reused=%zu blackout_max=%.9g\n", remain, residual);
 
+        // Restore exactly the same radiance, without announcing a lighting
+        // change. Compare with an independent cold history on that frame.
+        d.run(input);
+        auto relit = output();
+        const auto relight_reused = check_reset();
+        HybridDenoiserOptions fresh;
+        fresh.reset_history = true;
+        d.run(input, fresh);
+        const bool restored = relit == output();
+        std::printf("relight_reused=%zu relight_exact=%d\n", relight_reused, restored);
+
         // Off-screen actor vectors force local reset even with unchanged depth.
         // Inject the original light after a four-step filter of the black signal.
         Image vectors(pixels*2, -float(std::max(cam.width, cam.height)));
@@ -560,7 +571,7 @@ namespace {
         d.run(input, config);
         bool exact = jumped == output();
         std::printf("actor_reused=0 compose_exact=1 camera_cut_reused=%zu camera_cut_exact=%d\n", reused, exact);
-        if (remain || reused || !exact || residual != 0.f)
+        if (remain || reused || !exact || residual != 0.f || relight_reused || !restored)
             throw std::runtime_error("history survived a hard transition");
     }
 
