@@ -1,0 +1,185 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// One straight line per invocation. No intersection is committed, so traversal never
+// shortens the segment. Refine against the actual clipped triangles, in cell-local
+// coordinates. Hardware t and barycentrics refer to the uncut parent in world space.
+layout(local_size_x = 64) in;
+layout(binding = 0) uniform accelerationStructureEXT scene;
+layout(std430, binding = 1) readonly buffer Offsets { uint tri_offset[]; };
+
+struct Ray {
+    vec3 o; float t_min;
+    vec3 d; float t_max;
+};
+struct Piece {
+    vec3 base; uint next;
+    vec3 e1; uint index;
+    vec3 e2; uint leaf;
+};
+struct Node {
+    vec3 lo; uint skip;
+    vec3 hi; uint leaf;
+};
+const uint NONE = 0xffffffffu;
+const uint CAPACITY = 8u;
+struct Hit {
+    float t;
+    uint piece;
+};
+struct Result {
+    uint count;
+    uint recovered;
+    Hit hits[CAPACITY];
+};
+layout(std430, binding = 2) readonly buffer Rays { Ray rays[]; };
+layout(std430, binding = 3) readonly buffer Heads { uint head[]; };
+layout(std430, binding = 4) readonly buffer Pieces { Piece pieces[]; };
+layout(std430, binding = 5) readonly buffer Nodes { Node nodes[]; };
+layout(std430, binding = 6) writeonly buffer Results { Result results[]; };
+layout(push_constant) uniform Params {
+    vec3 translation;
+    uint count;
+    uint first_tri;
+    uint num_tri;
+    uint num_nodes;
+} pc;
+
+// The host rounds 1/det to binary32 before multiplying. GLSL division can differ
+// in the last bit. With a 24-bit significand D the desired significand is the
+// closest integer to 2^47 / D. The estimate is within a few units, so the signed
+// remainder fits in the low word of the product. A halfway tie is impossible.
+bool replay = false;
+float reciprocal(float x) {
+    uint bits = floatBitsToUint(x);
+    uint exponent = (bits >> 23) & 255u;
+    if (exponent == 0 || exponent >= 253) {
+        replay = true;
+        return 0;
+    }
+    uint fraction = bits & 0x7fffffu;
+    uint d = 0x800000u | fraction;
+    uint y = uint(16777216.0 / uintBitsToFloat(0x3f800000u | fraction));
+    int remainder = int(0u - d * y);
+    int half_d = int(d >> 1);
+    while (remainder > half_d) {
+        ++y;
+        remainder -= int(d);
+    }
+    while (remainder < -half_d) {
+        --y;
+        remainder += int(d);
+    }
+    uint result = ((253u - exponent) << 23) + (y - 0x800000u);
+    return uintBitsToFloat((bits & 0x80000000u) | result);
+}
+
+// Keep formula_geometry's order of operations, without fused multiply-adds.
+vec3 edge(vec3 a, vec3 b) {
+    precise vec3 c = a.yzx * b.zxy - a.zxy * b.yzx;
+    return c;
+}
+float product(vec3 a, vec3 b) {
+    precise float v = (a.x * b.x + a.y * b.y) + a.z * b.z;
+    return v;
+}
+Hit sorted[CAPACITY];
+uint count = 0;
+void intersect(Ray r, Piece p) {
+    precise vec3 h = edge(r.d, p.e2);
+    precise float det = product(p.e1, h);
+    if (det == 0) return;
+    precise vec3 s = r.o - p.base;
+    precise float inv = reciprocal(det);
+    precise float u = product(s, h) * inv;
+    if (u < 0 || u > 1) return;
+    precise vec3 q = edge(s, p.e1);
+    precise float v = product(r.d, q) * inv;
+    precise float sum = u + v;
+    if (v < 0 || sum > 1) return;
+    precise float t = product(p.e2, q) * inv;
+    if (!(t > r.t_min && t < r.t_max)) return;
+    if (count == CAPACITY) {
+        replay = true;
+        return;
+    }
+    uint k = count++;
+    while (k != 0) {
+        Hit prev = sorted[k - 1];
+        if (prev.t < t || (prev.t == t && prev.piece < p.index)) break;
+        sorted[k--] = prev;
+    }
+    sorted[k] = Hit(t, p.index);
+}
+
+bool seen(uint piece) {
+    for (uint k = 0; k < count; ++k) {
+        if (sorted[k].piece == piece) return true;
+    }
+    return false;
+}
+
+bool overlaps(Node n, Ray r, vec3 inv) {
+    precise vec3 a = (n.lo - r.o) * inv;
+    precise vec3 b = (n.hi - r.o) * inv;
+    vec3 lo = min(a, b), hi = max(a, b);
+    // A ray lying in a slab plane has no limit on that axis.
+    bvec3 parallel = equal(r.d, vec3(0));
+    if (any(bvec3(parallel.x && (r.o.x < n.lo.x || r.o.x > n.hi.x),
+                  parallel.y && (r.o.y < n.lo.y || r.o.y > n.hi.y),
+                  parallel.z && (r.o.z < n.lo.z || r.o.z > n.hi.z)))) return false;
+    lo = mix(lo, vec3(0), parallel);
+    hi = mix(hi, vec3(r.t_max), parallel);
+    return max(max(lo.x, lo.y), max(lo.z, 0)) <= min(min(hi.x, hi.y), min(hi.z, r.t_max));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    Ray r = rays[i];
+    if (!(r.t_max > r.t_min)) {
+        results[i].count = 0;
+        results[i].recovered = 0;
+        return;
+    }
+
+    vec3 inv;
+    for (int k = 0; k < 3; ++k) inv[k] = r.d[k] == 0 ? 0 : reciprocal(r.d[k]);
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, scene, gl_RayFlagsNoOpaqueEXT, 0xff, r.o + pc.translation,
+                          r.t_min, r.d, min(r.t_max, 3.402823466e38));
+    while (rayQueryProceedEXT(query)) {
+        if (rayQueryGetIntersectionTypeEXT(query, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        uint cell = rayQueryGetIntersectionInstanceCustomIndexEXT(query, false);
+        uint global = tri_offset[cell] + rayQueryGetIntersectionPrimitiveIndexEXT(query, false);
+        // A parent can be clipped into several cells and several pieces per cell.
+        // Only the current cell's interior pieces have links, even across instances.
+        if (global < pc.first_tri || global - pc.first_tri >= pc.num_tri) continue;
+        for (uint j = head[global - pc.first_tri]; j != NONE; j = pieces[j].next) {
+            Piece p = pieces[j];
+            if (!seen(p.index) && overlaps(nodes[p.leaf], r, inv)) intersect(r, p);
+        }
+    }
+    uint native_count = count;
+
+    // A hardware miss cannot certify a closed edge or a rounded contact. Check
+    // unreported pieces in overlapping local slabs, using the same padded boxes
+    // as the CPU tree. Stackless escape links skip whole non-overlapping subtrees.
+    for (uint node = 0; node < pc.num_nodes && !replay;) {
+        Node b = nodes[node];
+        if (!overlaps(b, r, inv)) {
+            node = b.skip;
+            continue;
+        }
+        ++node;
+        for (uint j = b.leaf >> 3, end = j + (b.leaf & 7); j < end; ++j) {
+            Piece p = pieces[j];
+            if (!seen(p.index)) intersect(r, p);
+        }
+    }
+    // No truncated list is ever consumed. The caller replays exceptional rays on
+    // the original unbounded tree (including a reciprocal outside normal range).
+    results[i].count = replay ? CAPACITY + 1 : count;
+    results[i].recovered = count - native_count;
+    for (uint j = 0; j < count; ++j) results[i].hits[j] = sorted[j];
+}
