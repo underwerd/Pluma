@@ -939,6 +939,220 @@ namespace {
         overlap("flight", solve, read, o.trials);
     }
 
+    // Mirror the private packing ABI and stackless escape layout in
+    // operator_build_gpu.cpp. Check the ordered layers against TriangleTree.
+    namespace tau {
+        constexpr uint32_t NONE = UINT32_MAX, CAPACITY = 8;
+        struct GpuLayers {
+            uint32_t count, recovered;
+            struct Hit {
+                Real t;
+                uint32_t piece;
+            } hits[CAPACITY];
+        };
+        struct LocalPiece {
+            Vec3 base;
+            uint32_t next;
+            Vec3 e1;
+            uint32_t index;
+            Vec3 e2;
+            uint32_t leaf;
+        };
+        struct Node {
+            Vec3 lo;
+            uint32_t skip;
+            Vec3 hi;
+            uint32_t leaf;
+        };
+        struct Push {
+            Vec3 translation;
+            uint32_t count, first_tri, num_tri, num_nodes;
+        };
+        static_assert(sizeof(Ray) == 32 && sizeof(LocalPiece) == 48 && sizeof(Node) == 32);
+        static_assert(sizeof(GpuLayers) == 72 && sizeof(Push) == 28);
+
+        // The BLAS contains uncut parents assigned by centroid. A parent's links are only the
+        // interior pieces in this batch, including those owned across an instance boundary.
+        struct Cell {
+            uint32_t first = NONE;
+            std::vector<uint32_t> heads;
+            std::vector<LocalPiece> local;
+            std::vector<Node> nodes;
+
+            Cell(const std::vector<Piece>& pieces, const std::vector<uint32_t>& global) {
+                std::vector<int> members;
+                std::vector<Box3> boxes(pieces.size(), empty_box());
+                uint32_t last = 0;
+                for (std::size_t j = 0; j < pieces.size(); ++j) {
+                    const Piece& p = pieces[j];
+                    if (p.face >= 0) {
+                        continue;
+                    }
+                    const auto g = global.at(p.triangle);
+                    first = std::min(first, g);
+                    last = std::max(last, g);
+                    for (Vec3 v : p.p) {
+                        widen(&boxes[j], v);
+                    }
+                    members.push_back(static_cast<int>(j));
+                }
+                if (members.empty()) {
+                    return;
+                }
+                heads.assign(last - first + 1, NONE);
+
+                // Flatten the local padded slabs in preorder with escape links. These are a guard
+                // against hardware misses, particularly for patch rays originating on the mesh.
+                // Use the same split and leaf size as formula_geometry's TriangleTree.
+                std::vector<uint32_t> leaf(pieces.size());
+                const auto build = [&](auto&& self, int begin, int end) -> void {
+                    const uint32_t id = static_cast<uint32_t>(nodes.size());
+                    Box3 bounds = boxes[members[begin]];
+                    for (int k = begin + 1; k < end; ++k) {
+                        const Box3& b = boxes[members[k]];
+                        widen(&bounds, b.lo);
+                        widen(&bounds, b.hi);
+                    }
+                    const Vec3 extent = bounds.hi - bounds.lo;
+                    const int axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2;
+                    bounds = padded(bounds, numerics().piece_tree_pad * extent[axis]);
+                    nodes.push_back({bounds.lo, 0, bounds.hi, 0});
+                    if (end - begin <= 4) {
+                        for (int k = begin; k < end; ++k) {
+                            leaf[members[k]] = id;
+                        }
+                        nodes[id].leaf = (static_cast<uint32_t>(begin) << 3) | static_cast<uint32_t>(end - begin);
+                    } else {
+                        const int mid = begin + (end - begin) / 2;
+                        const auto centre = [&](int j) { return boxes[j].lo[axis] + boxes[j].hi[axis]; };
+                        std::nth_element(members.begin() + begin, members.begin() + mid, members.begin() + end,
+                                         [&](int a, int b) { return centre(a) < centre(b); });
+                        self(self, begin, mid);
+                        self(self, mid, end);
+                    }
+                    nodes[id].skip = static_cast<uint32_t>(nodes.size());
+                };
+                build(build, 0, static_cast<int>(members.size()));
+                local.reserve(members.size());
+                for (int j : members) {
+                    const auto& p = pieces[j].p;
+                    uint32_t& head = heads[global[pieces[j].triangle] - first];
+                    local.push_back({p[0], head, p[1] - p[0], static_cast<uint32_t>(j), p[2] - p[0], leaf[j]});
+                    head = static_cast<uint32_t>(local.size() - 1);
+                }
+            }
+        };
+        using Results = std::vector<GpuLayers>;
+        void verify(const TauCapture::Batch& b, const Results& out, size_t& overflow, size_t& recovered, size_t& hits) {
+            std::vector<std::array<Vec3, 3>> triangles;
+            std::vector<int> planes, ids;
+            for (auto& p : b.pieces) {
+                if (p.face < 0)
+                    ids.push_back(int(planes.size()));
+                triangles.push_back(p.p);
+                planes.push_back(p.plane);
+            }
+            bolt::detail::TriangleTree tree(triangles, planes, std::move(ids));
+            bolt::detail::TriangleTree::Layers expected;
+            for (size_t i = 0; i < b.rays.size(); ++i) {
+                auto& r = b.rays[i];
+                tree.all_hits(r.origin, r.direction, r.t_max, &expected);
+                if (r.t_min > 0)
+                    std::erase_if(expected, [&](auto h) { return h.first <= r.t_min; });
+                hits += expected.size();
+                if (out[i].count > CAPACITY) {
+                    ++overflow;
+                    continue;
+                }
+                recovered += out[i].recovered;
+                require(out[i].count == expected.size(), "closed-edge layer count disagrees with CPU");
+                for (size_t k = 0; k < expected.size(); ++k) {
+                    auto h = out[i].hits[k];
+                    require(h.t == expected[k].first && int(h.piece) == expected[k].second && std::isfinite(h.t),
+                            "closed-edge ordered hit disagrees with CPU");
+                }
+            }
+        }
+
+        std::vector<VkDescriptorType> layout() {
+            std::vector<VkDescriptorType> types(8, ssbo);
+            types[0] = accel;
+            return types;
+        }
+        // The same production module runs with and without recovery. Each mode
+        // reuses resident rays, clipped pieces, tree, result stride and dispatch size.
+        void study(AuditFrame& f, const Options& opt) {
+            const auto& ctx = f.ctx;
+            const auto& g = f.gpu;
+            Resources pipes(ctx);
+            auto& a = pipes.pipeline("bench_rt_multihit.comp", sizeof(Push), layout(), 0);
+            auto& b = pipes.pipeline("bench_rt_multihit.comp", sizeof(Push), layout(), 1);
+            auto& cd = pipes.pipeline("cell_tau_build.comp", sizeof(Push), layout());
+            std::vector<uint32_t> global(g.host_tri_meta.size(), NONE);
+            for (size_t i = 0; i < global.size(); ++i)
+                global.at(g.host_tri_meta[i].orig_tri_idx) = uint32_t(i);
+            size_t rays = 0, overflow = 0, recovered = 0, hits = 0;
+            std::array<size_t, 6> stored{};
+            std::array<double, 6> total{};
+            // Six matched trials per batch: Scene A/B/C/D and Region A/B.
+            for (auto& batch : f.tau->batches) {
+                Cell cell(batch.pieces, global);
+                require(!cell.local.empty(), "empty formula cell submitted");
+                Resources inputs(ctx);
+                auto& ray = inputs.upload(batch.rays);
+                auto& heads = inputs.upload(cell.heads);
+                auto& pieces = inputs.upload(cell.local);
+                auto& nodes = inputs.upload(cell.nodes);
+                auto& out = inputs.allocate(sizeof(GpuLayers) * batch.rays.size());
+                auto& dummy = inputs.allocate(16);
+                uint32_t n = uint32_t(batch.rays.size());
+                require(groups(n) <= 65535, "tau batch too large");
+                rays += n;
+                Push pc{batch.origin, n, cell.first, uint32_t(cell.heads.size()), 0};
+                uint32_t repeats = std::clamp(262144u / n, 1u, 64u);
+                for (int mode = 0; mode < 6; ++mode) {
+                    bool region = mode >= 4;
+                    auto& p = mode % 4 == 0 ? a : mode % 4 == 1 ? b : cd;
+                    inputs.tlas(p, region ? g.region_tlas : g.scene_tlas);
+                    inputs.buffer(p, 1, region ? g.cell_region_tri_offset : g.cell_tri_offset);
+                    inputs.buffer(p, 2, ray);
+                    inputs.buffer(p, 3, heads);
+                    inputs.buffer(p, 4, pieces);
+                    inputs.buffer(p, 5, nodes);
+                    inputs.buffer(p, 6, out);
+                    inputs.buffer(p, 7, dummy);
+                    pc.num_nodes = mode == 3 ? uint32_t(cell.nodes.size()) : 0;
+                    auto run = [&](VkCommandBuffer cmd) {
+                        bind_compute(cmd, p, pc);
+                        for (uint32_t i = 0; i < repeats; ++i) {
+                            vkCmdDispatch(cmd, groups(n), 1, 1);
+                            barrier(cmd);
+                        }
+                    };
+                    auto until = Clock::now() + std::chrono::milliseconds(total[mode] == 0 ? 150 : 0);
+                    do {
+                        inputs.time_gpu(run);
+                    } while (Clock::now() < until);
+                    std::vector<double> times;
+                    for (int j = 0; j < opt.trials; ++j)
+                        times.push_back(inputs.time_gpu(run) / repeats);
+                    total[mode] += quantile(times);
+                    auto records = download<GpuLayers>(ctx, out, n);
+                    for (const auto& r : records)
+                        stored[mode] += r.count;
+                    if (mode == 3)
+                        verify(batch, records, overflow, recovered, hits);
+                }
+            }
+            std::printf("TAU rays=%zu cpuHits=%zu recovered=%zu replay=%zu\n", rays, hits, recovered, overflow);
+            if (rays)
+                for (int mode = 0; mode < 6; mode++)
+                    std::printf("HIT %s %c %.7f %.6f %.4f %zu\n", mode < 4 ? "scene" : "region", 'A' + mode % 4,
+                                total[mode], rays / (1e6 * total[mode]), total[mode] / total[mode < 4 ? 0 : 4],
+                                stored[mode]);
+        }
+    }  // namespace tau
+
     void run(AuditFrame& f, const Options& o) {
         FlightReaderGpu reader(f.ctx);
         auto ref = reader.read(f.gpu, f.camera, f.vis, f.field, f.read);
@@ -949,6 +1163,7 @@ namespace {
                     (unsigned long long)ref.alpha_pixels, (unsigned long long)ref.metal_pixels,
                     (unsigned long long)ref.sharp_pixels, (unsigned long long)ref.sharp_fallback_pixels, o.trials);
         FlightProbe(f, o).audit(ref);
+        tau::study(f, o);
         async_study(f, o, ref);
     }
 }  // namespace
