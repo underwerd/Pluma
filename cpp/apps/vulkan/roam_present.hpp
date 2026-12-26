@@ -93,8 +93,18 @@ namespace bolt::vk::roam {
             ctx_.destroy_buffer(staging_);
             device_ = ctx_.create_buffer(
                 bytes, storage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, local);
-            staging_ = ctx_.create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            // Readback needs CPU reads, unlike the usual write-combined upload
+            // heap. Prefer cached coherent memory when the device advertises it.
+            constexpr VkMemoryPropertyFlags host =
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            constexpr auto cached = host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            VkPhysicalDeviceMemoryProperties props{};
+            vkGetPhysicalDeviceMemoryProperties(ctx_.physical_device(), &props);
+            auto flags = host;
+            for (uint32_t i = 0; i < props.memoryTypeCount; ++i)
+                if ((props.memoryTypes[i].propertyFlags & cached) == cached)
+                    flags = cached;
+            staging_ = ctx_.create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, flags);
         }
 
         static void barrier(VkCommandBuffer cmd, VkPipelineStageFlags from, VkPipelineStageFlags to,

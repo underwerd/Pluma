@@ -3,6 +3,7 @@
 // Scene assembly is amortized across sessions with vk_snapshot_replay.
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "bolt/scene/scenes.hpp"
@@ -237,7 +239,7 @@ namespace bolt::vk::roam {
         Engine(const VkContext& ctx, const fs::path& dir)
             : ctx_(ctx), dir_(dir), presenter_(ctx), raster_(ctx), reader_(ctx), denoiser_(ctx) {}
 
-        void frame(const Request& r, FILE* output) {
+        void frame(const Request& r, FILE* output, int rgb_fd) {
             const auto start = Clock::now();
             const bool changed = !world_ || world_->name != r.scene;
             if (changed) {
@@ -342,8 +344,20 @@ namespace bolt::vk::roam {
             const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             const auto header = t.json(++frame_, presenter_.invalid(), ms);
             const size_t bytes = 3ull * r.width * r.height;
+            // Optional single-slot shared frame. The following header publishes
+            // the contents. The parent copies them before requesting a new frame.
+            if (rgb_fd >= 0) {
+                for (size_t done = 0; done < bytes;) {
+                    const auto n = pwrite(rgb_fd, presenter_.pixels() + done, bytes - done, done);
+                    if (n < 0 && errno == EINTR)
+                        continue;
+                    if (n <= 0)
+                        throw std::runtime_error("shared frame write failed");
+                    done += static_cast<size_t>(n);
+                }
+            }
             if (std::fwrite(header.data(), 1, header.size(), output) != header.size() ||
-                std::fwrite(presenter_.pixels(), 1, bytes, output) != bytes || std::fflush(output))
+                (rgb_fd < 0 && std::fwrite(presenter_.pixels(), 1, bytes, output) != bytes) || std::fflush(output))
                 throw std::runtime_error("frame stream closed");
         }
 
@@ -369,6 +383,7 @@ int main(int argc, char** argv) try {
     using namespace bolt::vk::roam;
     ContextConfig config;
     config.device_index = 0;
+    int rgb_fd = -1;
     std::filesystem::path dir = std::filesystem::path(BOLT_OUT_DIR) / "roam-cache";
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -376,10 +391,15 @@ int main(int argc, char** argv) try {
             config.device_index = std::stoi(argv[++i]);
         else if (arg == "--validation")
             config.enable_validation = true;
-        else if (arg == "--cache-dir" && i + 1 < argc)
+        else if (arg == "--rgb-fd" && i + 1 < argc) {
+            rgb_fd = std::stoi(argv[++i]);
+            struct stat st {};
+            if (rgb_fd < 3 || fstat(rgb_fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 1920 * 1080 * 3)
+                throw std::invalid_argument("expected a shared 1080p RGB frame descriptor");
+        } else if (arg == "--cache-dir" && i + 1 < argc)
             dir = argv[++i];
         else if (arg == "--help") {
-            std::puts("vk_hybrid_roam [--device N] [--validation] [--cache-dir DIR]\n"
+            std::puts("vk_hybrid_roam [--device N] [--validation] [--cache-dir DIR] [--rgb-fd FD]\n"
                       "Run tools/vk_web_roam/server.py for the browser UI and automatic snapshot setup.");
             return 0;
         } else
@@ -401,7 +421,7 @@ int main(int argc, char** argv) try {
     Engine engine(ctx, dir);
     std::string line;
     while (std::getline(std::cin, line))
-        engine.frame(parse(line), output.get());
+        engine.frame(parse(line), output.get(), rgb_fd);
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "vk_hybrid_roam: " << e.what() << "\n";
