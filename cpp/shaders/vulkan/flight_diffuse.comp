@@ -12,7 +12,9 @@
 //   Q2 (mirror/smooth glass): [2P, 3P), counters[4], where P = W*H.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#define BOLT_FLIGHT_PRIMARY_DIRECT
 #include "flight_common.glsl"
+layout(std430, set = 0, binding = 32) readonly buffer PrimaryDirect { float primary_rgb[]; };
 
 void main() {
     uint px = gl_GlobalInvocationID.x;
@@ -68,6 +70,10 @@ void main() {
                     BoltShadingNormals sn = tri_shading_normals(tm0, mat0, facing, b, uv, wo);
                     vec3 L_hit = mat0.emitted_roughness.xyz;
                     L_hit += eval_direct_lighting(vis.x, vis.y, tm0, mat0, base_rgb, uv, pos, facing, sn, wo, ev, total_samples);
+                    if ((pc.flags & 16u) != 0u) {
+                        uint k = 3u * pixel_idx;
+                        L_hit += vec3(primary_rgb[k], primary_rgb[k + 1], primary_rgb[k + 2]);
+                    }
                     vec3 E_comp = lookup_complement_irradiance(vis.x, vis.y, pos, facing);
                     vec3 dh_alb = surface_dh_albedo(mat0, base_rgb, uv, sn, wo);
                     L_hit += (dh_alb * BOLT_INV_PI) * E_comp;

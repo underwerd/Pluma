@@ -56,7 +56,7 @@ layout(push_constant) uniform FlightPushConstants {
     uint g;
     uint reps;
     uint max_sharp_bounces;
-    uint flags;  // bits 0..3: C, calibration, spot, mask. 8..11: glass depth. 16..31: place draws.
+    uint flags;  // bits 0..3: C, calibration, spot, mask. 4: primary external DI. 8..11: glass depth. 16..31: place draws.
     uint stream_lo;
     uint stream_hi;
     uint spot_shadow_count;
@@ -432,8 +432,15 @@ vec3 eval_direct_lighting(uint cell_id, uint tri_id, GpuTriangleMeta tm, GpuMate
     vec3 ray_orig = pos + n_eps * facing;
     vec3 n_eval = sn.diffuse;
 
+    // Only the primary diffuse queue can substitute a matching screen-space
+    // estimate. Secondary, alpha and sharp hits must use their own positions.
+#ifdef BOLT_FLIGHT_PRIMARY_DIRECT
+    bool local_lamps = (pc.flags & 16u) == 0u;
+#else
+    const bool local_lamps = true;
+#endif
     // 1. Analytical Point Lamps (deterministic, 1 shadow ray per lamp).
-    for (uint i = 0u; i < info.counts1.x; ++i) {
+    for (uint i = 0u; local_lamps && i < info.counts1.x; ++i) {
         BoltLampDraw ld = bolt_eval_point_lamp(point_lamps[i], pos);
         float cos_i = dot(n_eval, ld.direction);
         if (cos_i > 0.0 && bolt_max3(ld.value) > 0.0 && dot(facing, ld.direction) > 0.0) {
@@ -446,7 +453,7 @@ vec3 eval_direct_lighting(uint cell_id, uint tri_id, GpuTriangleMeta tm, GpuMate
     }
 
     // 2. Analytical Spot Lamps (conservative dual-pass hardware shadow map + exact rayQuery fallback).
-    for (uint i = 0u; i < info.counts1.y; ++i) {
+    for (uint i = 0u; local_lamps && i < info.counts1.y; ++i) {
         BoltLampDraw ld = bolt_eval_spot_lamp(spot_lamps[i], pos);
         float cos_i = dot(n_eval, ld.direction);
         if (cos_i > 0.0 && bolt_max3(ld.value) > 0.0 && dot(facing, ld.direction) > 0.0) {
@@ -493,7 +500,7 @@ vec3 eval_direct_lighting(uint cell_id, uint tri_id, GpuTriangleMeta tm, GpuMate
 
     // 4. Area Lights (Arvo solid-angle sampling).
     uint n_area = info.counts0.w;
-    if (n_area > 0u) {
+    if (local_lamps && n_area > 0u) {
         bool explicit_all = (n_area <= 32u);
         uint per_light = explicit_all
                              ? ((n_area <= 4u) ? max(1u, n_nee_samples / n_area) : max(1u, n_nee_samples / 4u))

@@ -71,6 +71,10 @@ namespace bolt::vk {
         bool download_rgb = true;  // false: keep HDR output on GPU (zero PCIe stall for warmup/interop)
         const GpuUnfoundCaustics* unfound_caustics = nullptr;
         bool use_unfound_caustics = true;
+        // Optional, wavefront only. Direct RGB for point, spot and triangle
+        // emitters on primary broad hits, e.g. HybridRestirDiGpu::direct_rgb().
+        // Sun, sky, indirect and secondary paths remain in Flight.
+        const GpuBuffer* primary_direct = nullptr;
     };
 
     struct GpuReadResult {

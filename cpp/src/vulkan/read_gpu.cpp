@@ -246,7 +246,7 @@ namespace bolt::vk {
 
         std::vector<VkDescriptorSetLayoutBinding> make_flight_bindings() {
             std::vector<VkDescriptorSetLayoutBinding> bindings;
-            bindings.reserve(32);
+            bindings.reserve(33);
             auto add = [&](uint32_t idx, VkDescriptorType type) {
                 VkDescriptorSetLayoutBinding b{};
                 b.binding = idx;
@@ -263,7 +263,7 @@ namespace bolt::vk {
             add(25, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
             add(26, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
             add(27, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            for (uint32_t b = 28; b <= 31; ++b) {
+            for (uint32_t b = 28; b <= 32; ++b) {
                 add(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
             }
             return bindings;
@@ -1073,6 +1073,9 @@ namespace bolt::vk {
         const uint32_t W = vis_buf.width;
         const uint32_t H = vis_buf.height;
         const VkDeviceSize rgb_bytes = static_cast<VkDeviceSize>(W) * H * 3u * sizeof(float);
+        if (options.primary_direct && (!options.use_wavefront || !*options.primary_direct ||
+                                       options.primary_direct->size < rgb_bytes))
+            throw std::invalid_argument("Flight: primary lighting needs wavefront mode and full RGB triples");
         ensure_buffers(W, H);
 
         const auto* caustics = options.use_unfound_caustics ? options.unfound_caustics : nullptr;
@@ -1119,7 +1122,7 @@ namespace bolt::vk {
             };
 
             std::array<VkDescriptorBufferInfo, 23> buf_infos{};
-            std::array<VkWriteDescriptorSet, 32> writes{};
+            std::array<VkWriteDescriptorSet, 33> writes{};
 
             writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[0].pNext = &as_info;
@@ -1211,6 +1214,10 @@ namespace bolt::vk {
                 write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 write.pBufferInfo = &turned_buffers[i];
             }
+            const VkDescriptorBufferInfo primary{
+                options.primary_direct ? options.primary_direct->handle : dummy_ssbo_.handle, 0, VK_WHOLE_SIZE};
+            writes[32] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst_set, 32, 0, 1,
+                          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &primary, nullptr};
             vkUpdateDescriptorSets(ctx_->device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
         };
 
@@ -1231,7 +1238,7 @@ namespace bolt::vk {
         const uint32_t split_depth = static_cast<uint32_t>(std::clamp(options.glass_split_depth, 0, 15));
         pc.flags = (options.use_complement ? 1u : 0u) | (calibrated ? 2u : 0u) |
                    (enable_spot_cull ? 4u : 0u) | (enable_cell_mask ? 8u : 0u) | (split_depth << 8u) |
-                   (turned ? caustics->place_draws << 16u : 0u);
+                   (options.primary_direct ? 16u : 0u) | (turned ? caustics->place_draws << 16u : 0u);
         pc.stream_lo = static_cast<uint32_t>(options.stream & 0xFFFFFFFFull);
         pc.stream_hi = static_cast<uint32_t>((options.stream >> 32) & 0xFFFFFFFFull);
         pc.spot_shadow_count = enable_spot_cull ? options.spot_shadow_maps->spot_count : 0u;
