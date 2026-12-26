@@ -40,6 +40,8 @@ namespace bolt::vk {
         int device_index = -1;
         bool enable_validation = false;
         bool request_optional_extensions = true;
+        bool request_async_compute = false;
+        bool request_shader_clock = false;
     };
 
     struct GpuBuffer {
@@ -124,6 +126,11 @@ namespace bolt::vk {
         VkDevice device() const { return device_; }
         VkQueue queue() const { return queue_; }
         uint32_t queue_family() const { return queue_family_; }
+        // Optional independent queue. Callers own its command pool and resource transfers.
+        VkQueue async_queue() const { return async_queue_; }
+        uint32_t async_queue_family() const { return async_queue_family_; }
+        // Device-scope clock (clockRealtimeEXT). Subgroup-only clocks do not qualify.
+        bool has_shader_clock() const { return shader_clock_; }
         VkCommandPool command_pool() const { return command_pool_; }
         const DeviceFeatures& features() const { return features_; }
 
@@ -184,6 +191,9 @@ namespace bolt::vk {
         VkDevice device_ = VK_NULL_HANDLE;
         VkQueue queue_ = VK_NULL_HANDLE;
         uint32_t queue_family_ = 0;
+        VkQueue async_queue_ = VK_NULL_HANDLE;
+        uint32_t async_queue_family_ = VK_QUEUE_FAMILY_IGNORED;
+        bool shader_clock_ = false;
         VkCommandPool command_pool_ = VK_NULL_HANDLE;
         DeviceFeatures features_{};
     };

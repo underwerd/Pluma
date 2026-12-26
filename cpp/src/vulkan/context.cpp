@@ -276,6 +276,11 @@ namespace bolt::vk {
         feat13.pNext = &as_feat;
         as_feat.pNext = &rq_feat;
         void** tail = &rq_feat.pNext;
+        VkPhysicalDeviceShaderClockFeaturesKHR clock_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR};
+        if (config.request_shader_clock && has_ext(avail_exts, VK_KHR_SHADER_CLOCK_EXTENSION_NAME)) {
+            *tail = &clock_feat;
+            tail = &clock_feat.pNext;
+        }
         if (features_.shader_atomic_float) {
             *tail = &atomic_float_feat;
             tail = &atomic_float_feat.pNext;
@@ -334,6 +339,14 @@ namespace bolt::vk {
         en13.pNext = &en_as;
         en_as.pNext = &en_rq;
         void** en_tail = &en_rq.pNext;
+        if (clock_feat.shaderDeviceClock) {
+            enabled_exts.push_back(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
+            shader_clock_ = true;
+            clock_feat.shaderSubgroupClock = VK_FALSE;
+            clock_feat.pNext = nullptr;
+            *en_tail = &clock_feat;
+            en_tail = &clock_feat.pNext;
+        }
         if (features_.shader_atomic_float) {
             *en_tail = &en_af;
             en_tail = &en_af.pNext;
@@ -343,21 +356,42 @@ namespace bolt::vk {
             en_tail = &en_cm.pNext;
         }
 
-        const float q_prio = 1.0f;
-        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-        qci.queueFamilyIndex = queue_family_;
-        qci.queueCount = 1;
-        qci.pQueuePriorities = &q_prio;
+        const float priorities[] = {1.0f, 1.0f};
+        VkDeviceQueueCreateInfo queues[2]{};
+        queues[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        queues[0].queueFamilyIndex = queue_family_;
+        queues[0].queueCount = 1;
+        queues[0].pQueuePriorities = priorities;
+        uint32_t family_count = 1;
+        if (config.request_async_compute) {
+            for (uint32_t i = 0; i < qf_count; ++i) {
+                const auto flags = qfs[i].queueFlags;
+                if ((flags & VK_QUEUE_COMPUTE_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT)) {
+                    async_queue_family_ = i;
+                    queues[1] = queues[0];
+                    queues[1].queueFamilyIndex = i;
+                    family_count = 2;
+                    break;
+                }
+            }
+            if (family_count == 1 && qfs[queue_family_].queueCount >= 2) {
+                async_queue_family_ = queue_family_;
+                queues[0].queueCount = 2;
+            }
+        }
 
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         dci.pNext = &enable_feats;
-        dci.queueCreateInfoCount = 1;
-        dci.pQueueCreateInfos = &qci;
+        dci.queueCreateInfoCount = family_count;
+        dci.pQueueCreateInfos = queues;
         dci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
         dci.ppEnabledExtensionNames = enabled_exts.data();
         BOLT_VK_CHECK(vkCreateDevice(physical_device_, &dci, nullptr, &device_));
 
         vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+        if (async_queue_family_ != VK_QUEUE_FAMILY_IGNORED) {
+            vkGetDeviceQueue(device_, async_queue_family_, async_queue_family_ == queue_family_ ? 1 : 0, &async_queue_);
+        }
 
         // Load KHR device function pointers.
         pfn_get_buffer_device_address =
