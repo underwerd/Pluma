@@ -1,0 +1,99 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef DEVICE_CLOCK
+#extension GL_EXT_shader_realtime_clock : require
+#endif
+
+// The default build wraps production Q2. The benchmark also builds count-only variants
+// with one visit() at the real Q2 inner loop, each Q1 VNDF trace or a diffuse primary.
+// Keep the atomics OUT of the workgroup clock experiment.
+layout(std430, binding = 32) buffer Measurements { uint data[]; };
+const uint STRIDE = 64u; // words per subgroup
+uint segments = 0u;
+
+uint base() {
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    return STRIDE * (group * gl_NumSubgroups + gl_SubgroupID);
+}
+
+void visit(uint depth) {
+    ++segments;
+    // Log dynamic ballots before reconvergence. A task may start at nonzero
+    // depth, so lanes at the same instruction need not have the same depth.
+    uvec4 live = subgroupBallot(true);
+    if (gl_SubgroupInvocationID == subgroupBallotFindLSB(live)) {
+        atomicAdd(data[base() + 21u], 1u);
+        atomicAdd(data[base() + 22u], subgroupBallotBitCount(live));
+    }
+    uint last = subgroupMax(depth);
+    for (uint d = subgroupMin(depth); d <= last; ++d) {
+        uvec4 hits = subgroupBallot(depth == d);
+        uint n = subgroupBallotBitCount(hits);
+        if (n > 0u && gl_SubgroupInvocationID == subgroupBallotFindLSB(hits)) {
+            atomicAdd(data[base() + 23u + d], 1u);
+            atomicAdd(data[base() + 40u + d], n);
+        }
+    }
+}
+
+#if defined(METAL) || defined(DIFFUSE)
+#include "queue_entry.glsl"
+#else
+layout(local_size_x = 64) in;
+#define BOLT_FLIGHT_WAVEFRONT
+#ifdef PROFILE
+#include "diagnostic_flight.glsl"
+#else
+#include "flight_common.glsl"
+#endif
+void queue_entry() {
+    uint qid = gl_GlobalInvocationID.x;
+    if (qid >= counters[4]) return;
+#if !defined(PROFILE) && !defined(DEVICE_CLOCK)
+    visit(0u);
+#endif
+    uint pixel = queue_pixels[2u * pc.cam.dims.x * pc.cam.dims.y + qid];
+    shade_full_pixel(pixel, pixel % pc.cam.dims.x, pixel / pc.cam.dims.x);
+}
+#endif
+
+void main() {
+#ifdef DEVICE_CLOCK
+    uint64_t start = clockRealtimeEXT();
+    barrier();
+#endif
+    queue_entry();
+#ifdef DEVICE_CLOCK
+    barrier();
+    uint64_t finish = clockRealtimeEXT();
+    if (gl_LocalInvocationIndex == 0u) {
+        uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 4u;
+        data[i] = uint(start);
+        data[i+1] = uint(start >> 32);
+        data[i+2] = uint(finish);
+        data[i+3] = uint(finish >> 32);
+    }
+#else
+    // Serial visit index counts all siblings. Include zeroes for padded lanes.
+    uint sum = subgroupAdd(segments);
+    uint longest = subgroupMax(segments);
+    bool lead = subgroupElect();
+    if (lead) {
+        data[base() + 17u] = sum;
+        data[base() + 18u] = longest;
+        data[base() + 19u] = floatBitsToUint(float(sum) / 32.0);
+        data[base() + 20u] = floatBitsToUint(sum == 0u ? 0.0 : float(32u * longest) / float(sum));
+    }
+    for (uint s = 0u; s <= 16u; ++s) {
+        uvec4 mask = subgroupBallot(segments > s);
+        if (lead) data[base() + s] = subgroupBallotBitCount(mask);
+    }
+    // Preserve the full distribution beyond the first 17 serial steps.
+    data[gl_NumWorkGroups.x * gl_NumWorkGroups.y * gl_NumSubgroups * STRIDE
+         + (base() / STRIDE) * 32u + gl_SubgroupInvocationID] = segments;
+#endif
+}
