@@ -1,6 +1,7 @@
 // Inspect the exact uploaded sparse operator streams and time the production GPU solver.
 #include <algorithm>
 #include <array>
+#include <utility>
 #include <bit>
 #include <chrono>
 #include <functional>
@@ -947,6 +948,212 @@ namespace {
     }
 
 
+    enum class Control { Native, Sequential, Packed, Decoded, Full, Resident };
+
+    Push routing(const Matrix& m) {
+        Push p{};
+        p.b1 = m.buckets.b1_count;
+        p.b8 = m.buckets.b8_count;
+        p.b32 = m.buckets.b32_count;
+        p.w1 = (p.b1 + 31) / 32;
+        p.w8 = p.w1 + (p.b8 + 3) / 4;
+        p.warps = p.w8 + p.b32;
+        p.scalar = m.id == 'H';
+        return p;
+    }
+
+    // Replace only the column stream. Step through compact active lanes, even at row tails.
+    GpuBuffer sequential(Arena& arena, const Matrix& m, U n) {
+        std::vector<U> cols(m.nnz(), UINT32_MAX);
+        U sector = 0;
+        const auto p = routing(m);
+        U first = 0;
+        for (auto [lanes, count] : {std::pair{1u, p.b1}, {8u, p.b8}, {32u, p.b32}}) {
+            const U end = first + count;
+            for (; first < end; first = std::min(first + 32 / lanes, end)) {
+                for (U step = 0;; step += lanes) {
+                    U rank = 0;
+                    for (U i = first; i < std::min(end, first + 32 / lanes); ++i) {
+                        const auto r = m.rows[i];
+                        for (U j = r.begin + step; j < std::min(r.end, r.begin + step + lanes); ++j)
+                            cols[j] = (32 * sector + rank++) % n;
+                    }
+                    if (!rank)
+                        break;
+                    sector = (sector + 1) % std::max(n / 32, 1u);
+                }
+            }
+        }
+        require(std::find(cols.begin(), cols.end(), UINT32_MAX) == cols.end(), "incomplete coalesced gather");
+        return arena.upload(cols);
+    }
+
+    // Separate word arrays pack two local indices per word and four synthetic weight
+    // codes per word. In wide rows some code bits select a page. The independent
+    // RGB8 control keeps all weight bits and pays for an extra index byte.
+    Count pack_stream(Arena& arena, const Matrix& m, Layout& buffers, bool decoded) {
+        const bool h = m.id == 'H';
+        auto rows = m.rows;
+        const U per_word = decoded ? (h ? 2 : 1) : 4;
+        std::vector<U> col((m.nnz() + 1) / 2), values((m.nnz() + per_word - 1) / per_word);
+        Count shared = 0;
+        for (auto& r : rows) {
+            auto [lo, hi] = std::minmax_element(m.col.begin() + r.begin, m.col.begin() + r.end);
+            require(*hi < (1u << 24), "control needs 24-bit addresses");
+            const U mask = std::bit_ceil(((*hi - *lo) >> 16) + 1) - 1;
+            const auto it = m.weights.begin();
+            const float peak = *std::max_element(it + Count(r.begin) * m.width(), it + Count(r.end) * m.width());
+            r.cell = decoded ? std::bit_cast<U>(peak) : *lo | (mask << 24);
+            for (U j = r.begin; j < r.end; ++j) {
+                const U address = decoded ? m.col[j] : m.col[j] - *lo;
+                col[j / 2] |= (address & 65535u) << ((j % 2) * 16);
+                const auto quant = [&](U c) {
+                    return peak ? U(std::round(double(m.weights[Count(j) * m.width() + c]) / peak * 255)) : 0u;
+                };
+                U word = address >> 16;
+                if (decoded) {
+                    word |= quant(0) << 8;
+                    if (!h)
+                        word |= (quant(1) << 16) | (quant(2) << 24);
+                } else {
+                    word |= quant(0) & ~mask;
+                    shared += (mask != 0);
+                }
+                values[j / per_word] |= word << ((j % per_word) * (32 / per_word));
+            }
+            for (U j = r.begin; j < r.end; ++j) {
+                const U low = (col[j / 2] >> ((j % 2) * 16)) & 65535u;
+                const U code = values[j / per_word] >> ((j % per_word) * (32 / per_word));
+                const U high = decoded ? (code & 255u) : (code & (r.cell >> 24));
+                require((decoded ? 0u : (r.cell & 0xffffffu)) + low + (high << 16) == m.col[j],
+                        "packed address mismatch");
+            }
+        }
+        buffers.col = arena.upload(col);
+        buffers.weight = arena.upload(values);
+        buffers.info = arena.upload(rows);
+        if (!decoded)
+            std::cout << "packed " << m.id << " shared=" << shared << " entries=" << m.nnz() << '\n';
+        return 4 * (col.size() + values.size());
+    }
+
+    // Preserve even the row tails. Use one base per warp and byte lengths for b1/b8.
+    // Fold only column, value and input-vector addresses in the resident variant.
+    Count slice_stream(Arena& arena, const Matrix& m, Layout& buffers, Push& p, bool resident, const Kernel& reader,
+                       U n, U groups) {
+        if (resident) {
+            p.index_mask = 65535;
+            p.x_mask = 8191;
+        }
+        const auto weights = reader.read<U>(buffers.weight, m.weight_bytes(true) / 4);
+        const U prefix = (p.b1 + p.b8 + 3) / 4;
+        std::vector<U> lengths(prefix + p.b32), bases((p.warps + 3) / 4 * 4);
+        const Count limit = std::min(m.nnz(), Count(p.index_mask) + 1);
+        std::vector<U> cols(limit), values(p.scalar ? (limit + 1) / 2 : limit * 2);
+        U pos = 0, warp = 0;
+        for (U i = 0; i < m.rows.size(); ++i) {
+            const Row& r = m.rows[i];
+            const U len = r.end - r.begin;
+            if (i < p.b1 + p.b8)
+                lengths[i / 4] |= len << ((i % 4) * 8);
+            else
+                lengths[prefix + i - p.b1 - p.b8] = len;
+            if (i < p.b1 ? i % 32 == 0 : i < p.b1 + p.b8 ? (i - p.b1) % 4 == 0 : true)
+                bases[warp++] = pos;
+            for (U j = r.begin; j < r.end; ++j, ++pos) {
+                if (pos >= limit)
+                    continue;
+                cols[pos] = m.col[j];
+                if (p.scalar)
+                    values[pos / 2] |= ((weights[j / 2] >> ((j % 2) * 16)) & 65535u) << ((pos % 2) * 16);
+                else {
+                    values[pos * 2] = weights[j * 2];
+                    values[pos * 2 + 1] = weights[j * 2 + 1];
+                }
+            }
+        }
+        require(warp == p.warps && pos == m.nnz(), "slice work mismatch");
+        buffers.info = arena.upload(bases);
+        buffers.ptr = arena.upload(lengths);
+        buffers.col = arena.upload(cols);
+        buffers.weight = arena.upload(values);
+        const Count footprint = 4 * (bases.size() + lengths.size() + cols.size() + values.size()) +
+                                16 * (std::min(Count(n), Count(p.x_mask) + 1) + Count(groups) * 256);
+        require(!resident || footprint <= 3u << 20, "resident control exceeds 3 MiB");
+        std::cout << "slice " << m.id << " resident=" << resident << " footprint=" << footprint << '\n';
+        return 4 * (bases.size() + lengths.size());
+    }
+
+    void sparse_control(const StreamCopy& heater, const Kernel& reader, const Upload& half, const Matrices& matrices,
+                        int rounds, Control control, const std::string& label) {
+        const bool folded = control == Control::Full || control == Control::Resident;
+        const bool packed = control == Control::Packed, decoded = control == Control::Decoded;
+        const U mode = folded ? 5 : packed ? 4 : decoded ? 6 : 3;
+        const auto& ctx = half.ctx;
+        const U n = half.f.unknown_count;
+        Arena arena(ctx);
+        const auto x = arena.pattern(16ull * n);
+        const auto y = arena.empty(16ull * (folded ? 32768 : n));
+        const auto scratch = arena.empty(16);
+        ctx.immediate_submit([&](VkCommandBuffer cmd) { vkCmdFillBuffer(cmd, y.handle, 0, y.size, 0); });
+        std::array<std::unique_ptr<Kernel>, 3> kernels;
+        std::array<Push, 3> pushes;
+        std::array<U, 3> groups{};
+        Count bytes = 0;
+        for (U i = 0; i < 3; ++i) {
+            const Matrix& m = matrices[i];
+            if (!m.nnz())
+                continue;
+            auto buffers = layout(half, m.id);
+            auto& p = pushes[i];
+            p = routing(m);
+            groups[i] = (p.warps + 7) / 8;
+            Count headers = 16 * m.rows.size(), data = 4 * m.nnz() + m.weight_bytes(true);
+            if (control == Control::Sequential)
+                buffers.col = sequential(arena, m, n);
+            if (packed || decoded)
+                data = pack_stream(arena, m, buffers, decoded);
+            if (folded) {
+                groups[i] = std::min(groups[i], 128u);
+                headers = slice_stream(arena, m, buffers, p, control == Control::Resident, reader, n, groups[i]);
+            }
+            require(groups[i] <= 65535, "sparse grid too large");
+            bytes += headers + data + 16 * m.nnz() + 32 * m.rows.size();
+            kernels[i] = std::make_unique<Kernel>(ctx, mode);
+            kernels[i]->bind({buffers.col, scratch, x, y, buffers.info, buffers.weight, buffers.weight, buffers.ptr});
+        }
+        Commands cmds(ctx, 1, [&](VkCommandBuffer cmd, U) {
+            auto apply = [&](U i) {
+                if (kernels[i]) {
+                    kernels[i]->dispatch(cmd, pushes[i], groups[i]);
+                    barrier(cmd);
+                }
+            };
+            // Keep one folded operand resident across the repeated passes.
+            if (folded) {
+                for (U i = 0; i < 3; ++i)
+                    for (int r = 0; r < rounds; ++r)
+                        apply(i);
+            } else {
+                for (int r = 0; r < rounds; ++r)
+                    for (U i = 0; i < 3; ++i)
+                        apply(i);
+            }
+        });
+        heater.warm();
+        cmds.measure(label, bytes * rounds, rounds);
+        std::vector<float> results(y.size / 4);
+        ctx.download_buffer(y, results.data(), y.size);
+        double sum = 0;
+        for (float value : results) {
+            require(std::isfinite(value) && value >= 0, "invalid oracle result");
+            sum += value;
+        }
+        require(sum > 0, "null sparse control");
+        std::cout << "sum " << label << " value=" << sum << std::endl;
+    }
+
+
     void audit(const VkContext& ctx, const std::string& name, int n, int k) {
         std::cout << "scene " << name << " n=" << n << " K=" << k << std::endl;
         Upload single(ctx), half(ctx);
@@ -976,6 +1183,12 @@ namespace {
         for (bool is_half : {true, false})
             sensitivity(trace_round(matrices, size, is_half), is_half);
         launch_tax(heater, size);
+        sparse_control(heater, reader, half, matrices, packed.rounds, Control::Native, "CSR");
+        sparse_control(heater, reader, half, matrices, packed.rounds, Control::Sequential, "Oracle-Coalesced-Gather");
+        sparse_control(heater, reader, half, matrices, packed.rounds, Control::Packed, "Oracle-Packed-U16Idx-U8Wt");
+        sparse_control(heater, reader, half, matrices, packed.rounds, Control::Decoded, "Decoded-RGB8");
+        sparse_control(heater, reader, half, matrices, packed.rounds, Control::Full, "Slice-full");
+        sparse_control(heater, reader, half, matrices, packed.rounds, Control::Resident, "Oracle-L2-Resident");
     }
 }  // namespace
 
