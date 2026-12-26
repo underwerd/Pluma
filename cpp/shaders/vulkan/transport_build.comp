@@ -1,0 +1,507 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// GPU Empty-Space Transport Builder on GpuScene::region_tlas.
+// Mode 0 (trace): one workgroup (128 threads) per exposed out-entry; stratified tensor-product
+//   (pos_side^2 positions on the piece area) x (dir_side^2 directions on the square's projected
+//   solid angle) rays; each ray traces region_tlas, maps its first hit on a receiving face to
+//   global in_entry (find_entry polygon has_half-open / margin rule + face_square_of with the ray's
+//   propagation direction dir, matching land() and find_entry_at), or sink on miss/no entry.
+//   Shared-memory open-addressing hash table deduplicates in_entry hits in chunks of <=256 rays
+//   (load <= 25% of 1024 slots -> insertion always succeeds), emitting COO (row=in_entry, col=out_entry)
+//   weighted count/total_rays and sink[out_entry] = sink_count/total_rays, so sum_in H + sink = 1.
+// Modes 1..6 assemble CSR by in-entry (row) from the COO stream on GPU:
+//   6: setup_indirect (writes VkDispatchIndirectCommand for ceil(nnz/128) groups)
+//   1: row_counts[row]++ (indirect dispatch)
+//   2: local exclusive scan of 128-element chunks of row_ptr -> row_ptr, block totals -> scan_tmp[0..num_chunks)
+//   3: single-workgroup exclusive scan of block totals in scan_tmp[0..num_chunks)
+//   4: add block offsets to row_ptr and seed row cursors at scan_tmp[num_chunks + i]
+//   5: scatter COO into CSR (row_ptr untouched, cursors in scan_tmp[num_chunks + row]; indirect dispatch)
+// Handover triplets are pre-uploaded into coo[0..handover_nnz) and ctrl[0] initialized to handover_nnz,
+// so H CSR = handover + empty-space G. Descriptor types/layouts match transport_gpu.hpp.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuTransportFace {
+    vec4 origin_invuu;  // origin.xyz, 1/dot(eu,eu)
+    vec4 eu_invvv;      // eu.xyz, 1/dot(ev,ev)
+    vec4 ev_area;       // ev.xyz, face area
+    vec4 normal_area;   // outward normal.xyz, grid cell area
+    vec4 u_axis_pad;    // t1.xyz (unit hemisphere tangent 1)
+    vec4 v_axis_pad;    // t2.xyz (unit hemisphere tangent 2)
+    ivec4 dims;         // nu, nv, K, bucket_offset
+    ivec4 ids;          // iface_cell, face_id, fi, valid
+};
+
+struct GpuTransportPiece {
+    vec4 bbox;  // s_lo, t_lo, s_hi, t_hi
+    ivec4 tri;  // tri_start, tri_count, poly_start, poly_count
+    ivec4 ids;  // in_base, 0, 0, 0
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT region_tlas;
+layout(set = 0, binding = 1) readonly buffer CellRegionTriOffBuf { int v[]; } cell_region_tri_offset;
+layout(set = 0, binding = 2) readonly buffer RegionFaceOfTriBuf { int v[]; } region_face_of_tri;
+layout(set = 0, binding = 3) readonly buffer OutDescBuf { ivec4 v[]; } out_desc;
+layout(set = 0, binding = 4) readonly buffer FaceBuf { GpuTransportFace v[]; } faces;
+layout(set = 0, binding = 5) readonly buffer PieceBuf { GpuTransportPiece v[]; } pieces;
+layout(set = 0, binding = 6) readonly buffer TriBuf { vec4 v[]; } tris;
+layout(set = 0, binding = 7) readonly buffer PolyBuf { ivec4 v[]; } polys;
+layout(set = 0, binding = 8) readonly buffer PolyVertBuf { vec2 v[]; } poly_verts;
+layout(set = 0, binding = 9) readonly buffer BucketPtrBuf { uint v[]; } bucket_ptr;
+layout(set = 0, binding = 10) readonly buffer BucketPieceBuf { uint v[]; } bucket_pieces;
+layout(set = 0, binding = 11) buffer CooBuf { uvec4 v[]; } coo;
+layout(set = 0, binding = 12) buffer CtrlBuf { uint v[]; } ctrl;
+layout(set = 0, binding = 13) buffer SinkBuf { float v[]; } sink;
+layout(set = 0, binding = 14) buffer RowPtrBuf { uint v[]; } row_ptr;
+layout(set = 0, binding = 15) buffer CsrKvBuf { uvec2 v[]; } csr_kv;
+layout(set = 0, binding = 16) buffer ScanTmpBuf { uint v[]; } scan_tmp;
+layout(set = 0, binding = 17) buffer IndirectBuf { uint v[]; } indirect;
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint exposed_out_count;
+    uint entry_count;
+    uint row_ptr_len;
+    uint handover_nnz;
+    uint num_chunks;
+    uint total_rays;
+    uint pos_side;
+    uint dir_side;
+    uint pos_count;
+    float inv_total_rays;
+    float tmin;
+    float tmax;
+    float entry_settle;
+    uint seed;
+    uint pad0;
+} pc;
+
+const uint TB_INVALID_KEY = 0xFFFFFFFFu;
+const uint TB_HT_CAP = 1024u;
+const uint TB_CHUNK_RAYS = 256u;
+const float TB_PI = 3.14159265358979323846;
+const float TB_INV_24BIT = 1.0 / 16777216.0;
+
+shared uint s_keys[TB_HT_CAP];
+shared uint s_counts[TB_HT_CAP];
+shared uint s_out_key[TB_CHUNK_RAYS];
+shared uint s_out_cnt[TB_CHUNK_RAYS];
+shared uint s_total_sink;
+shared uint s_local_emit;
+shared uint s_g_coo_base;
+shared uint s_scan[128];
+shared uint s_carry;
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float rand01(uint h) {
+    return float(h & 0x00FFFFFFu) * TB_INV_24BIT;
+}
+
+float cross2(vec2 u, vec2 v) {
+    return u.x * v.y - u.y * v.x;
+}
+
+float orient_g(vec2 a, vec2 b, vec2 p) {
+    bool forward = (a.x < b.x) || (a.x == b.x && a.y < b.y);
+    if (forward) {
+        return cross2(b - a, p - a);
+    }
+    return -cross2(a - b, p - b);
+}
+
+int interval_of_g(float t, int n) {
+    return clamp(int(floor(t * float(n))), 0, n - 1);
+}
+
+vec2 square_to_disc_g(vec2 s) {
+    float a = 2.0 * s.x - 1.0;
+    float b = 2.0 * s.y - 1.0;
+    if (a == 0.0 && b == 0.0) {
+        return vec2(0.0);
+    }
+    float r, phi;
+    if (abs(a) > abs(b)) {
+        r = a;
+        phi = (TB_PI * 0.25) * (b / a);
+    } else {
+        r = b;
+        phi = TB_PI * 0.5 - (TB_PI * 0.25) * (a / b);
+    }
+    return vec2(r * cos(phi), r * sin(phi));
+}
+
+vec2 disc_to_square_g(vec2 d) {
+    float r = sqrt(d.x * d.x + d.y * d.y);
+    if (r == 0.0) {
+        return vec2(0.5);
+    }
+    float phi = atan(d.y, d.x);
+    if (phi < -TB_PI * 0.25) {
+        phi += 2.0 * TB_PI;
+    }
+    float a, b;
+    if (phi < TB_PI * 0.25) {
+        a = r;
+        b = phi * a / (TB_PI * 0.25);
+    } else if (phi < 3.0 * TB_PI * 0.25) {
+        b = r;
+        a = -(phi - TB_PI * 0.5) * b / (TB_PI * 0.25);
+    } else if (phi < 5.0 * TB_PI * 0.25) {
+        a = -r;
+        b = (phi - TB_PI) * a / (TB_PI * 0.25);
+    } else {
+        b = -r;
+        a = -(phi - 1.5 * TB_PI) * b / (TB_PI * 0.25);
+    }
+    return vec2(0.5 * (a + 1.0), 0.5 * (b + 1.0));
+}
+
+int locate_in_entry(GpuTransportFace hf, vec3 dir, vec3 pos) {
+    if (dot(dir, hf.normal_area.xyz) >= 0.0) {
+        return -1;
+    }
+    vec3 rel = pos - hf.origin_invuu.xyz;
+    vec2 st = vec2(dot(rel, hf.eu_invvv.xyz) * hf.origin_invuu.w,
+                   dot(rel, hf.ev_area.xyz) * hf.eu_invvv.w);
+    if (!(st.x >= 0.0 && st.x <= 1.0 && st.y >= 0.0 && st.y <= 1.0)) {
+        return -1;
+    }
+    int nu = hf.dims.x, nv = hf.dims.y;
+    int iu = interval_of_g(st.x, nu), iv = interval_of_g(st.y, nv);
+    int b = hf.dims.w + iu + nu * iv;
+    uint b0 = bucket_ptr.v[b], b1 = bucket_ptr.v[b + 1];
+
+    int found = -1, closed = 0, open_cnt = 0, open_piece = -1;
+    float best = -1.0e30;
+    int best_piece = -1;
+    for (uint bi = b0; bi < b1; ++bi) {
+        int pid = int(bucket_pieces.v[bi]);
+        GpuTransportPiece pc_piece = pieces.v[pid];
+        if (st.x < pc_piece.bbox.x || st.y < pc_piece.bbox.y ||
+            st.x > pc_piece.bbox.z || st.y > pc_piece.bbox.w) {
+            continue;
+        }
+        float margin = -1.0e30;
+        bool has_half = false;
+        int poly_start = pc_piece.tri.z, poly_count = pc_piece.tri.w;
+        for (int pi = 0; pi < poly_count; ++pi) {
+            ivec4 pd = polys.v[poly_start + pi];
+            int vs = pd.x, vc = pd.y;
+            bool poly_ho = true;
+            float poly_m = 1.0e30;
+            for (int e = 0; e < vc; ++e) {
+                vec2 a = poly_verts.v[vs + e];
+                vec2 bb = poly_verts.v[vs + ((e + 1 < vc) ? (e + 1) : 0)];
+                vec2 ed = bb - a;
+                float o = orient_g(a, bb, st);
+                if (o < 0.0) {
+                    poly_ho = false;
+                } else if (o == 0.0) {
+                    if (!(ed.y < 0.0 || (ed.y == 0.0 && ed.x > 0.0))) {
+                        poly_ho = false;
+                    }
+                }
+                float el = length(ed);
+                if (el > 0.0) {
+                    poly_m = min(poly_m, o / el);
+                }
+            }
+            margin = max(margin, poly_m);
+            has_half = has_half || poly_ho;
+        }
+        if (margin >= 0.0) {
+            closed += 1;
+            found = pid;
+        }
+        if (has_half) {
+            open_cnt += 1;
+            open_piece = pid;
+        }
+        if (margin > best) {
+            best = margin;
+            best_piece = pid;
+        }
+    }
+    int piece = -1;
+    if (closed == 1) {
+        piece = found;
+    } else if (closed > 1 && open_cnt == 1) {
+        piece = open_piece;
+    } else if (best_piece >= 0 && best >= -pc.entry_settle / float(max(nu, nv))) {
+        piece = best_piece;
+    }
+    if (piece < 0) {
+        return -1;
+    }
+    int K = hf.dims.z;
+    float dx = dot(dir, hf.u_axis_pad.xyz);
+    float dy = dot(dir, hf.v_axis_pad.xyz);
+    vec2 tsq = disc_to_square_g(vec2(dx, dy));
+    int sq = interval_of_g(tsq.x, K) + K * interval_of_g(tsq.y, K);
+    return pieces.v[piece].ids.x + sq;
+}
+
+int trace_ray_entry(GpuTransportFace of, int piece_id, int square_k, uint out_global, uint r) {
+    GpuTransportPiece p = pieces.v[piece_id];
+    int tri_count = p.tri.y;
+    if (tri_count <= 0) {
+        return -1;
+    }
+    uint base = pc.seed ^ (out_global * 0x9e3779b9u) ^ (r * 0x85ebca6bu);
+    uint h1 = hash_u32(base ^ 0x243f6a88u);
+    uint h2 = hash_u32(base ^ 0xb7e15162u);
+    uint h3 = hash_u32(base ^ 0x85ebca77u);
+    uint h4 = hash_u32(base ^ 0xc2b2ae3du);
+
+    uint p_idx = r % pc.pos_count;
+    uint d_idx = r / pc.pos_count;
+    uint px = p_idx % pc.pos_side;
+    uint py = p_idx / pc.pos_side;
+    uint dx = d_idx % pc.dir_side;
+    uint dy = d_idx / pc.dir_side;
+
+    float u_tri = rand01(h4);
+    int ti = p.tri.x + tri_count - 1;
+    for (int j = 0; j < tri_count; ++j) {
+        int idx = p.tri.x + j;
+        if (u_tri < tris.v[2 * idx + 1].z) {
+            ti = idx;
+            break;
+        }
+    }
+    vec4 ta = tris.v[2 * ti];
+    vec4 tb = tris.v[2 * ti + 1];
+    float r1 = rand01(h1);
+    float r2 = rand01(h2);
+    float sr1 = sqrt(r1);
+    float b0 = 1.0 - sr1;
+    float b1 = sr1 * (1.0 - r2);
+    float b2 = sr1 * r2;
+    vec2 st = b0 * vec2(ta.x, ta.y) + b1 * vec2(ta.z, ta.w) + b2 * vec2(tb.x, tb.y);
+    vec3 origin = of.origin_invuu.xyz + st.x * of.eu_invvv.xyz + st.y * of.ev_area.xyz;
+
+    float su = (float(dx) + rand01(h3)) / float(pc.dir_side);
+    uint h5 = hash_u32(h4 ^ 0x517cc1b7u);
+    float sv = (float(dy) + rand01(h5)) / float(pc.dir_side);
+    su = clamp(su, 1.0e-4, 1.0 - 1.0e-4);
+    sv = clamp(sv, 1.0e-4, 1.0 - 1.0e-4);
+    int K = of.dims.z;
+    float kx = float(square_k % K);
+    float ky = float(square_k / K);
+    vec2 sq_s = vec2((kx + su) / float(K), (ky + sv) / float(K));
+    vec2 dxy = square_to_disc_g(sq_s);
+    float z = sqrt(max(0.0, 1.0 - dxy.x * dxy.x - dxy.y * dxy.y));
+    vec3 dir = normalize(dxy.x * of.u_axis_pad.xyz + dxy.y * of.v_axis_pad.xyz + z * of.normal_area.xyz);
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, region_tlas, gl_RayFlagsOpaqueEXT, 0xFFu, origin, pc.tmin, dir, pc.tmax);
+    while (rayQueryProceedEXT(rq)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return -1;
+    }
+    int cid = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+    int prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+    float t = rayQueryGetIntersectionTEXT(rq, true);
+    if (cid < 0 || cid + 1 >= cell_region_tri_offset.v.length()) {
+        return -1;
+    }
+    int local_off = cell_region_tri_offset.v[cid] + prim;
+    if (local_off < 0 || local_off >= region_face_of_tri.v.length()) {
+        return -1;
+    }
+    int fidx = region_face_of_tri.v[local_off];
+    if (fidx < 0 || fidx >= faces.v.length()) {
+        return -1;
+    }
+    GpuTransportFace hf = faces.v[fidx];
+    if (hf.ids.w == 0) {
+        return -1;
+    }
+    vec3 hit_pos = origin + t * dir;
+    return locate_in_entry(hf, dir, hit_pos);
+}
+
+void mode_trace() {
+    uint out_idx = gl_WorkGroupID.x;
+    if (out_idx >= pc.exposed_out_count) {
+        return;
+    }
+    ivec4 od = out_desc.v[out_idx];
+    uint out_global = uint(od.x);
+    int piece_id = od.y;
+    int square_k = od.z;
+    GpuTransportFace of = faces.v[od.w];
+    uint lid = gl_LocalInvocationID.x;
+    uint total_rays = pc.total_rays;
+
+    for (uint chunk_start = 0u; chunk_start < total_rays; chunk_start += TB_CHUNK_RAYS) {
+        for (uint i = lid; i < TB_HT_CAP; i += 128u) {
+            s_keys[i] = TB_INVALID_KEY;
+            s_counts[i] = 0u;
+        }
+        if (lid == 0u) {
+            s_local_emit = 0u;
+            if (chunk_start == 0u) {
+                s_total_sink = 0u;
+            }
+        }
+        barrier();
+
+        uint chunk_end = min(total_rays, chunk_start + TB_CHUNK_RAYS);
+        for (uint r = chunk_start + lid; r < chunk_end; r += 128u) {
+            int in_e = trace_ray_entry(of, piece_id, square_k, out_global, r);
+            if (in_e < 0) {
+                atomicAdd(s_total_sink, 1u);
+            } else {
+                uint key = uint(in_e);
+                uint h = hash_u32(key) & (TB_HT_CAP - 1u);
+                for (uint p = 0u; p < TB_HT_CAP; ++p) {
+                    uint slot = (h + p) & (TB_HT_CAP - 1u);
+                    uint prev = atomicCompSwap(s_keys[slot], TB_INVALID_KEY, key);
+                    if (prev == TB_INVALID_KEY || prev == key) {
+                        atomicAdd(s_counts[slot], 1u);
+                        break;
+                    }
+                }
+            }
+        }
+        barrier();
+
+        for (uint i = lid; i < TB_HT_CAP; i += 128u) {
+            uint k = s_keys[i];
+            if (k != TB_INVALID_KEY) {
+                uint cnt = s_counts[i];
+                if (cnt > 0u) {
+                    uint off = atomicAdd(s_local_emit, 1u);
+                    s_out_key[off] = k;
+                    s_out_cnt[off] = cnt;
+                }
+            }
+        }
+        barrier();
+        if (lid == 0u) {
+            s_g_coo_base = atomicAdd(ctrl.v[0], s_local_emit);
+        }
+        barrier();
+        uint emit_n = s_local_emit;
+        uint gbase = s_g_coo_base;
+        for (uint j = lid; j < emit_n; j += 128u) {
+            uint dst = gbase + j;
+            coo.v[dst] = uvec4(s_out_key[j], out_global,
+                               floatBitsToUint(float(s_out_cnt[j]) * pc.inv_total_rays), 0u);
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        sink.v[out_global] = float(s_total_sink) * pc.inv_total_rays;
+    }
+}
+
+void mode_scan_local() {
+    uint lid = gl_LocalInvocationID.x;
+    uint i = gl_WorkGroupID.x * 128u + lid;
+    uint v = (i < pc.row_ptr_len) ? row_ptr.v[i] : 0u;
+    s_scan[lid] = v;
+    barrier();
+    for (uint offset = 1u; offset < 128u; offset <<= 1u) {
+        uint add = (lid >= offset) ? s_scan[lid - offset] : 0u;
+        barrier();
+        if (lid >= offset) {
+            s_scan[lid] += add;
+        }
+        barrier();
+    }
+    uint excl = s_scan[lid] - v;
+    if (i < pc.row_ptr_len) {
+        row_ptr.v[i] = excl;
+    }
+    if (lid == 127u) {
+        scan_tmp.v[gl_WorkGroupID.x] = s_scan[127u];
+    }
+}
+
+void mode_scan_blocks() {
+    uint lid = gl_LocalInvocationID.x;
+    if (lid == 0u) {
+        s_carry = 0u;
+    }
+    barrier();
+    for (uint base = 0u; base < pc.num_chunks; base += 128u) {
+        uint idx = base + lid;
+        uint v = (idx < pc.num_chunks) ? scan_tmp.v[idx] : 0u;
+        s_scan[lid] = v;
+        barrier();
+        for (uint offset = 1u; offset < 128u; offset <<= 1u) {
+            uint add = (lid >= offset) ? s_scan[lid - offset] : 0u;
+            barrier();
+            if (lid >= offset) {
+                s_scan[lid] += add;
+            }
+            barrier();
+        }
+        uint excl = s_scan[lid] - v + s_carry;
+        if (idx < pc.num_chunks) {
+            scan_tmp.v[idx] = excl;
+        }
+        barrier();
+        if (lid == 127u) {
+            s_carry = excl + v;
+        }
+        barrier();
+    }
+}
+
+void main() {
+    if (pc.mode == 0u) {
+        mode_trace();
+    } else if (pc.mode == 1u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= ctrl.v[0]) {
+            return;
+        }
+        uint row = coo.v[i].x;
+        atomicAdd(row_ptr.v[row], 1u);
+    } else if (pc.mode == 2u) {
+        mode_scan_local();
+    } else if (pc.mode == 3u) {
+        mode_scan_blocks();
+    } else if (pc.mode == 4u) {
+        uint lid = gl_LocalInvocationID.x;
+        uint chunk = gl_WorkGroupID.x;
+        uint i = chunk * 128u + lid;
+        uint boff = scan_tmp.v[chunk];
+        if (i < pc.row_ptr_len) {
+            uint rp = row_ptr.v[i] + boff;
+            row_ptr.v[i] = rp;
+            if (i < pc.entry_count) {
+                scan_tmp.v[pc.num_chunks + i] = rp;
+            }
+        }
+    } else if (pc.mode == 5u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= ctrl.v[0]) {
+            return;
+        }
+        uvec4 t = coo.v[i];
+        uint pos = atomicAdd(scan_tmp.v[pc.num_chunks + t.x], 1u);
+        csr_kv.v[pos] = uvec2(t.y, t.z);
+    } else if (pc.mode == 6u) {
+        if (gl_LocalInvocationID.x == 0u) {
+            uint nnz = ctrl.v[0];
+            uint groups = (nnz + 127u) / 128u;
+            indirect.v[0] = max(groups, 1u);
+            indirect.v[1] = 1u;
+            indirect.v[2] = 1u;
+        }
+    }
+}

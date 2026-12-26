@@ -146,3 +146,4 @@ if(EXISTS "${BOLT_ROOT}/src/vulkan/pathtrace_gpu.cpp" AND TARGET bolt_vulkan_sce
         add_dependencies(vk_pathtrace bolt_vk_pathtrace_shader)
     endif()
 endif()
+include("${BOLT_ROOT}/src/vulkan/p3_w4_arch.cmake")
