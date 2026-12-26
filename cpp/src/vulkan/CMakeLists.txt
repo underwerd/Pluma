@@ -171,3 +171,4 @@ if(EXISTS "${BOLT_ROOT}/apps/vulkan/vk_render_gaze.cpp" AND TARGET bolt_vulkan_g
 endif()
 
 include("${BOLT_ROOT}/src/vulkan/p3_w4_arch.cmake")
+include("${BOLT_ROOT}/src/vulkan/p4_w1_opbuild.cmake")

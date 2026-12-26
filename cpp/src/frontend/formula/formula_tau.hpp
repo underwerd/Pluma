@@ -26,8 +26,10 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -38,6 +40,38 @@
 namespace bolt {
 
     namespace detail {
+
+        // Optional all-hit service. Rays and pieces are in the cell's translated frame. Return every
+        // interior (t, piece) in lexicographic order, strictly between the endpoints. A false result
+        // leaves the batch to the original tree. The service may be called by several cells at once.
+        class TriangleTree;
+        struct TauRay {
+            Vec3 origin;
+            Real t_min = 0;
+            Vec3 direction;
+            Real t_max = 0;
+        };
+        // One allocation for the ordered layers of all rays, with a range per ray.
+        using TauLayers = std::span<const std::pair<Real, int>>;
+        struct TauHits {
+            std::vector<std::pair<Real, int>> layers;
+            std::vector<std::size_t> starts;
+            TauLayers operator[](std::size_t i) const {
+                return TauLayers(layers).subspan(starts[i], starts[i + 1] - starts[i]);
+            }
+        };
+        // The reference tree need only be built on fallback or for verification. Request it
+        // on the thread calling trace before sharing it among workers.
+        using TauTree = std::function<const TriangleTree&()>;
+        struct TauTracer {
+            virtual ~TauTracer() = default;
+            virtual bool trace(const Scene&, Vec3 world_origin, const std::vector<Piece>&, const TauTree&,
+                               std::span<const TauRay>, TauHits&) = 0;
+        };
+
+        // One registration visible to all workers, retained for the duration of each cell build.
+        void register_tau_tracer(std::shared_ptr<TauTracer> tracer);
+        void unregister_tau_tracer();
 
         // The FIRST MOMENT of a table value (formulation 9.2, the first-moment form): the sum over
         // the lines of the value of w (x - x_E), x the place of the line's source end on its

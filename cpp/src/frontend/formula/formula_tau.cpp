@@ -8,7 +8,9 @@
 #include <iomanip>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <omp.h>
 #include <unordered_map>
 
@@ -26,6 +28,21 @@
 namespace bolt {
 
     namespace detail {
+
+        namespace {
+            std::shared_ptr<TauTracer> tau_tracer;
+        }
+
+        void register_tau_tracer(std::shared_ptr<TauTracer> tracer) {
+            std::shared_ptr<TauTracer> empty;
+            if (!tracer || !std::atomic_compare_exchange_strong(&tau_tracer, &empty, std::move(tracer))) {
+                throw std::logic_error("formula: expected a single active Tau tracer");
+            }
+        }
+
+        void unregister_tau_tracer() {
+            std::atomic_store(&tau_tracer, std::shared_ptr<TauTracer>{});
+        }
 
         namespace {
 
@@ -634,7 +651,20 @@ namespace bolt {
                     }
                 }
             }
-            const TriangleTree tree(triangles, plane, members);
+            auto tracer = std::atomic_load(&tau_tracer);
+            if (members.empty() || patches.sigma() != 0 || !lines.abilities.has(Ability::LENDS_TRIANGLES)) {
+                tracer.reset();
+            }
+            std::optional<TriangleTree> tree;
+            const auto cpu_tree = [&]() -> const TriangleTree& {
+                if (!tree) {
+                    tree.emplace(triangles, plane, members);
+                }
+                return *tree;
+            };
+            if (!tracer) {
+                cpu_tree();
+            }
             // The faces that hold a partly covered surface: where it holds, the line may pass
             // through a hole of it (the kind's own answer says).
             std::vector<char> face_partial(geometry.faces.size(), 0);
@@ -1479,9 +1509,40 @@ namespace bolt {
                               (square / K + (b + DIRECTION_SHIFT.y) / side) / K};
                 return face_square_direction(face_frame[face], sq, false);
             };
+            // Entry and patch lattices are both known before the first walk. Gather only elements being
+            // (re)made, then replay in collector order. Each element owns a disjoint range, including an
+            // empty interval for a direction below a fragment's plane. Never batch face-only or medium cells.
+            std::vector<std::size_t> first_ray;
+            std::vector<TauRay> rays;
+            std::vector<RayExit> ray_exits;
+            TauHits ray_layers;
+            if (tracer) {
+                first_ray.resize(nin + nA + 1);
+                for (int e = 0; e < nin + nA; ++e) {
+                    const int l = e < nin ? e : nin + patches.leaving_of(e - nin);
+                    std::size_t count = 0;
+                    if (again(l)) {
+                        count = e < nin ? positions_of(e).size() : own_points[l - nin];
+                        if (e >= nin && patches.patch(patches.patch_of_arriving(e - nin)).uniform) {
+                            count *= K * K;
+                        }
+                        count *= directions_of(l);
+                        count *= directions_of(l);
+                    }
+                    first_ray[e + 1] = first_ray[e] + count;
+                }
+                rays.resize(first_ray.back());
+                ray_exits.resize(rays.size());
+            }
+            const auto gather_ray = [&](std::size_t index, Vec3 q, Vec3 d) {
+                RayExit& exit = ray_exits[index];
+                const Real limit = ray_exit(geometry, q, d, exit) ? std::max<Real>(exit.distance, 0)
+                                                                  : std::numeric_limits<Real>::infinity();
+                rays[index] = {q, 0, d, limit};
+            };
             std::vector<std::size_t> offsets;
             std::vector<std::vector<EntrySample>> views;
-            if (BOLT_RASTER_CONSTRUCTION && !later && l_d == 1 && !members.empty() && members.size() <= 32) {
+            if (BOLT_RASTER_CONSTRUCTION && !tracer && !later && l_d == 1 && !members.empty() && members.size() <= 32) {
                 offsets.resize(nin);
                 views.resize(geometry.faces.size() * K * K);
                 for (int i = 0; i < nin; ++i) {
@@ -1504,7 +1565,7 @@ namespace bolt {
                     for (auto& s : view) {
                         s.leaves = ray_exit(geometry, s.origin, d, s.exit);
                     }
-                    tree.raster_entries(d, view);
+                    tree->raster_entries(d, view);
                 });
                 if (auto* counts = query_counts()) {
                     auto bytes = offsets.capacity() * sizeof(std::size_t) + views.capacity() * sizeof(views[0]);
@@ -1519,14 +1580,16 @@ namespace bolt {
             }
             const Standing entry_lines{kept != nullptr ? &kept->of_entry : nullptr, later ? &family : nullptr,
                                        [&](long i) { return again(static_cast<int>(i)); }};
-            in_order(static_cast<long>(nin), &total, entry_lines, [&](long i, Collector& c) {
+            const auto from_entry = [&](long i, Collector* out) {
+                const bool gather = !out;
+                std::size_t ray = rays.empty() ? 0 : first_ray[i];
                 const int side = directions_of(static_cast<int>(i));
                 const EntryRef ref = entries.in_ref[static_cast<std::size_t>(i)];
                 const EntryPiece& pc = entries.pieces[static_cast<std::size_t>(ref.piece)];
                 const FaceGeometry& face = geometry.faces[static_cast<std::size_t>(pc.face)];
                 const auto* view = views.empty() ? nullptr : &views[pc.face * K * K + ref.square];
                 const auto& positions = positions_of(static_cast<int>(i));
-                const bool paired = BOLT_RASTER_CONSTRUCTION && side == 1 && positions.size() == 2 && !tree.empty();
+                const bool paired = BOLT_RASTER_CONSTRUCTION && side == 1 && positions.size() == 2 && !members.empty();
                 std::array<TriangleTree::Layers, 2> layers;
                 std::array<RayExit, 2> exits;
                 std::array<bool, 2> leaves_at{};
@@ -1534,11 +1597,18 @@ namespace bolt {
                 for (std::size_t jpos = 0; jpos < positions.size(); ++jpos) {
                     const Position2& pos = positions[jpos];
                     const Vec3 q = face.point(pos.st);
-                    const int start_patch = patches.in_face_patch(ref.piece, pos.st);
+                    const int start_patch = gather ? -1 : patches.in_face_patch(ref.piece, pos.st);
                     const int start_piece = start_patch >= 0 ? patches.in_face_piece(ref.piece, pos.st) : -1;
                     for (int b = 0; b < side; ++b) {
                         for (int a = 0; a < side; ++a) {
-                            const Vec3 d = entry_direction(pc.face, ref.square, a, b, side);
+                            const auto index = ray++;
+                            const Vec3 d = !gather && !rays.empty() ? rays[index].direction
+                                                                    : entry_direction(pc.face, ref.square, a, b, side);
+                            if (gather) {
+                                gather_ray(index, q, d);
+                                continue;
+                            }
+                            Collector& c = *out;
                             const Real w = pos.weight * pi_over / (static_cast<Real>(side) * side);
                             c.lines += 1;
                             const auto limit = [&](Vec3 origin, int j) {
@@ -1548,16 +1618,17 @@ namespace bolt {
                             };
                             const auto* sample = view && !view->empty() ? &(*view)[offsets[i] + jpos] : nullptr;
                             // Consume layers in the scalar path's contribution order, including ties.
-                            if (!sample && !paired) {
-                                tree.all_hits(q, d, limit(q, 0), &layers[0]);
-                            } else if (!sample && jpos == 0) {
+                            if (rays.empty() && !sample && !paired) {
+                                tree->all_hits(q, d, limit(q, 0), &layers[0]);
+                            } else if (rays.empty() && !sample && jpos == 0) {
                                 const Vec3 other = face.point(positions[1].st);
-                                tree.paired_hits({q, other}, d, {limit(q, 0), limit(other, 1)}, layers);
+                                tree->paired_hits({q, other}, d, {limit(q, 0), limit(other, 1)}, layers);
                             }
                             const auto j = paired ? jpos : 0;
-                            const auto& hits = sample ? sample->hits : layers[j];
-                            const RayExit& exit = sample ? sample->exit : exits[j];
-                            const bool leaves = sample ? sample->leaves : leaves_at[j];
+                            const TauLayers hits =
+                                !rays.empty() ? ray_layers[index] : TauLayers(sample ? sample->hits : layers[j]);
+                            const RayExit& exit = !rays.empty() ? ray_exits[index] : sample ? sample->exit : exits[j];
+                            const bool leaves = !rays.empty() ? exit.face >= 0 : sample ? sample->leaves : leaves_at[j];
                             crossings.clear();
                             if (start_patch >= 0) {
                                 crossings.push_back({0.0, start_piece, true});
@@ -1583,7 +1654,7 @@ namespace bolt {
                         }
                     }
                 }
-            });
+            };
 
             // THE STATES' OWN LINES (the two-ended quadrature above). Every state with a surface of its
             // own makes `own_count` points of its support (the fragment the point (j + 1/2) / own_count
@@ -1594,21 +1665,11 @@ namespace bolt {
             // is a direction the surface does not hold: its share of the measure is the SINK's, so that
             // the lines of a state sum to its measure. A surface lying in a face keeps the entries'
             // lines (it leaves at once through its face). The states no entry line reached are counted.
-            std::vector<char> reached_by_entries(static_cast<std::size_t>(nA), 0);
-            {
-                const std::vector<Real>& reached = total.arrived;
-                for (int a = 0; a < nA; ++a) {
-                    reached_by_entries[static_cast<std::size_t>(a)] =
-                        reached[static_cast<std::size_t>(a)] > 0.0 ? 1 : 0;
-                    const Patch& P = patches.patch(patches.patch_of_arriving(a));
-                    if (!(reached[static_cast<std::size_t>(a)] > 0.0) && !P.box && P.face < 0) {
-                        tau.unreached_states += 1;
-                    }
-                }
-            }
             const Standing state_lines{kept != nullptr ? &kept->of_state : nullptr, later ? &family : nullptr,
                                        [&](long a) { return again(nin + patches.leaving_of(static_cast<int>(a))); }};
-            in_order(static_cast<long>(nA), &total, state_lines, [&](long a, Collector& c) {
+            const auto from_state = [&](long a, Collector* out) {
+                const bool gather = !out;
+                std::size_t ray = rays.empty() ? 0 : first_ray[nin + a];
                 const int patch_index = patches.patch_of_arriving(static_cast<int>(a));
                 const Patch& P = patches.patch(patch_index);
                 const int l = patches.leaving_of(static_cast<int>(a));
@@ -1619,7 +1680,7 @@ namespace bolt {
                 const Real measure = patches.state_measure(l);
                 const int squares = P.uniform ? K * K : 1;
                 const int own_square = static_cast<int>(a) - patches.arriving_first(patch_index);
-                std::vector<std::pair<Real, int>> hits;
+                TriangleTree::Layers local_hits;
                 std::vector<Crossing> crossings;
                 const Real reach = geometry.reach();
                 Real area = 0.0;
@@ -1665,7 +1726,19 @@ namespace bolt {
                             for (int aa = 0; aa < side; ++aa) {
                                 const Vec2 sq{(iu + (aa + DIRECTION_SHIFT.x) / side) / K,
                                               (iv + (b + DIRECTION_SHIFT.y) / side) / K};
-                                const Vec3 d = face_square_direction(P.uniform ? side_frame : P.frame, sq, true);
+                                const auto index = ray++;
+                                const Vec3 d = !gather && !rays.empty()
+                                                   ? rays[index].direction
+                                                   : face_square_direction(P.uniform ? side_frame : P.frame, sq, true);
+                                if (gather) {
+                                    if (dot(d, side_frame.m) > 0) {
+                                        gather_ray(index, q, d);
+                                    } else {
+                                        rays[index].direction = d;
+                                    }
+                                    continue;
+                                }
+                                Collector& c = *out;
                                 const Real w = measure / static_cast<Real>(squares) / static_cast<Real>(points) /
                                                (static_cast<Real>(side) * side);
                                 if (!(dot(d, side_frame.m) > 0.0)) {
@@ -1675,10 +1748,16 @@ namespace bolt {
                                 }
                                 c.lines += 1;
                                 RayExit exit;
-                                const bool leaves = ray_exit(geometry, q, d, exit);
-                                const Real tmax =
-                                    leaves ? std::max<Real>(exit.distance, 0.0) : std::numeric_limits<Real>::infinity();
-                                tree.all_hits(q, d, tmax, &hits);
+                                if (rays.empty()) {
+                                    const Real limit = ray_exit(geometry, q, d, exit)
+                                                           ? std::max<Real>(exit.distance, 0)
+                                                           : std::numeric_limits<Real>::infinity();
+                                    tree->all_hits(q, d, limit, &local_hits);
+                                } else {
+                                    exit = ray_exits[index];
+                                }
+                                const TauLayers hits = rays.empty() ? TauLayers(local_hits) : ray_layers[index];
+                                const bool leaves = exit.face >= 0;
                                 crossings.clear();
                                 for (const auto& [t, j2] : hits) {
                                     // THE SURFACE THE LINE STARTS ON cannot be met again: a piece is flat, and
@@ -1713,7 +1792,38 @@ namespace bolt {
                         }
                     }
                 }
-            });
+            };
+
+            if (!rays.empty()) {
+                for_all(nin + nA, 32, [&](std::size_t e) {
+                    if (first_ray[e] == first_ray[e + 1]) {
+                        return;
+                    }
+                    if (e < static_cast<std::size_t>(nin)) {
+                        from_entry(e, nullptr);
+                    } else {
+                        from_state(e - nin, nullptr);
+                    }
+                });
+                if (!tracer->trace(scene, world_origin, pieces, cpu_tree, rays, ray_layers)) {
+                    cpu_tree();
+                    rays.clear();
+                }
+            }
+            in_order(nin, &total, entry_lines, [&](long i, Collector& c) { from_entry(i, &c); });
+            std::vector<char> reached_by_entries(static_cast<std::size_t>(nA), 0);
+            {
+                const std::vector<Real>& reached = total.arrived;
+                for (int a = 0; a < nA; ++a) {
+                    reached_by_entries[static_cast<std::size_t>(a)] =
+                        reached[static_cast<std::size_t>(a)] > 0.0 ? 1 : 0;
+                    const Patch& P = patches.patch(patches.patch_of_arriving(a));
+                    if (!(reached[static_cast<std::size_t>(a)] > 0.0) && !P.box && P.face < 0) {
+                        tau.unreached_states += 1;
+                    }
+                }
+            }
+            in_order(nA, &total, state_lines, [&](long a, Collector& c) { from_state(a, &c); });
 
             // The sums G[d, s], by source, in the order of the source and the destination.
             std::vector<Triple> all;
