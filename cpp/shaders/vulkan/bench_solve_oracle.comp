@@ -1,25 +1,119 @@
 #version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
 
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint mode = 0u;
+const uint READBACK = 0u, COPY = 1u, LAUNCH = 2u;
+const uint CSR = 3u, PACKED = 4u, SLICE = 5u, RGB8 = 6u;
 
 layout(std430, binding = 0) readonly buffer Words { uint src[]; };
 layout(std430, binding = 1) writeonly buffer Result { uint dst[]; };
 layout(std430, binding = 2) readonly buffer InputVector { vec4 x[]; };
-layout(std430, binding = 3) writeonly buffer OutputVector { vec4 y[]; };
+layout(std430, binding = 3) buffer OutputVector { vec4 y[]; };
+layout(std430, binding = 4) readonly buffer Records { uvec4 rows[]; };
+layout(std430, binding = 5) readonly buffer RGB { uvec2 rgb[]; };
+layout(std430, binding = 6) readonly buffer Scalar { uint val[]; };
+layout(std430, binding = 7) readonly buffer Lengths { uint lengths[]; };
 
 layout(push_constant) uniform Push {
-    uint count;
+    uint count, extra; // copy vec4 count and tail bytes, or launch size and offset
+    uint b1, b8, b32;
+    uint w1, w8, warps;
+    uint scalar, index_mask, x_mask;
 } pc;
 
-void main() {
-    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
-    if (mode == 0u) {
-        // Production SSBOs do not all have TRANSFER_SRC usage.
-        for (uint i = gl_GlobalInvocationID.x; i < pc.count; i += stride)
-            dst[i] = src[i];
+uint field(uint word, uint i, uint bits) {
+    return bitfieldExtract(word, int((i * bits) & 31u), int(bits));
+}
+
+vec3 product(uint j, uint aux) {
+    if (mode == PACKED || mode == RGB8) {
+        uint low = field(src[j >> 1], j, 16u);
+        if (mode == PACKED) {
+            // Synthetic 3 B stream. A page selector can share the test weight byte.
+            // No read of the original 32-bit index is hidden in this path.
+            uint code = field(val[j >> 2], j, 8u);
+            uint col = (aux & 0xffffffu) + low + ((code & (aux >> 24)) << 16);
+            return (float(code) / 255.0) * x[col].xyz;
+        }
+        // Actual linear U8 decoder. The extra byte preserves all 24 address bits.
+        uint word = pc.scalar != 0u ? field(val[j >> 1], j, 16u) : val[j];
+        uint col = low | ((word & 255u) << 16);
+        vec3 weight = unpackUnorm4x8(word).yzw;
+        if (pc.scalar != 0u) weight = weight.xxx;
+        return (weight * uintBitsToFloat(aux)) * x[col].xyz;
+    }
+
+    uint k = mode == SLICE ? (j & pc.index_mask) : j;
+    uint c = src[k];
+    vec3 weight;
+    if (pc.scalar != 0u) {
+        weight = vec3(unpackHalf2x16(val[k >> 1])[k & 1u]);
     } else {
-        for (uint i = gl_GlobalInvocationID.x; i < pc.count; i += stride)
-            y[i] = x[i];
+        uvec2 w = rgb[k];
+        weight = vec3(unpackHalf2x16(w.x), unpackHalf2x16(w.y).x);
+    }
+    return weight * x[mode == SLICE ? c & pc.x_mask : c].xyz;
+}
+
+void sparse(uint warp) {
+    uint lane = gl_SubgroupInvocationID;
+    uint width = warp < pc.w1 ? 1u : warp < pc.w8 ? 8u : 32u;
+    uint base = width == 1u ? 0u : width == 8u ? pc.b1 : pc.b1 + pc.b8;
+    uint stop = width == 1u ? pc.b1 : width == 8u ? base + pc.b8 : base + pc.b32;
+    uint first = width == 1u ? 0u : width == 8u ? pc.w1 : pc.w8;
+    uint idx = base + ((warp - first) * 32u + lane) / width;
+    uint sub = lane % width;
+    bool valid = idx < stop;
+    uvec4 row = uvec4(0u);
+    if (mode == SLICE) {
+        // Row lengths and one CSR start per warp fit alongside the folded streams.
+        // Reconstruct offsets in bucket order with exactly the production row lengths.
+        uint len = 0u;
+        if (valid) {
+            if (width == 32u) len = lengths[(pc.b1 + pc.b8 + 3u) / 4u + idx - base];
+            else len = field(lengths[idx >> 2], idx, 8u);
+        }
+        uint offset = subgroupExclusiveAdd(sub == width - 1u ? len : 0u);
+        row.x = rows[warp >> 2][warp & 3u] + offset;
+        row.y = row.x + len;
+        // Every grid-stride iteration of a given lane owns its private accumulator.
+        row.z = gl_GlobalInvocationID.x;
+    } else if (valid) {
+        row = rows[idx];
+    }
+    vec3 acc = vec3(0.0);
+    for (uint j = row.x + sub; j < row.y; j += width)
+        acc += product(j, row.w);
+    if (width == 8u) {
+        acc += subgroupShuffleDown(acc, 4);
+        acc += subgroupShuffleDown(acc, 2);
+        acc += subgroupShuffleDown(acc, 1);
+    } else if (width == 32u) {
+        acc = subgroupAdd(acc);
+    }
+    if (valid && sub == 0u)
+        y[row.z] = vec4(y[row.z].xyz + acc, 0.0);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    if (mode == READBACK) {
+        // Production SSBOs do not all have TRANSFER_SRC usage.
+        for (; i < pc.count; i += stride) dst[i] = src[i];
+    } else if (mode == COPY) {
+        for (uint k = i; k < pc.count; k += stride) y[k] = x[k];
+        // Tail words use a separate buffer. An odd word adds one store.
+        if (i < pc.extra / 4u - pc.extra / 8u)
+            dst[i] = i < pc.extra / 8u ? src[i] : pc.count;
+    } else if (mode == LAUNCH) {
+        if (i < pc.count) {
+            uint k = (pc.extra + gl_WorkGroupID.y) * pc.count + i;
+            y[k] = x[k];
+        }
+    } else {
+        for (uint w = i / 32u; w < pc.warps; w += stride / 32u) sparse(w);
     }
 }
