@@ -258,4 +258,52 @@ float target_at(Surface s, Light l, vec2 uv, out float balance) {
 Reservoir empty_res(uint count) {
     return Reservoir(vec2(0), BOLT_INVALID_ID, count, 0.0, 0.0, 0.0, 0.0);
 }
+
+bool similar(Hit center, Hit other, float z) {
+    if (other.tri == BOLT_INVALID_ID || abs(other.z - z) > 0.05 * z) return false;
+    vec3 n = normalize(unpackSnorm4x8(center.shading_normal).xyz);
+    vec3 m = normalize(unpackSnorm4x8(other.shading_normal).xyz);
+    return dot(n, m) >= 0.90 && tris[center.tri].ids0.x == tris[other.tri].ids0.x;
+}
+
+// At a fixed light sample y the MIS partition is M_j b_j(y) / sum_k M_k b_k(y).
+// RIS draws a source with weight M_j W_j target_x(y_j) f_j. Undo f_j on the
+// winner. Its only purpose is to reduce the probability of large transfer ratios.
+// Never gate the source set (including zero-weight draws) on sampled visibility.
+struct Merge {
+    Reservoir selected;
+    float sum, correction, transmission;
+};
+Merge start_merge(Reservoir r) {
+    float tr = r.visible_W < 0.0 ? -1.0 : (r.W > 0.0 ? r.visible_W / r.W : 0.0);
+    return Merge(r, float(r.M) * r.W * r.target, r.balance, tr);
+}
+void merge_source(inout Merge m, Surface s, Reservoir src, float coin, bool test_visibility) {
+    m.selected.M += src.M;
+    if (src.W <= 0.0) return;
+    Light l = lights[src.light];
+    float b;
+    float p = target_at(s, l, src.uv, b);
+    if (p <= 0.0) return;
+    float tr = test_visibility ? visibility(s, l, src.uv) : -1.0;
+    float f = min(1.0, src.balance / b);
+    if (test_visibility) f *= 0.05 + 0.95 * tr;
+    float weight = float(src.M) * src.W * p * f;
+    m.sum += weight;
+    if (coin * m.sum < weight) {
+        m.selected.light = src.light;
+        m.selected.uv = src.uv;
+        m.selected.target = p;
+        m.selected.balance = b;
+        m.correction = src.balance / f;
+        m.transmission = tr;
+    }
+}
+Reservoir finish_merge(Merge m, float denominator) {
+    Reservoir r = m.selected;
+    if (m.sum <= 0.0) return empty_res(r.M);
+    r.W = (m.sum / r.target) * (m.correction / denominator);
+    r.visible_W = m.transmission < 0.0 ? -1.0 : r.W * m.transmission;
+    return r;
+}
 #endif
