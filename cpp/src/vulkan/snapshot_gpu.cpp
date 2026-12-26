@@ -563,7 +563,7 @@ namespace bolt::vk {
             vkCmdPipelineBarrier(cmd, from, to, 0, 1, &b, 0, nullptr, 0, nullptr);
         }
 
-        // One staging allocation and submission for all static scene, field and solver tables.
+        // Share a bounded staging allocation across all static scene, field and solver tables.
         class Upload {
             struct Copy {
                 VkBuffer dst;
@@ -598,19 +598,28 @@ namespace bolt::vk {
                 }
             }
             void submit() const {
+                // Pinning the size of a large frame can cost more than the transfers themselves.
+                // Each immediate submit waits for the GPU before reusing this window.
+                const auto window = std::min<VkDeviceSize>(bytes, 16u << 20);
                 TempBuffer staging{
-                    ctx, ctx.create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                    ctx, ctx.create_buffer(window, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
-                for (const auto& c : copies)
-                    std::memcpy(static_cast<char*>(staging.buf.mapped) + c.offset, c.data, c.size);
-                ctx.immediate_submit([&](VkCommandBuffer cmd) {
-                    for (const auto& c : copies) {
-                        VkBufferCopy region{c.offset, 0, c.size};
-                        vkCmdCopyBuffer(cmd, staging.buf.handle, c.dst, 1, &region);
-                    }
-                    barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
-                });
+                for (VkDeviceSize base = 0; base < bytes; base += window) {
+                    ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                        for (const auto& c : copies) {
+                            const auto begin = std::max(base, c.offset);
+                            const auto end = std::min(base + window, c.offset + c.size);
+                            if (begin >= end)
+                                continue;
+                            VkBufferCopy region{begin - base, begin - c.offset, end - begin};
+                            std::memcpy(static_cast<char*>(staging.buf.mapped) + region.srcOffset,
+                                        static_cast<const char*>(c.data) + region.dstOffset, region.size);
+                            vkCmdCopyBuffer(cmd, staging.buf.handle, c.dst, 1, &region);
+                        }
+                        barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
+                    });
+                }
             }
         };
 
@@ -777,7 +786,9 @@ namespace bolt::vk {
         if (stage != SnapshotStage::Solve) {
             g.info = s.info;
             g.host_cell_tri_offset = s.offsets;
-            g.host_tri_meta = s.triangles;
+            // Only the cell-light mask needs a host mirror. Spots use the saved opaque list.
+            if (s.info.area_light_count && stage != SnapshotStage::Transport)
+                g.host_tri_meta = s.triangles;
             g.host_region_faces = s.region_faces;
             auto& bytes = g.total_vram_bytes;
             upload.add(g.tri_vertices, s.vertices, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | as_input);
