@@ -1,0 +1,38 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#include "hybrid_restir_common.glsl"
+
+vec3 estimate(Surface s, Reservoir r) {
+    if (r.W <= 0.0 || r.visible_W == 0.0) return vec3(0);
+    Light l = lights[r.light];
+    float w = r.visible_W;
+    if (w < 0.0) w = r.W * visibility(s, l, r.uv);
+    float b;
+    return w * contribution(s, l, r.uv, b);
+}
+
+vec3 shade(uvec2 pixel, uint i) {
+    Hit h = hits[i];
+    if (h.tri == BOLT_INVALID_ID || pc.scale == 0.0) return vec3(0);
+    Surface s = surface_at(h, pixel);
+    vec3 local = estimate(s, initial[i]);
+    Reservoir r;
+    if (pc.spatial_passes == 2u) r = previous[i];
+    else if (pc.spatial_passes == 1u) r = spatial[i];
+    else if (pc.use_temporal != 0u) r = temporal[i];
+    else return local;
+    // Retain the already traced local estimate as a second unbiased observation.
+    // A fixed mixture is valid even when the two reservoirs are correlated.
+    return 0.5 * (local + estimate(s, r));
+}
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, pc.cam.dims.xy))) return;
+    uint i = index_of(pixel);
+    vec3 rgb = pc.scale * shade(pixel, i);
+    direct_rgb[3u * i] = rgb.r;
+    direct_rgb[3u * i + 1u] = rgb.g;
+    direct_rgb[3u * i + 2u] = rgb.b;
+}
