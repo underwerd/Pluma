@@ -115,6 +115,8 @@ namespace {
         }
     };
 
+    enum class Method : uint32_t { Nee, Flight, FlightSurface };
+
     // Original Flight bindings used by the separately compiled reference entry point.
     class Reference {
         const VkContext& ctx;
@@ -122,7 +124,8 @@ namespace {
         GpuBuffer rgb{}, counters{};
         struct Push {
             GpuCamera cam;
-            uint32_t spp, reps, bounces, all_lights;
+            uint32_t spp, reps, bounces;
+            Method method;
             uint32_t seed, high, spots, cells;
         };
         static_assert(sizeof(Push) == 112);
@@ -187,8 +190,8 @@ namespace {
             ctx.destroy_buffer(counters);
         }
 
-        Rgb run(GpuCamera cam, uint32_t spp, bool flight, uint32_t seed) {
-            const Push pc{cam, spp, 1, 0, flight, seed, 0, 0, 0};
+        Rgb run(GpuCamera cam, uint32_t spp, Method method, uint32_t seed) {
+            const Push pc{cam, spp, 1, 0, method, seed, 0, 0, 0};
             auto times = ctx.create_profiler(1);
             ctx.immediate_submit([&](VkCommandBuffer cmd) {
                 times.reset(cmd);
@@ -214,8 +217,9 @@ namespace {
             ctx.download_buffer(rgb, result.data(), rgb.size);
             std::array<uint32_t, 4> stats{};
             ctx.download_buffer(counters, stats.data(), sizeof(stats));
+            const char* names[] = {"NEE", "Flight_all", "Flight_surface"};
             std::printf("reference=%s samples=%u ms=%.4f shadow_rays_mod32=%u alpha_queries=%u\n",
-                        flight ? "Flight_all" : "NEE", spp, times.resolve()[0].milliseconds, stats[0], stats[1]);
+                        names[static_cast<unsigned>(method)], spp, times.resolve()[0].milliseconds, stats[0], stats[1]);
             return result;
         }
     };
@@ -383,7 +387,7 @@ namespace {
 
         std::filesystem::create_directories(o.out);
         Reference ref(t);
-        const auto gt = ref.run(cam, o.spp, false, o.di.seed + 1000);
+        const auto gt = ref.run(cam, o.spp, Method::Nee, o.di.seed + 1000);
         check_image(o, "gt", gt, gt);
         const double truth = energy(gt);
         const char* modes[] = {"initial", "spatial", "st16"};
@@ -413,11 +417,12 @@ namespace {
                 passed &= errors[i].report(modes[i], o.trials);
         benchmark(di, cam, o);
         check_record(ctx, di, cam);
-        check_image(o, "nee1", ref.run(cam, 1, false, o.di.seed + 2000), gt);
-        check_image(o, "nee16", ref.run(cam, 16, false, o.di.seed + 3000), gt);
+        check_image(o, "nee1", ref.run(cam, 1, Method::Nee, o.di.seed + 2000), gt);
+        check_image(o, "nee16", ref.run(cam, 16, Method::Nee, o.di.seed + 3000), gt);
         if (o.flight) {
             uint32_t lights = info.area_light_count + info.spot_lamp_count + info.point_lamp_count;
-            check_image(o, "flight_all", ref.run(cam, lights, true, o.di.seed), gt);
+            check_image(o, "flight_all", ref.run(cam, lights, Method::Flight, o.di.seed), gt);
+            check_image(o, "flight_surface", ref.run(cam, lights, Method::FlightSurface, o.di.seed), gt);
         }
         std::printf("rel_mean_lt_1pct=%s\n", passed ? "PASS" : "FAIL");
         return passed ? 0 : 1;
