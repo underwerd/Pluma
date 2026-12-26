@@ -1,0 +1,75 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// Same Ray, Push and 8-layer output ABI as cell_tau_build.comp. Modes C and D
+// use that very shader, with num_nodes zero or the full local tree size.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint MODE = 0u;
+layout(binding = 0) uniform accelerationStructureEXT scene;
+layout(std430, binding = 1) readonly buffer Offsets { uint tri_offset[]; };
+
+struct Ray {
+    vec3 o; float t_min;
+    vec3 d; float t_max;
+};
+struct Hit {
+    float t;
+    uint piece;
+};
+struct Result {
+    uint count;
+    uint recovered;
+    Hit hits[8];
+};
+layout(std430, binding = 2) readonly buffer Rays { Ray rays[]; };
+layout(std430, binding = 6) writeonly buffer Results { Result results[]; };
+layout(std430, binding = 7) writeonly buffer Distances { float closest[]; };
+layout(push_constant) uniform Params {
+    vec3 translation;
+    uint count;
+    uint first_tri;
+    uint num_tri;
+    uint num_nodes;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    Ray r = rays[i];
+    vec3 o = r.o + pc.translation;
+    float limit = min(r.t_max, 3.402823466e38);
+    rayQueryEXT q;
+    if (MODE == 1u) {
+        // Enumerate even on overflow. Never confirm or shorten the segment.
+        rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, 0xff, o, r.t_min, r.d, limit);
+        uint n = 0u;
+        while (rayQueryProceedEXT(q)) {
+            if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+            if (n < 8u) {
+                uint cell = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+                uint id = tri_offset[cell] + rayQueryGetIntersectionPrimitiveIndexEXT(q, false);
+                results[i].hits[n] = Hit(rayQueryGetIntersectionTEXT(q, false), id);
+            }
+            ++n;
+        }
+        results[i].count = n;
+        results[i].recovered = 0u;
+    } else {
+        rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, 0xff, o, r.t_min, r.d, limit);
+        while (rayQueryProceedEXT(q)) {}
+        bool hit = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
+        float t = hit ? rayQueryGetIntersectionTEXT(q, true) : -1.0;
+        if (MODE == 2u) {
+            // Minimal, contiguous store for both bundle orders and both TLASes.
+            closest[i] = t;
+        } else {
+            if (hit) {
+                uint cell = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+                uint id = tri_offset[cell] + rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+                results[i].hits[0] = Hit(t, id);
+            }
+            results[i].count = hit ? 1u : 0u;
+            results[i].recovered = 0u;
+        }
+    }
+}
