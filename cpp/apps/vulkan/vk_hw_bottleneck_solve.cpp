@@ -256,6 +256,99 @@ namespace {
         return m;
     }
 
+
+    using Matrices = std::array<Matrix, 3>;
+    constexpr int samples = 21;
+
+    struct Traffic {
+        Count weight = 0, index = 0, info = 0, gather = 0, update = 0, reduction = 0, publish = 0, flops = 0;
+        Count sparse() const { return weight + index + info + gather + update; }
+        Count round() const { return sparse() + reduction; }
+        Count timed(int rounds) const { return round() * rounds + publish; }
+    };
+
+    U partial_groups(U n) {
+        return std::min(128u, (n + 255) / 256);
+    }
+
+    // Logical device bytes, counting records once per row and the local side of partial D2H copies.
+    Traffic anatomy(const Matrices& matrices, Count n, Count entries, Count in, bool half) {
+        Traffic b;
+        for (const Matrix& m : matrices) {
+            b.weight += m.weight_bytes(half);
+            b.index += 4 * m.nnz();
+            b.info += 16 * m.rows.size();
+            b.gather += 16 * m.nnz();
+            b.update += 32 * m.rows.size();
+            b.flops += 6 * m.nnz() + 3 * m.rows.size();
+        }
+        b.reduction = 80 * n + 64 * partial_groups(n);
+        // Publish walks H by row pointer and reads one IN flag for each unknown.
+        const auto& h = matrices.front();
+        b.publish = 68 * n + 16 * in + 8 * entries + 20 * h.nnz() + h.weight_bytes(half);
+        std::cout << "bytes " << (half ? 16 : 32) << " w=" << b.weight << " col=" << b.index << " info=" << b.info
+                  << " x=" << b.gather << " y=" << b.update << " reduce=" << b.reduction << " publish=" << b.publish
+                  << " round=" << b.round() << " flop=" << b.flops << " oi=" << double(b.flops) / b.round()
+                  << " meta=" << 100.0L * (b.index + b.info) / b.round() << '\n';
+        return b;
+    }
+
+    double relative(const std::vector<Colour>& values, const std::vector<Colour>& ref) {
+        require(values.size() == ref.size(), "field length mismatch");
+        long double error = 0, norm = 0;
+        for (size_t i = 0; i < ref.size(); ++i)
+            for (int c = 0; c < 3; c++) {
+                const long double a = values[i][c], b = ref[i][c];
+                require(std::isfinite(a) && std::isfinite(b), "nonfinite field");
+                error += (a - b) * (a - b);
+                norm += b * b;
+            }
+        require(norm > 0, "null reference field");
+        return std::sqrt(error / norm);
+    }
+
+    GpuSolveResult solve_once(SolverGpu& solver, const Upload& u, const LampSide& lamp, bool download) {
+        GpuSolveOptions opt;
+        opt.check_interval = 4;
+        opt.download_vectors = download;
+        opt.keep_gpu_buffers = false;
+        opt.fp16_weights = u.f.fp16_weights;
+        auto r = solver.solve(u.f, u.t, lamp.S, lamp.laid_in, opt);
+        require(r.rounds < opt.max_rounds && std::isfinite(r.last_change), "unconverged solve");
+        for (const auto* v : {&r.u, &r.xu, &r.in_field})
+            for (const auto& rgb : *v)
+                for (int c = 0; c < 3; ++c)
+                    require(std::isfinite(rgb[c]), "nonfinite solver output");
+        return r;
+    }
+
+    struct Times {
+        std::vector<double> ms;
+        double report(const std::string& name, Count bytes, int rounds) {
+            require(ms.size() == samples, "bad sample count");
+            std::sort(ms.begin(), ms.end());
+            const double t = ms[samples / 2];
+            require(ms.front() > 0 && std::isfinite(ms.back()), "invalid GPU interval");
+            std::cout << "time " << name << " rounds=" << rounds << " bytes=" << bytes << " ms=" << t
+                      << " p25=" << ms[5] << " p75=" << ms[15] << " GBs=" << bytes / (1.e6L * t) << std::endl;
+            return t;
+        }
+    };
+
+    GpuSolveResult benchmark_real(SolverGpu& solver, const Upload& u, const LampSide& lamp, const Traffic& b) {
+        Times times;
+        const auto ref = solve_once(solver, u, lamp, true);
+        for (int i = -3; i < samples; ++i) {
+            auto r = solve_once(solver, u, lamp, false);
+            require(r.rounds == ref.rounds, "unstable round count");
+            if (i >= 0)
+                times.ms.push_back(r.total_gpu_ms);
+        }
+        times.report(u.f.fp16_weights ? "Real-FP16" : "Real-FP32", b.timed(ref.rounds), ref.rounds);
+        return ref;
+    }
+
+
     void audit(const VkContext& ctx, const std::string& name, int n, int k) {
         std::cout << "scene " << name << " n=" << n << " K=" << k << std::endl;
         Upload single(ctx), half(ctx);
@@ -270,6 +363,12 @@ namespace {
         const auto in = std::count(flags.begin(), flags.end(), 1u);
         std::cout << "shape N=" << size << " entries=" << single.t.entry_count << " IN=" << in
                   << " cells=" << single.f.cell_count << std::endl;
+        const auto fp32 = anatomy(matrices, size, single.t.entry_count, in, false);
+        const auto fp16 = anatomy(matrices, size, single.t.entry_count, in, true);
+        SolverGpu solver(ctx);
+        const auto ref = benchmark_real(solver, single, lamp, fp32);
+        const auto packed = benchmark_real(solver, half, lamp, fp16);
+        std::cout << "precision fp16 rel=" << relative(packed.u, ref.u) << std::endl;
     }
 }  // namespace
 
