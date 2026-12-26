@@ -384,3 +384,41 @@ Phase 6 shifts from software optimization to rigorous computer-architecture char
 - **Build**: All **15 Vulkan executables** (`vk_probe`, `vk_scene_check`, `vk_solve_check`, `vk_raster_check`, `vk_material_check`, `vk_read_scene`, `vk_pathtrace`, `vk_render_gaze`, `vk_arch_profile`, `vk_operator_build_check`, `vk_caustic_check`, `vk_snapshot_replay`, `vk_operator_synth_check`, `vk_hw_bottleneck_solve`, `vk_hw_bottleneck_rt`) built with **`0` compiler warnings** (`-Wall -Wextra -Wpedantic`); all **43 SPIR-V modules** compiled with `-O` and validated with `spirv-val --target-env vulkan1.3`.
 - **Backend Layering**: `python3 tools/backend_includes.py` = **`0` violations** (`368 files, 8,535 includes`).
 - **Integrated Genuine Khronos + Sync Validation (`libVkLayer_khronos_validation.so` + `SYNCHRONIZATION_VALIDATION_EXT`)**: **`0` errors / `0` sync hazards / `0` leaks** across `vk_snapshot_replay` (`enclosure`, `workshop`), `vk_operator_synth_check` (`enclosure --audit`), `vk_hw_bottleneck_solve` (`enclosure`), and `vk_hw_bottleneck_rt` (`enclosure`, including multi-queue async sync). Visual replay of `reading_room` (`178` cells, `3,904` lights) and `arcade` (`1.39M` tris) verified artifact-free with bit-exact CRC32 parity.
+
+---
+
+## 11. Phase 7: Universal Real-Time Game-Engine Hybrid GI Prototype (`vk_hybrid_realtime`)
+
+Phase 7 proves end-to-end deployability of Vulkan Pluma inside a real-time game-engine architecture by building four orthogonal GPU-resident hybrid subsystems (`P7-W1..W4`, pure Vulkan 1.3 GLSL 460 + classic `VkRenderPass` + Compute `VK_KHR_ray_query`, `0` backend layering violations) and wiring them together zero-copy in **`vk_hybrid_realtime`**. Detailed standalone verification reports live in [docs/p7_w1_amortized_report.md](p7_w1_amortized_report.md), [docs/p7_w2_restir_report.md](p7_w2_restir_report.md), [docs/p7_w3_actor_report.md](p7_w3_actor_report.md), and [docs/p7_w4_denoiser_report.md](p7_w4_denoiser_report.md).
+
+### 11.1 Four Composable Real-Time Hybrid Subsystems
+
+1. **Amortized Multi-Frame Linear `U8` Pluma GI & Live Relighting (`bolt_vulkan_amortized`, `hybrid_amortized_solve.{hpp,cpp}`, `hybrid_{solve_u8,patch_update}.comp`, `vk_hybrid_amortized_check`)**:
+   - Compresses `F`/`G`/`H` operator weights on GPU to per-row linear `U8` (`unpackUnorm4x8` + FP32 accumulation), reducing total operator table VRAM **`39.61%–57.22%` vs FP32** and **`23.24%–31.54%` vs FP16** (`workshop`: `162.68 MiB`, `reading_room`: `262.38 MiB`, `enclosure`: `4.33 MiB`), with converged field error **`0.0237%–0.0676%`** and **`1.11×–1.42×`** faster per-round speed than FP16 (`workshop`: `0.422 ms/round`).
+   - Runs `k=2` amortized warm-start rounds + GPU cell incident reduction + patch/emission/sky relight in **`0.858 ms/frame`** (`workshop`), **`1.851 ms/frame`** (`reading_room`), and **`0.081 ms/frame`** (`enclosure`) solo on RTX 3090. With optional cached light-group responses + spatial residual calibration, sudden lighting cuts reach **`45.81 dB`** (spot off), **`87.70 dB`** (strip off), **`156.89 dB`** (color tint), and exact black on **frame `+0` (`< 1.0 ms`)**.
+2. **Real-Time Compute ReSTIR DI (`bolt_vulkan_restir`, `hybrid_restir_di.{hpp,cpp}`, `hybrid_restir_{common.glsl,initial.comp,temporal.comp,spatial.comp,shade.comp}`, `vk_hybrid_restir_check`)**:
+   - Power-weighted Walker Alias Table (`O(1)` sampling across area + spot + point lights, `0`-light safe on `arcade`), 4-pass spatiotemporal unbiased MIS resampling with `<= 2` shadow rays/pixel, `16`-trial signed mean bias **`<= 0.23%`** across all scenes (`0` NaN/Inf).
+   - Beats 1-spp NEE by **`+8.24 dB`** (`reading_room`, 3,904 lights) and **`+12.07 dB`** (`workshop`, cutting HDR outliers `8,000 -> 96`). Solo RTX 3090 1080p runtime: **`2.279 ms`** on `reading_room` (**`256×` faster** than `584.01 ms` `O(L)` enumeration), **`2.103 ms`** on `workshop`, **`1.660 ms`** on `enclosure`.
+3. **Dynamic Articulated & Deforming Non-Cell Actor Hybrid Layer (`bolt_vulkan_actor`, `hybrid_dynamic_actor.{hpp,cpp}`, `hybrid_actor_{deform.comp,vis.vert,vis.frag,shade.comp}`, `vk_hybrid_actor_check`)**:
+   - 9,028-triangle articulated walking robot + GPU vertex-deformed waving cape rendered into the solved Pluma room with **ZERO convex-cell, `F`, or `H` rebuilds**.
+   - In-place BLAS refit (`0.095 ms`) + combined TLAS update (`0.016 ms`) + classic `VkRenderPass` (`LOAD_OP_LOAD`, **`0 / 4,147,200`** depth/vis mismatches behind & in front of props) + `RG16F` motion vectors (max reprojection error **`0.0156 px`**) + bidirectional Pluma GI (**`+24.83%–+29.61%`** warm wall color-bleed on neutral armor) + moving floor shadow & contact AO. Solo overhead: **`0.793 ms`** (`workshop`), **`0.511 ms`** (`enclosure`).
+4. **Albedo-Demodulated SVGF + 3-Pass À-Trous Wavelet + YCoCg TAA (`bolt_vulkan_denoiser`, `hybrid_denoiser.{hpp,cpp}`, `hybrid_{gbuffer,svgf_temporal,svgf_atrous,taa}.comp`, `vk_hybrid_denoiser_check`)**:
+   - Beats raw `g=2` in PSNR and linear MAE vs 512-spp `vk_pathtrace` on **all 4 scenes** (`enclosure +4.35 dB / -31.8% MAE`, `reading_room +1.98 dB / -25.5% MAE`, `blog_spheres +0.54 dB / -8.3% MAE`, `workshop +0.27 dB / -4.2% MAE`), retaining **`99.99%`** pegboard / **`98.96%`** brick grout sharpness with zero ghosting on cuts/blackouts/relights.
+   - Solo RTX 3090 1080p total denoiser cost: **`1.277–1.328 ms`**.
+
+### 11.2 Unified 5-Stage Zero-Copy Engine (`vk_hybrid_realtime`, Solo RTX 3090 GPU 1, 1920×1080, `n=8 K=4`, `k=2`, `g=1`)
+
+`vk_hybrid_realtime` chains all subsystems GPU-resident without host readbacks:
+`AmortizedSolverGpu (k=2 U8 GI + patch relight)` → `RasterizerGpu (classic VkRenderPass room vis)` → `FlightReaderGpu (g=1, output_rgb_buffer())` → `HybridDynamicActorGpu (deform + BLAS/TLAS + LOAD_OP_LOAD vis + GI + floor shadow/AO)` → `hybrid_realtime_bridge.comp (0.096 ms vec4/RG16F -> packed RGB/vec2)` → `HybridDenoiserGpu (G-buffer with actor-bit bypass + SVGF + 3-pass À-Trous + YCoCg TAA)`, plus standalone `HybridRestirDiGpu` measurement on the same camera path.
+
+| Scene (`1920×1080`, solo GPU 1) | U8 Table (vs FP16) | Amortized GI (`k=2`) | Room Vis | Flight (`g=1`) | Dynamic Actor (+Bridge) | SVGF + À-Trous + TAA | **Unified Frame Median (`p95`)** | **Real-Time FPS** | Standalone ReSTIR DI |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`enclosure`** (`36.6K` tris, `2` lights, +robot, `60f`) | `4.33 MiB` (`5.64`) | `0.081 ms` | `0.105 ms` | `0.802 ms` | `0.511 ms` (`+0.098`) | `1.277 ms` | **`2.876 ms` (`2.899`)** | **`347.8 FPS`** | `1.660 ms` |
+| **`reading_room`** (`225K` tris, **`3,904` lights**, `30f`) | `262.38 MiB` (`376.0`) | `1.851 ms` | `0.176 ms` | `2.715 ms` | `—` | `1.295 ms` | **`6.082 ms` (`6.701`)** | **`164.4 FPS`** | `2.279 ms` (`256×` vs `O(L)`) |
+| **`workshop`** (`267K` tris, `15` lights, +robot, `60f`) | `162.68 MiB` (`237.6`) | `0.858 ms` | `0.179 ms` | `5.109 ms` | `0.793 ms` (`+0.096`) | `1.328 ms` | **`8.353 ms` (`9.298`)** | **`119.7 FPS`** | `2.103 ms` |
+
+### 11.3 Integrated Main-Branch Verification (All 20 Vulkan Targets, `feat/vulkan`)
+
+- **Build**: All **20 Vulkan executables** (`15` from Phases 1–6 + `vk_hybrid_amortized_check`, `vk_hybrid_restir_check`, `vk_hybrid_actor_check`, `vk_hybrid_denoiser_check`, `vk_hybrid_realtime`) built with **`0` compiler warnings** (`-Wall -Wextra -Wpedantic`); all **61 SPIR-V modules** compiled with `-O` and validated with `spirv-val --target-env vulkan1.3`.
+- **Backend Layering**: `python3 tools/backend_includes.py` = **`0` violations**.
+- **Genuine Khronos + Sync Validation (`libVkLayer_khronos_validation.so` + `SYNCHRONIZATION_VALIDATION_EXT`)**: **`0` errors / `0` sync hazards / `0` leaks / `0` NaN or negative RGB** across all four standalone checkers (`vk_hybrid_{amortized,restir,actor,denoiser}_check`) and the unified 5-stage `vk_hybrid_realtime` engine (`UNIFIED_RT_ZERO_VAL_ERRORS`). Visually inspected across all 4 module galleries and the 6-frame 1080p `workshop` unified storyboard (moving camera + walking robot behind/in front of stools + live Neutral → Twilight Blue → Golden Boost lighting transitions).
