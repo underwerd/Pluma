@@ -1,5 +1,7 @@
 #include "bolt/vulkan/hybrid_dynamic_actor.hpp"
 
+#include "bolt/vulkan/read_gpu.hpp"
+
 #include <cmath>
 #include <numbers>
 
@@ -187,6 +189,19 @@ namespace bolt::vk {
             }
         };
 
+        // Match flight_common.glsl, with bit 0 enabling the solved complement.
+        struct FlightPush {
+            GpuCamera camera{};
+            uint32_t g = 1, reps = 1, bounces = 0, flags = 1;
+            uint32_t unused[4]{};
+        };
+        struct FrameData {
+            GpuCamera previous;
+            VkTransformMatrixKHR model, prior;
+            F4 base_scale;
+        };
+        static_assert(sizeof(FlightPush) == 112 && sizeof(FrameData) == 192);
+
         struct DeformPush {
             VkTransformMatrixKHR transform;
             float phase;
@@ -218,11 +233,23 @@ namespace bolt::vk {
         VkPipeline pipeline{};
         uint32_t vertices = 0, actor_index = 0;
         bool first = true;
+        ComputePipeline bake{}, actor{}, room{};
+        GpuBuffer frame{}, bounds{}, probes{}, colour{}, gi{}, motion{};
+        VkBufferView motion_view{};
+        GpuCamera last_camera{};
+        VkTransformMatrixKHR last_model{};
+
+        void make_lighting(const GpuFlightField& field, const GpuBuffer& rgb);
 
         Impl(const VkContext& c, const GpuScene& s, const GpuVisibilityBuffer& v)
             : ctx(c), scene(s), vis(v), profiler(ctx.create_profiler(8)) {}
 
         ~Impl() {
+            for (auto* p : {&bake, &actor, &room})
+                ctx.destroy_compute_pipeline(*p);
+            vkDestroyBufferView(ctx.device(), motion_view, nullptr);
+            for (auto* b : {&frame, &bounds, &probes, &colour, &gi, &motion})
+                ctx.destroy_buffer(*b);
             vkDestroyPipeline(ctx.device(), pipeline, nullptr);
             vkDestroyPipelineLayout(ctx.device(), layout, nullptr);
             vkDestroyFramebuffer(ctx.device(), framebuffer, nullptr);
@@ -453,6 +480,13 @@ namespace bolt::vk {
         auto& g = *impl_;
         if (cam.width != g.vis.width || cam.height != g.vis.height || !(pose.scale > 0))
             throw std::invalid_argument("Invalid actor camera dimensions or scale");
+        const auto model = pose.transform();
+        const bool cut = reset || g.first;
+        if (g.frame) {
+            FrameData data{
+                cut ? cam : g.last_camera, model, cut ? model : g.last_model, {pose.x, pose.y, pose.z, pose.scale}};
+            g.ctx.upload_buffer(g.frame, &data, sizeof(data));
+        }
         g.ctx.immediate_submit([&](VkCommandBuffer cmd) {
             auto& timer = g.profiler;
             timer.reset(cmd);
@@ -467,9 +501,149 @@ namespace bolt::vk {
             measure("blas_refit_ms", [&] { g.blas.record(g.ctx, cmd, true); });
             measure("combined_tlas_ms", [&] { g.tlas.record(g.ctx, cmd, true); });
             measure("actor_raster_ms", [&] { g.draw(cmd, {cam, pose.transform()}); });
+            if (g.frame) {
+                const FlightPush push{cam};
+                const auto x = (cam.width + 7) / 8, y = (cam.height + 7) / 8;
+                measure("hybrid_actor_shade_ms", [&] {
+                    dispatch(cmd, g.actor, push, x, y);
+                    barrier(cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute, VK_ACCESS_SHADER_WRITE_BIT);
+                });
+                measure("static_shadow_ao_delta_ms", [&] {
+                    dispatch(cmd, g.room, push, x, y);
+                    barrier(cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+                });
+            }
             timer.end(cmd, total);
         });
+        g.last_camera = cam;
+        g.last_model = model;
         g.first = false;
         return g.profiler.resolve();
     }
+
+    void HybridDynamicActorGpu::Impl::make_lighting(const GpuFlightField& field, const GpuBuffer& rgb) {
+        const VkDeviceSize pixels = VkDeviceSize(vis.width) * vis.height;
+        if (frame || !field.grid_descs || !rgb || rgb.size < pixels * 3 * sizeof(float))
+            throw std::invalid_argument("Expected one static field and matching RGB buffer");
+        frame = ctx.create_buffer(sizeof(FrameData), storage,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        std::vector<GpuCellBounds> boxes(scene.info.cell_count);
+        for (const auto& face : scene.host_region_faces) {
+            auto& box = boxes.at(face.cell);
+            for (int k = 0; k < 3; ++k) {
+                const float lo = face.origin[k] + std::min(0.f, face.eu[k]) + std::min(0.f, face.ev[k]);
+                const float hi = face.origin[k] + std::max(0.f, face.eu[k]) + std::max(0.f, face.ev[k]);
+                box.aabb_min[k] = box.aabb_min[3] ? std::min(box.aabb_min[k], lo) : lo;
+                box.aabb_max[k] = box.aabb_min[3] ? std::max(box.aabb_max[k], hi) : hi;
+            }
+            box.aabb_min[3] = 1;
+        }
+        bounds = ctx.create_device_buffer(boxes, storage);
+        constexpr uint32_t nx = 24, ny = 16, nz = 24;
+        probes = ctx.create_buffer(nx * ny * nz * 6 * sizeof(F4), storage, local);
+        constexpr auto output_usage = storage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        colour = ctx.create_buffer(pixels * sizeof(F4), output_usage, local);
+        gi = ctx.create_buffer(pixels * sizeof(F4), output_usage, local);
+        motion = ctx.create_buffer(pixels * sizeof(uint32_t), output_usage | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
+                                   local);
+        VkBufferViewCreateInfo view{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+        view.format = VK_FORMAT_R16G16_SFLOAT;
+        view.buffer = motion.handle;
+        view.range = pixels * sizeof(uint32_t);
+        BOLT_VK_CHECK(vkCreateBufferView(ctx.device(), &view, nullptr, &motion_view));
+
+        const std::pair<uint32_t, const GpuBuffer*> buffers[] = {{2, &scene.info_buf},
+                                                                 {3, &scene.tri_meta},
+                                                                 {4, &scene.materials},
+                                                                 {5, &scene.textures},
+                                                                 {6, &scene.texels},
+                                                                 {7, &scene.srgb_lut},
+                                                                 {9, &scene.area_lights},
+                                                                 {10, &scene.point_lamps},
+                                                                 {11, &scene.spot_lamps},
+                                                                 {12, &scene.directional_lamps},
+                                                                 {13, &scene.sky_rgb},
+                                                                 {14, &scene.cell_tri_offset},
+                                                                 {15, &field.cell_ranges},
+                                                                 {16, &field.patches},
+                                                                 {17, &field.tri_field_irradiance},
+                                                                 {20, &field.grid_descs},
+                                                                 {21, &field.grid_voxel_ptr},
+                                                                 {22, &field.grid_patch_idx},
+                                                                 {31, &curr},
+                                                                 {32, &prev},
+                                                                 {33, &frame},
+                                                                 {34, &bounds},
+                                                                 {35, &probes},
+                                                                 {36, &rgb},
+                                                                 {37, &colour},
+                                                                 {38, &motion},
+                                                                 {39, &gi}};
+        const std::pair<uint32_t, VkAccelerationStructureKHR> trees[] = {
+            {0, scene.scene_tlas.handle}, {29, tlas.as.handle}, {30, scene.region_tlas.handle}};
+        std::vector<VkDescriptorSetLayoutBinding> bindings;
+        auto add = [&](uint32_t slot, VkDescriptorType type) {
+            bindings.push_back({slot, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        };
+        add(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        for (const auto& b : buffers)
+            add(b.first, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        for (const auto& t : trees)
+            add(t.first, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
+
+        auto specialize = [&](ComputePipeline& pipe, uint32_t mode) {
+            const VkSpecializationMapEntry entry{0, 0, sizeof(mode)};
+            const VkSpecializationInfo spec{1, &entry, sizeof(mode), &mode};
+            pipe = ctx.create_compute_pipeline(ctx.shader_path("hybrid_actor_shade.comp.spv"), bindings,
+                                               sizeof(FlightPush), &spec);
+            for (const auto& [slot, buf] : buffers)
+                bind_buffer(ctx.device(), pipe, slot, *buf);
+            VkDescriptorImageInfo image{VK_NULL_HANDLE, vis.vis_image.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = pipe.desc_set;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w.dstBinding = 1;
+            w.pImageInfo = &image;
+            vkUpdateDescriptorSets(ctx.device(), 1, &w, 0, nullptr);
+            w.pImageInfo = nullptr;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+            for (const auto& [slot, handle] : trees) {
+                VkWriteDescriptorSetAccelerationStructureKHR as{
+                    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+                as.accelerationStructureCount = 1;
+                as.pAccelerationStructures = &handle;
+                w.dstBinding = slot;
+                w.pNext = &as;
+                vkUpdateDescriptorSets(ctx.device(), 1, &w, 0, nullptr);
+            }
+        };
+        specialize(bake, 0);
+        specialize(actor, 1);
+        specialize(room, 2);
+        ctx.immediate_submit([&](VkCommandBuffer cmd) {
+            dispatch(cmd, bake, FlightPush{}, nx / 8, ny / 8, nz);
+            barrier(cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute, VK_ACCESS_SHADER_READ_BIT);
+        });
+        ctx.destroy_compute_pipeline(bake);
+    }
+
+    void HybridDynamicActorGpu::bind_flight(const GpuFlightField& field, const GpuBuffer& static_rgb) {
+        impl_->make_lighting(field, static_rgb);
+    }
+
+    const GpuBuffer& HybridDynamicActorGpu::output() const {
+        return impl_->colour;
+    }
+    const GpuBuffer& HybridDynamicActorGpu::indirect() const {
+        return impl_->gi;
+    }
+    const GpuBuffer& HybridDynamicActorGpu::motion() const {
+        return impl_->motion;
+    }
+    VkBufferView HybridDynamicActorGpu::motion_view() const {
+        return impl_->motion_view;
+    }
+
 }  // namespace bolt::vk

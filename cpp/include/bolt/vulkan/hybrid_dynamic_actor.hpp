@@ -7,6 +7,8 @@
 
 namespace bolt::vk {
 
+    struct GpuFlightField;
+
     // Local +X is the walking direction, +Y is up. Translation places the stance sole.
     struct ActorPose {
         float x = 0, y = 0, z = 0, scale = 1;
@@ -32,6 +34,15 @@ namespace bolt::vk {
         ~HybridDynamicActorGpu();
         HybridDynamicActorGpu(const HybridDynamicActorGpu&) = delete;
         HybridDynamicActorGpu& operator=(const HybridDynamicActorGpu&) = delete;
+
+        // Optional lighting. The field and tightly packed linear float RGB storage buffer
+        // remain borrowed until destruction. Update RGB contents after a camera change.
+        // Bake once per static field. Without this call render only updates geometry and visibility.
+        void bind_flight(const GpuFlightField&, const GpuBuffer& static_rgb);
+        const GpuBuffer& output() const;    // vec4 linear RGB, actor field luminance or room contact AO in w
+        const GpuBuffer& indirect() const;  // actor pixels only, vec4 incident GI and world normal.x
+        const GpuBuffer& motion() const;    // RG16F, previous minus current pixel centres
+        VkBufferView motion_view() const;
 
         // Synchronous single-queue submission. Reset history on a camera cut.
         std::vector<TimestampScope> render(const GpuCamera&, const ActorPose&, bool reset_history = false);
