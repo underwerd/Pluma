@@ -1,4 +1,5 @@
 // Headless RT bottleneck experiments. Use --sync-validation separately from timing.
+#include <thread>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -713,6 +714,231 @@ namespace {
         }
     };
 
+    // Transfer once, after the last primary-queue RT test. Queue A retains
+    // only its independent solve allocations. No ownership traffic is timed.
+    void handoff(AuditFrame& f, const VkContext& other) {
+        const auto& ctx = f.ctx;
+        auto& g = f.gpu;
+        auto& h = f.field;
+        const auto src = ctx.queue_family(), dst = other.queue_family();
+        std::vector<VkBufferMemoryBarrier> buffers;
+        std::vector<VkImageMemoryBarrier> images;
+        auto add = [&](const GpuBuffer& b) {
+            if (!b || src == dst)
+                return;
+            VkBufferMemoryBarrier x{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            x.srcQueueFamilyIndex = src;
+            x.dstQueueFamilyIndex = dst;
+            x.buffer = b.handle;
+            x.size = VK_WHOLE_SIZE;
+            x.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            x.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+            buffers.push_back(x);
+        };
+        for (auto b : {g.tri_meta,
+                       g.materials,
+                       g.textures,
+                       g.texels,
+                       g.srgb_lut,
+                       g.rough_tables,
+                       g.area_lights,
+                       g.point_lamps,
+                       g.spot_lamps,
+                       g.directional_lamps,
+                       g.sky_rgb,
+                       g.info_buf,
+                       g.cell_tri_offset,
+                       g.region_face_of_tri,
+                       g.cell_region_tri_offset,
+                       g.scene_tlas.buffer,
+                       g.region_tlas.buffer,
+                       h.cell_ranges,
+                       h.patches,
+                       h.tri_field_irradiance,
+                       h.grid_descs,
+                       h.grid_voxel_ptr,
+                       h.grid_patch_idx,
+                       f.spot.desc_buffer,
+                       f.mask.mask_buffer})
+            add(b);
+        for (auto& b : g.scene_blases)
+            add(b.buffer);
+        for (auto& b : g.region_blases)
+            add(b.buffer);
+        for (auto im : {f.vis.vis_image, f.spot.depth_all, f.spot.depth_opaque}) {
+            if (src == dst)
+                break;
+            VkImageMemoryBarrier x{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            x.srcQueueFamilyIndex = src;
+            x.dstQueueFamilyIndex = dst;
+            x.image = im.handle;
+            x.oldLayout = x.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            auto aspect = im.format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+            x.subresourceRange = {VkImageAspectFlags(aspect), 0, 1, 0, im.layers};
+            x.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            x.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+            images.push_back(x);
+        }
+        auto transfer = [&](VkCommandBuffer cmd) {
+            if (src != dst)
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
+                                     nullptr, uint32_t(buffers.size()), buffers.data(), uint32_t(images.size()),
+                                     images.data());
+        };
+        ctx.immediate_submit(transfer);
+        VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VkSemaphore sem{};
+        BOLT_VK_CHECK(vkCreateSemaphore(ctx.device(), &ci, nullptr, &sem));
+        VkSubmitInfo signal{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        signal.signalSemaphoreCount = 1;
+        signal.pSignalSemaphores = &sem;
+        BOLT_VK_CHECK(vkQueueSubmit(ctx.queue(), 1, &signal, VK_NULL_HANDLE));
+        VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo wait{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        wait.pWaitDstStageMask = &stage;
+        wait.waitSemaphoreCount = 1;
+        wait.pWaitSemaphores = &sem;
+        BOLT_VK_CHECK(vkQueueSubmit(other.queue(), 1, &wait, VK_NULL_HANDLE));
+        other.immediate_submit(transfer);
+        vkDestroySemaphore(ctx.device(), sem, nullptr);
+    }
+
+    struct Interval {
+        double gpu, wall;
+    };
+    using BatchFn = std::function<double(int)>;
+    Interval timed(const BatchFn& fn, int loops) {
+        auto t = Clock::now();
+        double gpu = fn(loops);
+        return {gpu, std::chrono::duration<double, std::milli>(Clock::now() - t).count()};
+    }
+    // Both executors wait for their own Vulkan fences. Start simultaneously
+    // after thread creation, including normal host gaps and convergence checks.
+    void overlap(const char* label, const BatchFn& left, const BatchFn& right, int trials) {
+        std::vector<double> pilots[2];
+        auto until = Clock::now() + std::chrono::milliseconds(800);
+        do {
+            pilots[0].push_back(timed(left, 1).wall);
+            pilots[1].push_back(timed(right, 1).wall);
+        } while (Clock::now() < until || pilots[0].size() < 5);
+        const double target = std::max<double>({20, quantile(pilots[0]), quantile(pilots[1])});
+        auto loops = [&](int i) { return std::clamp(int(std::round(target / quantile(pilots[i]))), 1, 128); };
+        int a = loops(0), b = loops(1);
+        std::vector<double> sa, sb, wa, wb, ca, cb, walls;
+        for (int t = 0; t < trials; ++t) {
+            auto solo = [&]() {
+                auto x = timed(left, a);
+                auto y = timed(right, b);
+                sa.push_back(x.gpu);
+                sb.push_back(y.gpu);
+                wa.push_back(x.wall);
+                wb.push_back(y.wall);
+            };
+            if (!(t & 1))
+                solo();
+            std::promise<void> ready, go;
+            auto start = go.get_future();
+            auto partner = std::async(std::launch::async, [&]() {
+                ready.set_value();
+                start.wait();
+                double gpu = right(b);
+                return std::pair{gpu, Clock::now()};
+            });
+            ready.get_future().wait();
+            auto begin = Clock::now();
+            go.set_value();
+            double gpu = left(a);
+            auto end = Clock::now();
+            auto other = partner.get();
+            ca.push_back(gpu);
+            cb.push_back(other.first);
+            walls.push_back(std::chrono::duration<double, std::milli>(std::max(end, other.second) - begin).count());
+            if (t & 1)
+                solo();
+            std::printf("PAIR %s %d %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n", label, t, sa.back(), sb.back(), wa.back(),
+                        wb.back(), ca.back(), cb.back(), walls.back());
+        }
+        double x = quantile(sa), y = quantile(sb), z = quantile(walls), seq = quantile(wa) + quantile(wb);
+        std::printf("ASYNC %s a=%d b=%d soloA=%.6f soloB=%.6f wallA=%.6f wallB=%.6f concA=%.6f concB=%.6f "
+                    "wall=%.6f gpuOverWall=%.4f speedup=%.4f slowA=%.4f slowB=%.4f lo=%.6f hi=%.6f\n",
+                    label, a, b, x, y, quantile(wa), quantile(wb), quantile(ca), quantile(cb), z, (x + y) / z, seq / z,
+                    quantile(ca) / x, quantile(cb) / y, quantile(walls, 0.1), quantile(walls, 0.9));
+    }
+
+    struct SolveInputs {
+        const VkContext& ctx;
+        GpuCellAssetTable assets;
+        GpuTransportLinks links;
+        explicit SolveInputs(const VkContext& ctx) : ctx(ctx) {}
+        ~SolveInputs() {
+            destroy_transport_links(ctx, links);
+            destroy_cell_assets(ctx, assets);
+        }
+    };
+
+    void async_study(AuditFrame& f, const Options& o, const GpuReadResult& reference) {
+        auto& ctx = f.ctx;
+        if (!ctx.async_queue()) {
+            std::printf("ASYNC unavailable\n");
+            return;
+        }
+        auto other = ctx.async_context();
+        auto& frame = *f.cpu.frame;
+        auto& scene = frame.scene();
+        auto& products = frame.products;
+        auto* relation =
+            products.has(product::KEPT_RELATION) ? &products.get<EntryRelation>(product::KEPT_RELATION) : nullptr;
+        auto& S = products.get<std::vector<Colour>>(product::S);
+        auto& laid = products.get<std::vector<Colour>>(product::LAID_IN);
+        SolveInputs inputs(ctx);
+        inputs.assets = upload_cell_assets(ctx, frame.operators(), scene, relation, true);
+        inputs.links = upload_transport_links(ctx, make_transport(scene), scene, relation, true);
+        SolverGpu solver(ctx);
+        GpuSolveOptions opts;
+        opts.check_interval = 4;
+        opts.fp16_weights = true;
+        opts.keep_gpu_buffers = false;
+        opts.download_vectors = false;
+        auto run_solve = [&]() { return solver.solve(inputs.assets, inputs.links, S, laid, opts); };
+        int rounds = run_solve().rounds;
+        std::printf("SOLVER assets=%llu links=%llu unknowns=%u rounds=%d\n",
+                    (unsigned long long)inputs.assets.vram_bytes, (unsigned long long)inputs.links.vram_bytes,
+                    inputs.assets.unknown_count, rounds);
+        handoff(f, other);
+        TransportBuilderGpu builder(other, f.gpu, scene);
+        auto build = builder.run();
+        FlightReaderGpu reader(other);
+        auto flight = [&]() { return reader.read(f.gpu, f.camera, f.vis, f.field, f.read); };
+        auto partner = flight();
+        require(partner.rgb == reference.rgb, "Flight changed after queue handoff");
+        f.read.download_rgb = false;
+        std::printf("HANDOFF exact=1 transportRays=%llu entries=%u\n", (unsigned long long)build.rays_traced,
+                    build.exposed_out_count);
+        BatchFn solve = [&](int n) {
+            double ms = 0;
+            while (n--) {
+                auto r = run_solve();
+                require(r.rounds == rounds, "solver round count changed");
+                ms += r.total_gpu_ms;
+            }
+            return ms;
+        };
+        BatchFn transport = [&](int n) {
+            double ms = 0;
+            for (auto r : builder.run_batch(n))
+                ms += r.gpu_total_ms;
+            return ms;
+        };
+        BatchFn read = [&](int n) {
+            double ms = 0;
+            while (n--)
+                ms += flight().flight_gpu_ms;
+            return ms;
+        };
+        overlap("transport", solve, transport, o.trials);
+        overlap("flight", solve, read, o.trials);
+    }
+
     void run(AuditFrame& f, const Options& o) {
         FlightReaderGpu reader(f.ctx);
         auto ref = reader.read(f.gpu, f.camera, f.vis, f.field, f.read);
@@ -723,6 +949,7 @@ namespace {
                     (unsigned long long)ref.alpha_pixels, (unsigned long long)ref.metal_pixels,
                     (unsigned long long)ref.sharp_pixels, (unsigned long long)ref.sharp_fallback_pixels, o.trials);
         FlightProbe(f, o).audit(ref);
+        async_study(f, o, ref);
     }
 }  // namespace
 
