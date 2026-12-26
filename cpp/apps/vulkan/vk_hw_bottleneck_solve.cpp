@@ -307,14 +307,19 @@ namespace {
         return std::sqrt(error / norm);
     }
 
-    GpuSolveResult solve_once(SolverGpu& solver, const Upload& u, const LampSide& lamp, bool download) {
+    GpuSolveResult solve_once(SolverGpu& solver, const Upload& u, const LampSide& lamp, bool download, int fixed = 0) {
         GpuSolveOptions opt;
         opt.check_interval = 4;
+        if (fixed) {
+            opt.max_rounds = fixed;
+            opt.stop_tol = -1;
+        }
         opt.download_vectors = download;
         opt.keep_gpu_buffers = false;
         opt.fp16_weights = u.f.fp16_weights;
         auto r = solver.solve(u.f, u.t, lamp.S, lamp.laid_in, opt);
-        require(r.rounds < opt.max_rounds && std::isfinite(r.last_change), "unconverged solve");
+        require((fixed ? r.rounds == fixed : r.rounds < opt.max_rounds) && std::isfinite(r.last_change),
+                "unconverged solve");
         for (const auto* v : {&r.u, &r.xu, &r.in_field})
             for (const auto& rgb : *v)
                 for (int c = 0; c < 3; ++c)
@@ -349,6 +354,92 @@ namespace {
     }
 
 
+    enum class Format { Linear, Log, E4M3 };
+
+    // Unsigned optical values. E4M3FN uses an implicit leading one from 2^-6 up,
+    // seven subnormal levels, ties-to-even and finite saturation at 448.
+    float round_weight(float v, float peak, Format format) {
+        if (!v)
+            return 0;
+        if (format == Format::E4M3) {
+            const int exponent = std::max(-6, std::ilogb(v));
+            const double step = std::ldexp(1.0L, exponent - 3);
+            return float(std::min<double>(448, std::nearbyint(v / step) * step));
+        }
+        const double ratio = double(v) / peak;
+        if (format == Format::Linear)
+            return float(peak * (std::round(ratio * 255) / 255));
+        // Reserve zero. The other 255 levels cover 16 stops below the row maximum.
+        const int code = std::clamp<int>(std::lround(255 + std::log2(ratio) * (254.0L / 16)), 1, 255);
+        return ratio < std::ldexp(1.0L, -17) ? 0 : float(peak * std::exp2((code - 255) * (16.0L / 254)));
+    }
+
+    // A concrete lossless index cost, distinct from the idealized three-byte shader.
+    // Store the initial base in the unused fourth bucket word for all-active solves.
+    void delta_cost(const Matrices& matrices) {
+        Count escapes = 0, indices = 0, channels = 0, rows = 0;
+        for (const auto& m : matrices) {
+            rows += m.rows.size();
+            channels += m.nnz() * (m.id == 'H' ? 1 : 3);
+            indices += m.nnz();
+            for (const Row& r : m.rows) {
+                U previous = m.col[r.begin], decoded = previous;
+                for (U j = r.begin; j < r.end; ++j) {
+                    const U delta = m.col[j] - previous;
+                    const uint16_t code = uint16_t(std::min(delta, 65535u));
+                    if (code == 65535u) {
+                        decoded = m.col[j];
+                        ++escapes;
+                    } else
+                        decoded += code;
+                    require(decoded == m.col[j], "lossy delta");
+                    previous = m.col[j];
+                }
+            }
+        }
+        std::cout << "delta escapes=" << escapes << " bytes=" << 2 * indices + 4 * escapes << " rgb8=" << channels
+                  << " scales=" << 4 * rows << '\n';
+    }
+
+    void precision(SolverGpu& solver, const Upload& u, const LampSide& lamp, const Matrices& matrices,
+                   const GpuSolveResult& ref) {
+        require(round_weight(1.0625, 1, Format::E4M3) == 1 && round_weight(1.1875, 1, Format::E4M3) == 1.25 &&
+                    round_weight(1.f / 1024, 1, Format::E4M3) == 0 && round_weight(500, 500, Format::E4M3) == 448,
+                "E4M3 rounding");
+        delta_cost(matrices);
+        for (auto format : {Format::Linear, Format::Log, Format::E4M3}) {
+            Count lost = 0;
+            for (const Matrix& m : matrices) {
+                if (!m.nnz())
+                    continue;
+                auto values = m.weights;
+                for (const auto& r : m.rows) {
+                    const auto begin = values.begin() + Count(m.width()) * r.begin;
+                    const auto end = values.begin() + Count(m.width()) * r.end;
+                    const float peak = *std::max_element(begin, end);
+                    for (auto it = begin; it != end; ++it) {
+                        const float rounded = round_weight(*it, peak, format);
+                        lost += (*it > 0 && !rounded);
+                        *it = rounded;
+                    }
+                }
+                u.ctx.upload_buffer(layout(u, m.id).weight, values.data(), values.size() * sizeof(float));
+            }
+            auto result = solve_once(solver, u, lamp, true);
+            const double fixed_error = result.rounds == ref.rounds
+                                           ? relative(result.u, ref.u)
+                                           : relative(solve_once(solver, u, lamp, true, ref.rounds).u, ref.u);
+            const char* name = format == Format::Linear ? "linear" : format == Format::Log ? "log" : "e4m3";
+            std::cout << "precision " << name << " rel=" << relative(result.u, ref.u) << " rounds=" << result.rounds
+                      << " fixed=" << fixed_error << " lost=" << lost << std::endl;
+        }
+        for (const Matrix& m : matrices)
+            if (m.nnz())
+                u.ctx.upload_buffer(layout(u, m.id).weight, m.weights.data(), m.weights.size() * sizeof(float));
+        require(relative(solve_once(solver, u, lamp, true).u, ref.u) == 0, "restored solve mismatch");
+    }
+
+
     void audit(const VkContext& ctx, const std::string& name, int n, int k) {
         std::cout << "scene " << name << " n=" << n << " K=" << k << std::endl;
         Upload single(ctx), half(ctx);
@@ -369,6 +460,7 @@ namespace {
         const auto ref = benchmark_real(solver, single, lamp, fp32);
         const auto packed = benchmark_real(solver, half, lamp, fp16);
         std::cout << "precision fp16 rel=" << relative(packed.u, ref.u) << std::endl;
+        precision(solver, single, lamp, matrices, ref);
     }
 }  // namespace
 
