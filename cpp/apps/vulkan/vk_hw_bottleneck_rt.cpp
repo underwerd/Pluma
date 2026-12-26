@@ -318,7 +318,10 @@ namespace {
                 pc.flags |= 8;
         }
 
+        std::map<std::string, ComputePipeline*> variants;
         ComputePipeline& flight(const std::string& name) {
+            if (auto it = variants.find(name); it != variants.end())
+                return *it->second;
             auto& g = f.gpu;
             auto& h = f.field;
             std::vector<VkDescriptorType> types(36, ssbo);
@@ -359,6 +362,7 @@ namespace {
             buffer(p, 28, pc.cells ? f.mask.mask_buffer : dummy);
             for (uint32_t i = 29; i < 36; i++)
                 buffer(p, i, i == 32 ? diag : dummy);
+            variants.emplace(name, &p);
             return p;
         }
 
@@ -409,13 +413,17 @@ namespace {
             };
             // Use the same dispatch for timestamps and device-clock spans.
             double ms = 0;
-            auto until = Clock::now() + std::chrono::milliseconds(800);
+            auto until = Clock::now() + std::chrono::milliseconds(1200);
             do {
-                ms = time_gpu(record);
+                time_gpu([&](VkCommandBuffer cmd) {
+                    for (int k = 0; k < 4; k++)
+                        record(cmd);
+                });
             } while (Clock::now() < until);
-            std::vector<double> p50, p90, p99, longest, ratios, spans, tail;
+            std::vector<double> p50, p90, p99, longest, ratios, spans, tail, in_flight, under_one, gpu_ms;
             for (int j = 0; j < opt.trials; ++j) {
                 ms = time_gpu(record);
+                gpu_ms.push_back(ms);
                 auto stamps = download<uint64_t>(ctx, diag, 2 * nx * ny);
                 std::vector<double> elapsed;
                 uint64_t start = UINT64_MAX, end = 0;
@@ -434,12 +442,21 @@ namespace {
                 longest.push_back(quantile(elapsed, 1.0));
                 ratios.push_back(longest.back() / p50.back());
                 spans.push_back(double(end - start));
-                tail.push_back(double(end - finishes[std::ceil(0.90 * finishes.size()) - 1]) / double(end - start));
+                size_t count = finishes.size();
+                tail.push_back(double(end - finishes[(9 * count + 9) / 10 - 1]) / spans.back());
+                // Two subgroups per workgroup. A finished warp may be waiting
+                // at the end barrier, so this population is an upper bound.
+                double sum = std::accumulate(elapsed.begin(), elapsed.end(), double(0));
+                in_flight.push_back(2 * sum / (spans.back() * sm_count));
+                constexpr size_t limit = (sm_count - 1) / 2;
+                uint64_t cutoff = count > limit ? finishes[count - limit - 1] : start;
+                under_one.push_back(double(end - cutoff) / spans.back());
             }
-            std::printf(
-                "CLOCK %s wg=%u p50=%.0f p90=%.0f p99=%.0f max=%.0f ratio=%.4f span=%.0f tail90=%.5f last_ms=%.6f\n",
-                label, nx * ny, quantile(p50), quantile(p90), quantile(p99), quantile(longest), quantile(ratios),
-                quantile(spans), quantile(tail), ms);
+            std::printf("CLOCK %s wg=%u p50=%.0f p90=%.0f p99=%.0f max=%.0f ratio=%.4f span=%.0f tail90=%.5f "
+                        "avgWarps=%.5f tailUnderOne=%.5f gpu_ms=%.6f\n",
+                        label, nx * ny, quantile(p50), quantile(p90), quantile(p99), quantile(longest),
+                        quantile(ratios), quantile(spans), quantile(tail), quantile(in_flight), quantile(under_one),
+                        quantile(gpu_ms));
         }
         struct Work {
             std::vector<uint32_t> active;
@@ -642,7 +659,7 @@ namespace {
                 barrier(cmd);
             });
             once(Spill);
-            auto warm = Clock::now() + std::chrono::milliseconds(800);
+            auto warm = Clock::now() + std::chrono::milliseconds(1200);
             do {
                 once(Static);
                 once(Compact);
@@ -1191,7 +1208,7 @@ namespace {
                             barrier(cmd);
                         }
                     };
-                    auto until = Clock::now() + std::chrono::milliseconds(total[mode] == 0 ? 150 : 0);
+                    auto until = Clock::now() + std::chrono::milliseconds(total[mode] == 0 ? 300 : 0);
                     do {
                         inputs.time_gpu(run);
                     } while (Clock::now() < until);
@@ -1323,8 +1340,8 @@ namespace {
                     (unsigned long long)ref.alpha_pixels, (unsigned long long)ref.metal_pixels,
                     (unsigned long long)ref.sharp_pixels, (unsigned long long)ref.sharp_fallback_pixels, o.trials);
         FlightProbe(f, o).audit(ref);
-        tau::study(f, o);
         coherence(f, o);
+        tau::study(f, o);
         async_study(f, o, ref);
     }
 }  // namespace
