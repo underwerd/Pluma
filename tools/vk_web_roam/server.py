@@ -290,7 +290,14 @@ class Server:
                 writer.write(frame(8, struct.pack("!H", 1011)))
                 await writer.drain()
         finally:
-            await renderer.close()
+            # A service stop can race with the WebSocket close handshake.
+            # Reap the child even if the connection task is cancelled here.
+            cleanup = asyncio.create_task(renderer.close())
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
 
     async def route(self, reader, writer):
         try:
