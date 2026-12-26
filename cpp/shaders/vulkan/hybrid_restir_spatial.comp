@@ -1,0 +1,56 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#include "hybrid_restir_common.glsl"
+
+Reservoir source(uint i) {
+    if (pc.iteration != 0u) return spatial[i];
+    if (pc.use_temporal != 0u) return temporal[i];
+    return initial[i];
+}
+
+Reservoir resample(uvec2 pixel, uint i) {
+    Hit h = hits[i];
+    if (h.tri == BOLT_INVALID_ID) return empty_res(0u);
+    Surface s = surface_at(h, pixel);
+    Reservoir curr = source(i);
+    Merge m = start_merge(curr);
+    uint disk = stream(i, 2u + pc.iteration);
+    uint coins = stream(i, 4u + pc.iteration);
+    uvec2 accepted[5];
+    uint count = 0u;
+    for (uint k = 0u; k < pc.neighbors; ++k) {
+        vec2 u = random2(disk);
+        float a = 2.0 * BOLT_PI * u.x;
+        ivec2 d = ivec2(round(pc.radius * sqrt(u.y) * vec2(cos(a), sin(a))));
+        uvec2 q = uvec2(ivec2(pixel) + d);
+        if (all(equal(q, pixel)) || any(greaterThanEqual(q, pc.cam.dims.xy))) continue;
+        uint j = index_of(q);
+        Hit neighbor = hits[j];
+        if (!similar(h, neighbor, h.z)) continue;
+        Reservoir r = source(j);
+        accepted[count++] = uvec2(j, r.M);
+        merge_source(m, s, r, random01(coins), pc.test_neighbors != 0u);
+    }
+    if (count == 0u) return curr;
+    if (m.sum <= 0.0) return empty_res(m.selected.M);
+    Light l = lights[m.selected.light];
+    vec3 y = light_position(l, m.selected.uv);
+    float denominator = float(curr.M) * m.selected.balance;
+    for (uint k = 0u; k < count; ++k) {
+        uvec2 v = accepted[k];
+        denominator += float(v.y) * balance_at(l, y, hits[v.x], pc.cam.eye_tanx.xyz);
+    }
+    return finish_merge(m, denominator);
+}
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, pc.cam.dims.xy))) return;
+    uint i = index_of(pixel);
+    Reservoir r = resample(pixel, i);
+    // The previous frame has already been consumed. Keep the temporal history
+    // independent of both spatial iterations to avoid spatial feedback.
+    if (pc.iteration == 0u) spatial[i] = r;
+    else previous[i] = r;
+}
