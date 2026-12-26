@@ -246,7 +246,7 @@ namespace bolt::vk {
 
         std::vector<VkDescriptorSetLayoutBinding> make_flight_bindings() {
             std::vector<VkDescriptorSetLayoutBinding> bindings;
-            bindings.reserve(29);
+            bindings.reserve(32);
             auto add = [&](uint32_t idx, VkDescriptorType type) {
                 VkDescriptorSetLayoutBinding b{};
                 b.binding = idx;
@@ -263,7 +263,9 @@ namespace bolt::vk {
             add(25, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
             add(26, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
             add(27, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            add(28, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+            for (uint32_t b = 28; b <= 31; ++b) {
+                add(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+            }
             return bindings;
         }
 
@@ -433,7 +435,8 @@ namespace bolt::vk {
 
     GpuFlightField upload_flight_field(const VkContext& ctx, const Scene& scene, const Carrier& carrier,
                                        const AssembledScene& /*assembled*/, const FieldSolution& solution,
-                                       const front::Complement* complement, const GpuScene& gpu_scene) {
+                                       const front::Complement* complement, const GpuScene& gpu_scene,
+                                       const Reader* calibration_reader) {
         GpuFlightField out{};
 
         const uint32_t num_cells =
@@ -878,23 +881,39 @@ namespace bolt::vk {
         std::vector<uint32_t> grid_patch_idx;
         build_patch_grid(cell_ranges, patches, grid_descs, grid_voxel_ptr, grid_patch_idx);
 
+        std::vector<GpuPatchField> calibrated;
+        if (calibration_reader && complement && !complement->nothing_turns) {
+            calibrated = patches;
+            out.calibrated_count = calibrate_flight_patches(carrier, *calibration_reader, cell_ranges, calibrated);
+        }
         out.total_patches = static_cast<uint32_t>(patches.size());
         out.total_grid_voxels = static_cast<uint32_t>(grid_voxel_ptr.size() - 1u);
         out.total_grid_refs = static_cast<uint32_t>(grid_patch_idx.size());
-        out.cell_ranges = ctx.create_device_buffer(cell_ranges, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        out.patches = ctx.create_device_buffer(patches, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        out.tri_field_irradiance = ctx.create_device_buffer(tri_field, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        out.grid_descs = ctx.create_device_buffer(grid_descs, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        out.grid_voxel_ptr = ctx.create_device_buffer(grid_voxel_ptr, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        out.grid_patch_idx = ctx.create_device_buffer(grid_patch_idx, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        out.grid_vram_bytes = out.grid_descs.size + out.grid_voxel_ptr.size + out.grid_patch_idx.size;
-        out.vram_bytes = out.cell_ranges.size + out.patches.size + out.tri_field_irradiance.size + out.grid_vram_bytes;
+        try {
+            out.cell_ranges = ctx.create_device_buffer(cell_ranges, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            out.patches = ctx.create_device_buffer(patches, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            out.tri_field_irradiance = ctx.create_device_buffer(tri_field, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            out.grid_descs = ctx.create_device_buffer(grid_descs, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            out.grid_voxel_ptr = ctx.create_device_buffer(grid_voxel_ptr, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            out.grid_patch_idx = ctx.create_device_buffer(grid_patch_idx, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            out.grid_vram_bytes = out.grid_descs.size + out.grid_voxel_ptr.size + out.grid_patch_idx.size;
+            out.vram_bytes = out.cell_ranges.size + out.patches.size + out.tri_field_irradiance.size + out.grid_vram_bytes;
+            if (out.calibrated_count) {
+                out.calibrated_patches = ctx.create_device_buffer(calibrated, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+                out.vram_bytes += out.calibrated_patches.size;
+            }
+        } catch (...) {
+            destroy_flight_field(ctx, out);
+            throw;
+        }
         return out;
     }
 
     void destroy_flight_field(const VkContext& ctx, GpuFlightField& field) {
         ctx.destroy_buffer(field.cell_ranges);
         ctx.destroy_buffer(field.patches);
+        ctx.destroy_buffer(field.calibrated_patches);
+        field.calibrated_count = 0;
         ctx.destroy_buffer(field.tri_field_irradiance);
         ctx.destroy_buffer(field.grid_descs);
         ctx.destroy_buffer(field.grid_voxel_ptr);
@@ -998,12 +1017,14 @@ namespace bolt::vk {
         if (ctx_->device() != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(ctx_->device());
         }
-        ctx_->destroy_compute_pipeline(pipe_diffuse_);
+        for (auto& p : pipelines_) {
+            ctx_->destroy_compute_pipeline(p.diffuse);
+            ctx_->destroy_compute_pipeline(p.alpha);
+            ctx_->destroy_compute_pipeline(p.metal);
+            ctx_->destroy_compute_pipeline(p.sharp);
+            ctx_->destroy_compute_pipeline(p.unified);
+        }
         ctx_->destroy_compute_pipeline(pipe_prepare_);
-        ctx_->destroy_compute_pipeline(pipe_wf_alpha_);
-        ctx_->destroy_compute_pipeline(pipe_wf_metal_);
-        ctx_->destroy_compute_pipeline(pipe_wf_sharp_);
-        ctx_->destroy_compute_pipeline(pipe_read_);
         ctx_->destroy_buffer(out_rgb_buf_);
         ctx_->destroy_buffer(queue_buf_);
         ctx_->destroy_buffer(stats_buf_);
@@ -1054,6 +1075,13 @@ namespace bolt::vk {
         const VkDeviceSize rgb_bytes = static_cast<VkDeviceSize>(W) * H * 3u * sizeof(float);
         ensure_buffers(W, H);
 
+        const auto* caustics = options.use_unfound_caustics ? options.unfound_caustics : nullptr;
+        const bool turned = caustics && !caustics->empty();
+        if (turned && (caustics->triangle_count != scene.info.triangle_count || !caustics->triangles ||
+                       !caustics->samples || (caustics->place_count && !caustics->places))) {
+            throw std::invalid_argument("Flight: invalid caustic buffers for this scene");
+        }
+        const bool calibrated = options.enable_spatial_calibration && field.calibrated_patches;
         auto update_main_descriptors = [&](VkDescriptorSet dst_set) {
             VkWriteDescriptorSetAccelerationStructureKHR as_info{};
             as_info.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
@@ -1079,7 +1107,7 @@ namespace bolt::vk {
                 &scene.sky_rgb,               // 13
                 &scene.cell_tri_offset,       // 14
                 &field.cell_ranges,           // 15
-                &field.patches,               // 16
+                calibrated ? &field.calibrated_patches : &field.patches,  // 16
                 &field.tri_field_irradiance,  // 17
                 &out_rgb_buf_,                // 18
                 &stats_buf_,                  // 19
@@ -1091,7 +1119,7 @@ namespace bolt::vk {
             };
 
             std::array<VkDescriptorBufferInfo, 23> buf_infos{};
-            std::array<VkWriteDescriptorSet, 29> writes{};
+            std::array<VkWriteDescriptorSet, 32> writes{};
 
             writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[0].pNext = &as_info;
@@ -1169,6 +1197,20 @@ namespace bolt::vk {
             writes[28].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[28].pBufferInfo = &cell_mask_bi;
 
+            const std::array<VkDescriptorBufferInfo, 3> turned_buffers{{
+                {turned ? caustics->triangles.handle : dummy_ssbo_.handle, 0, VK_WHOLE_SIZE},
+                {turned ? caustics->samples.handle : dummy_ssbo_.handle, 0, VK_WHOLE_SIZE},
+                {turned && caustics->place_count ? caustics->places.handle : dummy_ssbo_.handle, 0, VK_WHOLE_SIZE},
+            }};
+            for (uint32_t i = 0; i < turned_buffers.size(); ++i) {
+                auto& write = writes[29 + i];
+                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                write.dstSet = dst_set;
+                write.dstBinding = 29 + i;
+                write.descriptorCount = 1;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                write.pBufferInfo = &turned_buffers[i];
+            }
             vkUpdateDescriptorSets(ctx_->device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
         };
 
@@ -1187,35 +1229,43 @@ namespace bolt::vk {
         pc.reps = static_cast<uint32_t>(std::max(1, options.reps));
         pc.max_sharp_bounces = static_cast<uint32_t>(std::max(0, options.max_sharp_bounces));
         const uint32_t split_depth = static_cast<uint32_t>(std::clamp(options.glass_split_depth, 0, 15));
-        pc.flags = (options.use_complement ? 1u : 0u) | (options.enable_spatial_calibration ? 2u : 0u) |
-                   (enable_spot_cull ? 4u : 0u) | (enable_cell_mask ? 8u : 0u) | (split_depth << 8u);
+        pc.flags = (options.use_complement ? 1u : 0u) | (calibrated ? 2u : 0u) |
+                   (enable_spot_cull ? 4u : 0u) | (enable_cell_mask ? 8u : 0u) | (split_depth << 8u) |
+                   (turned ? caustics->place_draws << 16u : 0u);
         pc.stream_lo = static_cast<uint32_t>(options.stream & 0xFFFFFFFFull);
         pc.stream_hi = static_cast<uint32_t>((options.stream >> 32) & 0xFFFFFFFFull);
         pc.spot_shadow_count = enable_spot_cull ? options.spot_shadow_maps->spot_count : 0u;
         pc.cell_mask_count = enable_cell_mask ? options.cell_light_mask->cell_count : 0u;
 
         const bool use_wf = options.use_wavefront;
-        if (use_wf && pipe_diffuse_.pipeline == VK_NULL_HANDLE) {
-            const std::vector<VkDescriptorSetLayoutBinding> main_bindings = make_flight_bindings();
-            pipe_diffuse_ = ctx_->create_compute_pipeline(
-                VkContext::shader_path("flight_diffuse.comp.spv"), main_bindings, sizeof(FlightPushConstants));
-            pipe_wf_alpha_ = ctx_->create_compute_pipeline(
-                VkContext::shader_path("flight_wf_alpha.comp.spv"), main_bindings, sizeof(FlightPushConstants));
-            pipe_wf_metal_ = ctx_->create_compute_pipeline(
-                VkContext::shader_path("flight_wf_metal.comp.spv"), main_bindings, sizeof(FlightPushConstants));
-            pipe_wf_sharp_ = ctx_->create_compute_pipeline(
-                VkContext::shader_path("flight_wf_sharp.comp.spv"), main_bindings, sizeof(FlightPushConstants));
-        } else if (!use_wf && pipe_read_.pipeline == VK_NULL_HANDLE) {
-            const std::vector<VkDescriptorSetLayoutBinding> main_bindings = make_flight_bindings();
-            pipe_read_ = ctx_->create_compute_pipeline(
-                VkContext::shader_path("flight_read.comp.spv"), main_bindings, sizeof(FlightPushConstants));
+        // Specialize once per path. In particular the null path has no caustic branch or buffer loads.
+        const uint32_t mode = !turned ? 0u : (caustics->per_hit ? 2u : 1u);
+        auto& pipes = pipelines_[mode];
+        if (use_wf ? !pipes.sharp.pipeline : !pipes.unified.pipeline) {
+            const auto bindings = make_flight_bindings();
+            const VkSpecializationMapEntry entry{0, 0, sizeof(mode)};
+            const VkSpecializationInfo spec{1, &entry, sizeof(mode), &mode};
+            const auto create = [&](ComputePipeline& pipe, const char* name) {
+                if (!pipe.pipeline) {
+                    pipe = ctx_->create_compute_pipeline(VkContext::shader_path(name), bindings,
+                                                         sizeof(FlightPushConstants), &spec);
+                }
+            };
+            if (use_wf) {
+                create(pipes.diffuse, "flight_diffuse.comp.spv");
+                create(pipes.alpha, "flight_wf_alpha.comp.spv");
+                create(pipes.metal, "flight_wf_metal.comp.spv");
+                create(pipes.sharp, "flight_wf_sharp.comp.spv");
+            } else {
+                create(pipes.unified, "flight_read.comp.spv");
+            }
         }
-        const ComputePipeline& pipe_pass1 = use_wf ? pipe_diffuse_ : pipe_read_;
+        const ComputePipeline& pipe_pass1 = use_wf ? pipes.diffuse : pipes.unified;
         update_main_descriptors(pipe_pass1.desc_set);
         if (use_wf) {
-            update_main_descriptors(pipe_wf_alpha_.desc_set);
-            update_main_descriptors(pipe_wf_metal_.desc_set);
-            update_main_descriptors(pipe_wf_sharp_.desc_set);
+            update_main_descriptors(pipes.alpha.desc_set);
+            update_main_descriptors(pipes.metal.desc_set);
+            update_main_descriptors(pipes.sharp.desc_set);
         }
 
         TimestampProfiler& prof = profiler_;
@@ -1264,10 +1314,10 @@ namespace bolt::vk {
 
                 // Q0: alpha pass-through (may append fallbacks to Q2)
                 s_alpha = prof.begin(cmd, "alpha", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wf_alpha_.pipeline);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wf_alpha_.layout, 0, 1,
-                                        &pipe_wf_alpha_.desc_set, 0, nullptr);
-                vkCmdPushConstants(cmd, pipe_wf_alpha_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.alpha.pipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.alpha.layout, 0, 1,
+                                        &pipes.alpha.desc_set, 0, nullptr);
+                vkCmdPushConstants(cmd, pipes.alpha.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 vkCmdDispatchIndirect(cmd, indirect_buf_.handle, 0);
                 prof.end(cmd, s_alpha, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
@@ -1278,10 +1328,10 @@ namespace bolt::vk {
 
                 // Q1: narrow metallic VNDF (may append fallbacks to Q2)
                 s_metal = prof.begin(cmd, "metal", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wf_metal_.pipeline);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wf_metal_.layout, 0, 1,
-                                        &pipe_wf_metal_.desc_set, 0, nullptr);
-                vkCmdPushConstants(cmd, pipe_wf_metal_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.metal.pipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.metal.layout, 0, 1,
+                                        &pipes.metal.desc_set, 0, nullptr);
+                vkCmdPushConstants(cmd, pipes.metal.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 vkCmdDispatchIndirect(cmd, indirect_buf_.handle, 3u * sizeof(uint32_t));
                 prof.end(cmd, s_metal, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
@@ -1305,10 +1355,10 @@ namespace bolt::vk {
 
                 // Q2: mirror / smooth glass / sharp fallbacks
                 s_sharp = prof.begin(cmd, "sharp", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wf_sharp_.pipeline);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_wf_sharp_.layout, 0, 1,
-                                        &pipe_wf_sharp_.desc_set, 0, nullptr);
-                vkCmdPushConstants(cmd, pipe_wf_sharp_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.sharp.pipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.sharp.layout, 0, 1,
+                                        &pipes.sharp.desc_set, 0, nullptr);
+                vkCmdPushConstants(cmd, pipes.sharp.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 vkCmdDispatchIndirect(cmd, indirect_buf_.handle, 6u * sizeof(uint32_t));
                 prof.end(cmd, s_sharp, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                 prof.end(cmd, s_wf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);

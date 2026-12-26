@@ -56,7 +56,7 @@ layout(push_constant) uniform FlightPushConstants {
     uint g;
     uint reps;
     uint max_sharp_bounces;
-    uint flags;  // bit 0: use_complement, bit 1: spatial_cal, bit 2: spot_shadow_cull, bit 3: cell_light_mask
+    uint flags;  // bits 0..3: C, calibration, spot, mask. 8..11: glass depth. 16..31: place draws.
     uint stream_lo;
     uint stream_hi;
     uint spot_shadow_count;
@@ -401,6 +401,10 @@ vec3 lookup_complement_irradiance(uint cell_id, uint tri_id, vec3 pos, vec3 n_su
 // Direct illumination (NEE): Point, Spot, Directional, Area lights, Sky/Environment
 // ---------------------------------------------------------------------------------------------
 
+#ifndef BOLT_PROJECT_PLACES
+#include "caustics_eval.glsl"
+#endif
+
 uint choose_area_light(float u) {
     uint n = info.counts0.w;
     if (n <= 1u) return 0u;
@@ -594,6 +598,12 @@ vec3 eval_direct_lighting(uint cell_id, uint tri_id, GpuTriangleMeta tm, GpuMate
         direct += sky_acc / float(n_nee_samples);
     }
 
+#ifndef BOLT_PROJECT_PLACES
+    // All queues, including secondary broad hits behind a sharp chain, meet here.
+    if (CAUSTIC_MODE != 0u) {
+        direct += eval_caustics(tri_id, tm, mat, base_rgb, uv, pos, facing, sn, wo, ev_hash);
+    }
+#endif
     return direct;
 }
 

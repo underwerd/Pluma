@@ -172,3 +172,4 @@ endif()
 
 include("${BOLT_ROOT}/src/vulkan/p3_w4_arch.cmake")
 include("${BOLT_ROOT}/src/vulkan/p4_w1_opbuild.cmake")
+include("${BOLT_ROOT}/src/vulkan/p4_w4_caustics.cmake")

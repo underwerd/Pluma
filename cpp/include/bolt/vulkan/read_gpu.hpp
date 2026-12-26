@@ -2,6 +2,7 @@
 // Field Patch Lookup + Optional Spatial Calibration) writing HDR linear RGB image.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -9,6 +10,7 @@
 #include "bolt/backend/carry/carrier.hpp"
 #include "bolt/backend/read/front/complement.hpp"
 #include "bolt/backend/solve/solution.hpp"
+#include "bolt/vulkan/caustics_gpu.hpp"
 #include "bolt/vulkan/context.hpp"
 #include "bolt/vulkan/operators_gpu.hpp"
 #include "bolt/vulkan/raster_gpu.hpp"
@@ -67,6 +69,8 @@ namespace bolt::vk {
         bool use_spot_shadow_cull = true;
         bool use_cell_light_mask = true;
         bool download_rgb = true;  // false: keep HDR output on GPU (zero PCIe stall for warmup/interop)
+        const GpuUnfoundCaustics* unfound_caustics = nullptr;
+        bool use_unfound_caustics = true;
     };
 
     struct GpuReadResult {
@@ -104,12 +108,15 @@ namespace bolt::vk {
         uint32_t total_grid_refs = 0;
         uint64_t grid_vram_bytes = 0;
         uint64_t vram_bytes = 0;
+        GpuBuffer calibrated_patches{};  // optional replacement for binding 16, same grid
+        uint32_t calibrated_count = 0;
     };
 
     // Upload Flight complementary field (from Complement or FieldSolution products) to GPU.
     GpuFlightField upload_flight_field(const VkContext& ctx, const Scene& scene, const Carrier& carrier,
                                        const AssembledScene& assembled, const FieldSolution& solution,
-                                       const front::Complement* complement, const GpuScene& gpu_scene);
+                                       const front::Complement* complement, const GpuScene& gpu_scene,
+                                       const Reader* calibration_reader = nullptr);
     void destroy_flight_field(const VkContext& ctx, GpuFlightField& field);
 
     // Persistent Flight readout executor: pipelines and small fixed buffers are created once,
@@ -132,12 +139,12 @@ namespace bolt::vk {
         void destroy() noexcept;
 
         const VkContext* ctx_ = nullptr;
-        ComputePipeline pipe_diffuse_{};
+        // Lazy specializations for disabled, projected and directional caustics.
+        struct Pipelines {
+            ComputePipeline diffuse{}, alpha{}, metal{}, sharp{}, unified{};
+        };
+        std::array<Pipelines, 3> pipelines_{};
         ComputePipeline pipe_prepare_{};
-        ComputePipeline pipe_wf_alpha_{};
-        ComputePipeline pipe_wf_metal_{};
-        ComputePipeline pipe_wf_sharp_{};
-        ComputePipeline pipe_read_{};
         GpuBuffer out_rgb_buf_{};
         GpuBuffer queue_buf_{};
         GpuBuffer stats_buf_{};
