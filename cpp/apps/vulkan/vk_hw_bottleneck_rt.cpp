@@ -865,6 +865,62 @@ namespace {
                     quantile(ca) / x, quantile(cb) / y, quantile(walls, 0.1), quantile(walls, 0.9));
     }
 
+    // Match the instruction stream and useful bytes while changing only the
+    // number of distinct addresses. Use public GPU time, never infer hit rates.
+    void pressure_controls(AuditFrame& f, const BatchFn& transport, const BatchFn& read, int trials) {
+        Resources r(f.ctx);
+        constexpr uint32_t n = 1u << 18, large = 1u << 24;
+        std::mt19937 random(31);
+        std::vector<uint32_t> payload(large);
+        for (auto& v : payload)
+            v = random();
+        auto& input = r.upload(payload);
+        auto& output = r.allocate(4 * n);
+        auto& dummy = r.allocate(32);
+        std::vector<VkDescriptorType> types(8, ssbo);
+        types.front() = accel;
+        for (uint32_t mode : {3u, 4u}) {
+            auto& p = r.pipeline("bench_rt_multihit.comp", 28, types, mode);
+            // This specialization contains no AS access. Bind a valid descriptor
+            // without using it on the primary queue after handoff.
+            r.tlas(p, f.gpu.scene_tlas);
+            r.buffer(p, 1, input);
+            for (uint32_t i = 2; i <= 6; ++i)
+                r.buffer(p, i, dummy);
+            r.buffer(p, 7, output);
+            for (uint32_t words : {n, large}) {
+                if (mode == 4 && words == n)
+                    continue;
+                std::array<uint32_t, 7> push = {0, 0, 0, n, 0, words - 1, 0};
+                BatchFn pressure = [&](int loops) {
+                    return r.time_gpu([&](VkCommandBuffer cmd) {
+                        bind_compute(cmd, p, push);
+                        for (int j = 0; j < loops; ++j) {
+                            vkCmdDispatch(cmd, groups(n), 1, 1);
+                            barrier(cmd);
+                        }
+                    });
+                };
+                const std::string tag = mode == 4 ? "alu" : words == n ? "ring1" : "ring64";
+                overlap((tag + "_transport").c_str(), pressure, transport, trials);
+                overlap((tag + "_flight").c_str(), pressure, read, trials);
+                auto check = download<float>(f.ctx, output, 32);
+                for (uint32_t i = 0; i < check.size(); ++i) {
+                    uint32_t x = 0;
+                    for (uint32_t k = 0; k < 4; ++k) {
+                        uint32_t sum = i;
+                        for (uint32_t j = k; j < 128; j += 4) {
+                            uint32_t index = (i + j * n) & (words - 1);
+                            sum = sum * 1664525u + (mode == 3 ? payload[index] : index);
+                        }
+                        x ^= sum;
+                    }
+                    require(check[i] == float(x), "traffic control checksum mismatch");
+                }
+            }
+        }
+    }
+
     struct SolveInputs {
         const VkContext& ctx;
         GpuCellAssetTable assets;
@@ -937,6 +993,7 @@ namespace {
         };
         overlap("transport", solve, transport, o.trials);
         overlap("flight", solve, read, o.trials);
+        pressure_controls(f, transport, read, o.trials);
     }
 
     // Mirror the private packing ABI and stackless escape layout in
