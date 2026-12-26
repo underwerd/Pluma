@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 
 #include "bolt/backend/gaze/instrument.hpp"
 #include "bolt/backend/gaze/look.hpp"
@@ -75,6 +76,16 @@ namespace bolt::gaze {
     struct Sources;
     struct Light;
 
+    // First region beyond a source connection's starting face. A coplanar neighbour
+    // takes precedence over this result. Leave first at RETRY for a keyed CPU traversal.
+    struct SourceRay {
+        static constexpr int RETRY = -2;
+        Vec3 origin;
+        int skip;
+        Vec3 direction;
+        int first = RETRY;
+    };
+
     // Optional replacements for a whole batch of looks or a whole light solve. Return false to use the
     // ordinary implementation. Each result belongs to the caller, in the same order and numbering as its input.
     struct Hooks {
@@ -82,6 +93,8 @@ namespace bolt::gaze {
                            std::vector<std::vector<Relation>>&)>
             look_out;
         std::function<bool(World&, const Region&, const Sources&, const GazeCounts&, Light&)> drive;
+        // May run on a beside world while demand waves continue on the main world.
+        std::function<void(const Carrier&, std::span<SourceRay>)> source_regions;
     };
 
     // Throws std::runtime_error, with the last ratios, where the waves do not end within

@@ -237,8 +237,34 @@ namespace bolt::gaze {
                 }
             }
 
+            // The way to a point of a source: the flux a unit of area at x receives, over the density of
+            // the draw.
+            struct Way {
+                Vec3 direction{};
+                Real length = 0;
+                Colour light{};
+                // Of a lamp: the point is on this face of its region. The radiance is in `light` where the piece is
+                // known, not where it is -1.
+                int face = -1, piece = -1;
+                Vec2 st;
+                // The out-entry whose radiance is in `light`.
+                int out = -1;
+            };
+
+            struct Pending {
+                Port in;
+                int lamp;
+                bool seen, near;
+                Real scale;
+                std::uint64_t key;
+                LineSegment leaving;
+                Vec3 x;
+                Way way;
+            };
+
             // The k-th of `draws` draws of a face.
-            Connected draw(const From& from, std::uint64_t face, long k, long draws) const {
+            Connected draw(const From& from, std::uint64_t face, long k, long draws,
+                           std::vector<Pending>* pending) const {
                 const std::uint64_t key = mix64(face) ^ static_cast<std::uint64_t>(k);
                 const auto number = [&](Draw what) { return keyed_uniform(stream_, STREAM_CONNECTIONS, key, what); };
                 Connected out;
@@ -288,13 +314,55 @@ namespace bolt::gaze {
                 const int square = face_square_of(g.frame(), -leaving.direction, cell.geometry.K);
                 out.in = {from.lit->face.cell,
                           from.asset->entries.in_group[static_cast<std::size_t>(p)].first + square};
-                if (sky ? !brings_sky(*from.lit, out.in, x, way.direction, key)
-                        : !brings(*from.lit, lit, out.in, x, way.direction, lamp, key)) {
+                const Real scale = piece.area / (of_piece * probability * static_cast<Real>(draws));
+                const bool near = lit.near.count(lamp) > 0;
+                const Pending draw{out.in, lamp, seen, near, scale, key, leaving, x, way};
+                if (pending) {
+                    pending->push_back(draw);
+                    return out;
+                }
+                return finish(from, draw, SourceRay::RETRY);
+            }
+
+            // For a non-near lamp brings() is true whichever region is first. Ask
+            // for the chord's actual direction (rounded endpoint) in that case.
+            SourceRay query(const Pending& p) const {
+                Vec3 d = p.way.direction;
+                if (!p.near && world_.cell(p.lamp).geometry.has_region()) {
+                    const Vec3 span = (p.x + p.way.length * d) - p.x;
+                    d = length(span) > 0 ? normalize(span) : Vec3{};
+                }
+                return {p.x, p.in.cell, d};
+            }
+
+            Connected finish(const From& from, const Pending& p, int first) const {
+                auto [in, lamp, seen, near, scale, key, leaving, x, way] = p;
+                const auto& source = world_.cell(lamp);
+                const bool sky = !source.geometry.has_region();
+                Connected out;
+                out.in = in;
+                out.sky = sky;
+                out.source = lamp;
+                out.by_lines = seen && world_.asset(lamp).emits_by_lines;
+                const auto& carrier = world_.carrier();
+                if (first != SourceRay::RETRY) {
+                    const Across across = carrier.across(in.cell, leaving.face, x, key);
+                    if (across.cell >= 0) {
+                        first = across.cell;
+                    }
+                }
+                if (sky ? !brings_sky(*from.lit, in, x, way.direction, key, first)
+                        : !brings(*from.lit, near, in, x, way.direction, lamp, key, first)) {
                     return out;
                 }
                 out.tested = true;
-                const Colour passes = segment_transmittance(world_.carrier(), out.in.cell, leaving,
-                                                            x + way.length * way.direction, lamp, key);
+                const Vec3 target = x + way.length * way.direction;
+                // Exactly the one-cell case of segment_transmittance. A lamp may
+                // be inside its cell or the receiver face may itself absorb.
+                const auto& transmit = world_.cell(in.cell).rays.transmit;
+                const Colour passes = !near && !sky && first == lamp && carrier.inside(target) != lamp
+                                          ? (transmit ? transmit(leaving) : Colour{})
+                                          : segment_transmittance(carrier, in.cell, leaving, target, lamp, key);
                 if (!(largest(passes) > 0)) {
                     return out;
                 }
@@ -304,7 +372,7 @@ namespace bolt::gaze {
                     way.out = entry_at(source, asset, way.face, way.st, -way.direction);
                     way.light = way.light * radiance_of(asset, way.out);
                 }
-                out.flux = (piece.area / (of_piece * probability * static_cast<Real>(draws))) * (passes * way.light);
+                out.flux = scale * (passes * way.light);
                 if (history_ && sky) {
                     out.apart[DIRECT] = out.flux;
                 } else if (history_ && way.out >= 0) {
@@ -321,20 +389,6 @@ namespace bolt::gaze {
             }
 
         private:
-            // The way to a point of a source: the flux a unit of area at x receives, over the density of
-            // the draw.
-            struct Way {
-                Vec3 direction{};
-                Real length = 0;
-                Colour light{};
-                // Of a lamp: the point is on this face of its region. The radiance is in `light` where the piece is
-                // known, not where it is -1.
-                int face = -1, piece = -1;
-                Vec2 st;
-                // The out-entry whose radiance is in `light`.
-                int out = -1;
-            };
-
             // Half of the draws go to the lamps the face sees, half to the index, which can draw every lamp but
             // knows nothing of walls (docs/gaze.md 7). `probability`: of the lamp, by either way; -1: none.
             int draw_lamp(const From& from, Real u, Real* probability) const {
@@ -475,10 +529,12 @@ namespace bolt::gaze {
 
             // Whether a connection brings the light of a lamp to the entry along this way (the table of
             // section 7), by whether the lamp is near the piece and another region is met before it.
-            bool brings(const LitFace& face, const LitPiece& piece, Port in, Vec3 x, Vec3 d, int lamp,
-                        std::uint64_t key) const {
-                const int met = first_met(face, in, x, d, key), first = met >= 0 ? met : lamp;
-                const bool near = piece.near.count(lamp) > 0;
+            bool brings(const LitFace& face, bool near, Port in, Vec3 x, Vec3 d, int lamp, std::uint64_t key,
+                        int met) const {
+                if (met == SourceRay::RETRY) {
+                    met = first_met(face, in, x, d, key);
+                }
+                const int first = met >= 0 ? met : lamp;
                 if (first == lamp) {
                     return !near;
                 }
@@ -490,11 +546,13 @@ namespace bolt::gaze {
             }
             // The same of the sky: an asked entry has what it sees of it by its look, and what comes through a cell by
             // its lines, or in the field from a cell that is in the solve.
-            bool brings_sky(const LitFace& face, Port in, Vec3 x, Vec3 d, std::uint64_t key) const {
+            bool brings_sky(const LitFace& face, Port in, Vec3 x, Vec3 d, std::uint64_t key, int first) const {
                 if (!in_the_field(face, in)) {
                     return !face.asked;
                 }
-                const int first = first_met(face, in, x, d, key);
+                if (first == SourceRay::RETRY) {
+                    first = first_met(face, in, x, d, key);
+                }
                 return first >= 0 && region_.joined.count(first) == 0;
             }
             // Whether the entry was asked and takes what comes through a cell in the field.
@@ -536,30 +594,68 @@ namespace bolt::gaze {
             }
         }
         const Connector connector(world, region, from, counts);
-        world.in_parallel(blocks.size(), [&](std::size_t n) {
-            Block b = blocks[n];
+        const auto add = [&](Block& b, const Connected& c) {
+            b.tested += c.tested ? 1 : 0;
+            if (c.by_lines) {
+                b.by_lines.insert(c.source);
+            }
+            if (largest(c.flux) > 0) {
+                b.flux[c.in.entry].add(c.flux);
+                if (c.sky) {
+                    b.sky[c.in.entry].add(c.flux);
+                }
+                for (std::size_t h = 0; counts.history && h < SOLVED; ++h) {
+                    b.apart[c.in.entry][h].add(c.apart[h]);
+                }
+                b.taken.insert(c.source);
+            }
+        };
+        // Bound the working set even at a small source price. Finish each block
+        // in its original draw order, including the compensated history sums.
+        const bool batch = counts.hooks && counts.hooks->source_regions;
+        const auto draw = [&](Block& b, std::vector<Connector::Pending>* pending) {
             const Face face = from[b.face].lit->face;
             const std::uint64_t name =
                 (static_cast<std::uint64_t>(face.cell) << 32) ^ static_cast<std::uint64_t>(face.face);
             for (long k = b.first; k < b.end; ++k) {
-                const Connected c = connector.draw(from[b.face], name, k, draws[b.face]);
-                b.tested += c.tested ? 1 : 0;
-                if (c.by_lines) {
-                    b.by_lines.insert(c.source);
-                }
-                if (largest(c.flux) > 0) {
-                    b.flux[c.in.entry].add(c.flux);
-                    if (c.sky) {
-                        b.sky[c.in.entry].add(c.flux);
-                    }
-                    for (std::size_t h = 0; counts.history && h < SOLVED; ++h) {
-                        b.apart[c.in.entry][h].add(c.apart[h]);
-                    }
-                    b.taken.insert(c.source);
-                }
+                add(b, connector.draw(from[b.face], name, k, draws[b.face], pending));
             }
-            blocks[n] = std::move(b);
-        });
+        };
+        if (!batch) {
+            world.in_parallel(blocks.size(), [&](std::size_t n) {
+                Block b = blocks[n];
+                draw(b, nullptr);
+                blocks[n] = std::move(b);
+            });
+        }
+        for (std::size_t start = 0; batch && start < blocks.size(); start += 128) {
+            const auto size = std::min<std::size_t>(128, blocks.size() - start);
+            std::vector<std::vector<Connector::Pending>> pending(size);
+            world.in_parallel(size, [&](std::size_t n) {
+                pending[n].clear();
+                pending[n].reserve(blocks[start + n].end - blocks[start + n].first);
+                draw(blocks[start + n], &pending[n]);
+            });
+            std::vector<std::size_t> offset(size + 1);
+            for (std::size_t n = 0; n < size; ++n) {
+                offset[n + 1] = offset[n] + pending[n].size();
+            }
+            std::vector<SourceRay> rays(offset.back());
+            in_parallel(size, [&](std::size_t n) {
+                for (std::size_t i = 0; i < pending[n].size(); ++i) {
+                    rays[offset[n] + i] = connector.query(pending[n][i]);
+                }
+            });
+            counts.hooks->source_regions(world.carrier(), rays);
+            world.in_parallel(size, [&](std::size_t n) {
+                // World may restart a block after loading an unseen lamp asset.
+                Block b = blocks[start + n];
+                for (std::size_t i = 0; i < pending[n].size(); ++i) {
+                    add(b, connector.finish(from[b.face], pending[n][i], rays[offset[n] + i].first));
+                }
+                blocks[start + n] = std::move(b);
+            });
+        }
         // The blocks of a face come one after the other: a task adds up those of one face, in their order.
         std::vector<std::size_t> first(from.size() + 1, blocks.size());
         for (std::size_t n = blocks.size(); n-- > 0;) {
