@@ -1,4 +1,6 @@
 // GPU-resident field solver parity & performance certification against CPU bolt::solve (COARSE_NONE).
+// Also certifies persistent SolverGpu multi-frame benchmarks (500 ms warm via keep_gpu_buffers=false, median of 10)
+// and Option 2 active-cell subset parity (compact buckets and ActiveCellMask SSBO vs masked-cell CPU reference).
 // Usage: vk_solve_check [--device N] [--fp16] [--check-interval N] [--warmup|--no-warmup] [scene] [rounds] [n=.. K=.. lp=.. ld=..]
 #include <algorithm>
 #include <chrono>
@@ -9,6 +11,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "bolt/backend/assembly/assemble.hpp"
@@ -36,6 +39,15 @@ namespace {
 
     double ms_since(Clock::time_point t0) {
         return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    }
+
+    double median_of(std::vector<double> v) {
+        if (v.empty()) {
+            return 0.0;
+        }
+        std::sort(v.begin(), v.end());
+        const std::size_t m = v.size() / 2;
+        return (v.size() % 2 != 0) ? v[m] : 0.5 * (v[m - 1] + v[m]);
     }
 
     struct CompareStats {
@@ -334,195 +346,665 @@ namespace {
         bool overall_pass = true;
         const uint32_t n_unknowns = static_cast<uint32_t>(asm_scene.numbering.unknown_count);
 
-        // Benchmark warm-up (untimed): ramp GPU out of idle P8 clocks on real initialized buffers before section A.
-        if (warmup) {
-            bolt::vk::GpuSolveOptions wopts;
-            wopts.max_rounds = 8;
-            wopts.stop_tol = -1.0f;
-            wopts.check_interval = 8;
-            wopts.download_vectors = false;
-            wopts.fp16_weights = fp16;
-            const auto warm_t0 = Clock::now();
-            int warm_iters = 0;
-            double warm_last_gpu_ms = 0.0;
-            do {
-                bolt::vk::GpuSolveResult wres =
-                    bolt::vk::solve_gpu(ctx, assets, links, side.S, side.laid_in, wopts);
-                warm_last_gpu_ms = wres.total_gpu_ms;
-                bolt::vk::destroy_solve_buffers(ctx, wres.buffers);
-                ++warm_iters;
-            } while (ms_since(warm_t0) < 350.0);
-            std::printf("GPU benchmark warm-up (untimed): iters=%d wall_ms=%.2f last_total_gpu_ms=%.4f\n", warm_iters,
-                        ms_since(warm_t0), warm_last_gpu_ms);
-        }
-
-        // A. Main solve at requested --check-interval (natural stop_tol=0).
+        // All solver sections share one persistent SolverGpu (pipelines, pools/sets, command/fence, profiler once).
+        // Scope ends before destroying assets/links so SolverGpu's descriptor sets outlive no referenced buffers.
         {
-            bolt::vk::GpuSolveOptions gopts;
-            gopts.max_rounds = max_rounds;
-            gopts.stop_tol = 0.0f;
-            gopts.check_interval = check_interval;
-            gopts.download_vectors = true;
-            gopts.fp16_weights = fp16;
+            bolt::vk::SolverGpu solver(ctx);
 
-            bolt::vk::GpuSolveResult gres =
-                bolt::vk::solve_gpu(ctx, assets, links, side.S, side.laid_in, gopts);
-            const CompareStats u_st = compare_colour(gres.u, cpu_sol.u);
-            const CompareStats in_st = compare_colour(gres.in_field, cpu_sol.in_field);
-            const CompareStats xu_st = compare_colour(gres.xu, cpu_sol.xu);
-            const std::vector<Colour> b_gpu = download_vec4(ctx, gres.buffers.b, n_unknowns);
-            const CompareStats b_st = compare_colour(b_gpu, b_cpu);
-            const uint64_t nan_total = u_st.nonfinite + xu_st.nonfinite + in_st.nonfinite;
-
-            std::printf("\n[natural stop_tol=0 GPU solve, weights=%s, check_interval=%d]\n", fp16 ? "fp16" : "fp32",
-                        check_interval);
-            std::printf("  rounds: CPU=%d GPU=%d   last_change: CPU=%.9g GPU=%.9g   stop=%.9g\n", cpu_sol.rounds,
-                        gres.rounds, static_cast<double>(cpu_sol.last_change), static_cast<double>(gres.last_change),
-                        static_cast<double>(numerics().solve_stop));
-            std::printf("  u_rel_L2=%.6e  in_rel_L2=%.6e  rel_L2(xu)=%.6e  max_abs_diff(u)=%.6e  rel_L2(b)=%.6e  "
-                        "NaN/Inf=%llu\n",
-                        u_st.rel_l2, in_st.rel_l2, xu_st.rel_l2, u_st.max_abs, b_st.rel_l2,
-                        static_cast<unsigned long long>(nan_total));
-            print_timing_block(gres, cpu_solve_ms, pass_work(assets, links, gres.rounds));
-
-            // With check_interval == 1 natural convergence matches CPU round count (strict rel_tol);
-            // with check_interval > 1 extra batched rounds may run after first crossing stop_tol.
-            const bool ok = (nan_total == 0) &&
-                            (check_interval == 1
-                                 ? (gres.rounds == cpu_sol.rounds && u_st.rel_l2 < rel_tol && in_st.rel_l2 < rel_tol)
-                                 : (u_st.rel_l2 < 5e-2 && in_st.rel_l2 < 5e-2));
-            std::printf("  natural gate (%s): %s\n",
-                        check_interval == 1 ? (fp16 ? "rounds==CPU, rel_L2<1e-3, 0 NaN/Inf"
-                                                   : "rounds==CPU, rel_L2<1e-6, 0 NaN/Inf")
-                                            : "rel_L2<5e-2 (batched overshoot reported), 0 NaN/Inf",
-                        ok ? "PASS" : "FAIL");
-            if (!ok) {
-                overall_pass = false;
-            }
-            bolt::vk::destroy_solve_buffers(ctx, gres.buffers);
-        }
-
-        // B. Exact-round parity vs CPU at CPU round count with requested check_interval (strict fp32/fp16 gate).
-        {
-            bolt::vk::GpuSolveOptions gopts;
-            gopts.max_rounds = std::max(1, cpu_sol.rounds);
-            gopts.stop_tol = -1.0f;
-            gopts.check_interval = check_interval;
-            gopts.download_vectors = true;
-            gopts.fp16_weights = fp16;
-
-            bolt::vk::GpuSolveResult gres =
-                bolt::vk::solve_gpu(ctx, assets, links, side.S, side.laid_in, gopts);
-            const CompareStats u_st = compare_colour(gres.u, cpu_sol.u);
-            const CompareStats in_st = compare_colour(gres.in_field, cpu_sol.in_field);
-            const uint64_t nan_total = u_st.nonfinite + in_st.nonfinite;
-
-            std::printf("\n[exact-round parity vs CPU at R=%d, weights=%s, check_interval=%d]\n", gres.rounds,
-                        fp16 ? "fp16" : "fp32", check_interval);
-            std::printf("  u_rel_L2=%.6e  in_rel_L2=%.6e  rel_L2(xu)=%.6e  max_abs_diff(u)=%.6e  NaN/Inf=%llu\n",
-                        u_st.rel_l2, in_st.rel_l2, compare_colour(gres.xu, cpu_sol.xu).rel_l2, u_st.max_abs,
-                        static_cast<unsigned long long>(nan_total));
-            print_timing_block(gres, cpu_solve_ms, pass_work(assets, links, gres.rounds));
-
-            const bool ok = (gres.rounds == std::max(1, cpu_sol.rounds)) && (u_st.rel_l2 < rel_tol) &&
-                            (in_st.rel_l2 < rel_tol) && (nan_total == 0);
-            std::printf("  parity gate (rounds==CPU, rel_L2(u)<%.0e, rel_L2(in_field)<%.0e, 0 NaN/Inf): %s\n",
-                        rel_tol, rel_tol, ok ? "PASS" : "FAIL");
-            if (!ok) {
-                overall_pass = false;
-            }
-            bolt::vk::destroy_solve_buffers(ctx, gres.buffers);
-        }
-
-        // C. check_interval 1 vs 4 vs 8 invariance (fixed-round bit-exactness + wall speedup).
-        {
-            const int fixed_r = std::max(1, cpu_sol.rounds);
-            const int intervals[3] = {1, 4, 8};
-            std::printf("\n[check_interval 1 vs 4 vs 8: fixed-round R=%d invariance & wall speedup]\n", fixed_r);
-            std::vector<Colour> u_ref, in_ref;
-            double wall_ci1 = 0.0, gpu_ci1 = 0.0;
-            for (int idx = 0; idx < 3; ++idx) {
-                const int ci = intervals[idx];
-                bolt::vk::GpuSolveOptions gopts;
-                gopts.max_rounds = fixed_r;
-                gopts.stop_tol = -1.0f;
-                gopts.check_interval = ci;
-                gopts.download_vectors = true;
-                gopts.fp16_weights = fp16;
-
-                bolt::vk::GpuSolveResult gres =
-                    bolt::vk::solve_gpu(ctx, assets, links, side.S, side.laid_in, gopts);
-                if (ci == 1) {
-                    u_ref = gres.u;
-                    in_ref = gres.in_field;
-                    wall_ci1 = gres.wall_ms;
-                    gpu_ci1 = gres.total_gpu_ms;
-                }
-                const CompareStats u_st = compare_colour(gres.u, u_ref);
-                const CompareStats in_st = compare_colour(gres.in_field, in_ref);
-                const CompareStats u_cpu = compare_colour(gres.u, cpu_sol.u);
-                const uint64_t nan_total = u_st.nonfinite + in_st.nonfinite + u_cpu.nonfinite;
-                const double wall_speedup = gres.wall_ms > 0.0 ? wall_ci1 / gres.wall_ms : 0.0;
-                const double gpu_speedup = gres.total_gpu_ms > 0.0 ? gpu_ci1 / gres.total_gpu_ms : 0.0;
-                const bool ok = (gres.rounds == fixed_r) && (u_st.rel_l2 < 1e-6) && (in_st.rel_l2 < 1e-6) &&
-                                (u_cpu.rel_l2 < rel_tol) && (nan_total == 0);
-                std::printf("  check_interval=%d: rounds=%d  rel_L2(u vs ci=1)=%.6e  rel_L2(in_field vs ci=1)=%.6e  "
-                            "u_rel_L2(vs CPU)=%.6e  in_rel_L2(vs CPU)=%.6e  NaN/Inf=%llu  wall_ms=%.4f  "
-                            "total_gpu_ms=%.4f  wall_speedup=%.2fx  gpu_speedup=%.2fx  gate=%s\n",
-                            ci, gres.rounds, u_st.rel_l2, in_st.rel_l2, u_cpu.rel_l2,
-                            compare_colour(gres.in_field, cpu_sol.in_field).rel_l2,
-                            static_cast<unsigned long long>(nan_total), gres.wall_ms, gres.total_gpu_ms,
-                            wall_speedup, gpu_speedup, ok ? "PASS" : "FAIL");
-                if (!ok) {
-                    overall_pass = false;
-                }
-                bolt::vk::destroy_solve_buffers(ctx, gres.buffers);
+            // P0. keep_gpu_buffers=false ownership contract and working_buffers() view (zero buffer alloc/free).
+            {
+                bolt::vk::GpuSolveOptions p0;
+                p0.max_rounds = std::max(1, cpu_sol.rounds);
+                p0.stop_tol = -1.0f;
+                p0.check_interval = 1;
+                p0.download_vectors = true;
+                p0.keep_gpu_buffers = false;
+                p0.fp16_weights = fp16;
+                const bolt::vk::GpuSolveResult r0 = solver.solve(assets, links, side.S, side.laid_in, p0);
+                const std::vector<Colour> wb_u = download_vec4(ctx, solver.working_buffers().u, n_unknowns);
+                const CompareStats st_u = compare_colour(r0.u, cpu_sol.u);
+                const CompareStats st_w = compare_colour(r0.u, wb_u);
+                const bool ok = r0.buffers.unknown_count == 0u && r0.buffers.u.handle == VK_NULL_HANDLE &&
+                                r0.buffers.xu.handle == VK_NULL_HANDLE && r0.buffers.b.handle == VK_NULL_HANDLE &&
+                                r0.buffers.laid_in.handle == VK_NULL_HANDLE && st_u.rel_l2 < rel_tol &&
+                                st_w.rel_l2 == 0.0 && st_u.nonfinite == 0u;
+                std::printf("\n[P0 persistent SolverGpu keep_gpu_buffers=false ownership & working_buffers]\n");
+                std::printf("  rounds=%d u_rel_L2(vs CPU)=%.6e u_vs_working_buffers_rel_L2=%.6e "
+                            "result.buffers.unknown_count=%u end_to_end_wall_ms=%.4f gate=%s\n",
+                            r0.rounds, st_u.rel_l2, st_w.rel_l2, r0.buffers.unknown_count, r0.end_to_end_wall_ms,
+                            ok ? "PASS" : "FAIL");
+                overall_pass = overall_pass && ok;
             }
 
-            std::printf("\n[check_interval 1 vs 4 vs 8: natural stop_tol=0 convergence]\n");
-            std::vector<Colour> u_nat1, in_nat1;
-            double nat_wall1 = 0.0, nat_gpu1 = 0.0;
-            for (int idx = 0; idx < 3; ++idx) {
-                const int ci = intervals[idx];
+            // Legacy warm-up (explicit harness code only; SolverGpu::solve itself never warms up clocks).
+            if (warmup) {
+                bolt::vk::GpuSolveOptions wopts;
+                wopts.max_rounds = 8;
+                wopts.stop_tol = -1.0f;
+                wopts.check_interval = 8;
+                wopts.download_vectors = false;
+                wopts.keep_gpu_buffers = false;
+                wopts.fp16_weights = fp16;
+                const auto warm_t0 = Clock::now();
+                int warm_iters = 0;
+                double warm_last_gpu_ms = 0.0;
+                do {
+                    const bolt::vk::GpuSolveResult wres = solver.solve(assets, links, side.S, side.laid_in, wopts);
+                    warm_last_gpu_ms = wres.total_gpu_ms;
+                    ++warm_iters;
+                } while (ms_since(warm_t0) < 350.0);
+                std::printf("GPU benchmark warm-up (untimed, persistent SolverGpu): iters=%d wall_ms=%.2f "
+                            "last_total_gpu_ms=%.4f\n",
+                            warm_iters, ms_since(warm_t0), warm_last_gpu_ms);
+            }
+
+            // A. Main solve at requested --check-interval (natural stop_tol=0), owned output buffers.
+            {
                 bolt::vk::GpuSolveOptions gopts;
                 gopts.max_rounds = max_rounds;
                 gopts.stop_tol = 0.0f;
-                gopts.check_interval = ci;
+                gopts.check_interval = check_interval;
                 gopts.download_vectors = true;
+                gopts.keep_gpu_buffers = true;
                 gopts.fp16_weights = fp16;
 
-                bolt::vk::GpuSolveResult gres =
-                    bolt::vk::solve_gpu(ctx, assets, links, side.S, side.laid_in, gopts);
-                if (ci == 1) {
-                    u_nat1 = gres.u;
-                    in_nat1 = gres.in_field;
-                    nat_wall1 = gres.wall_ms;
-                    nat_gpu1 = gres.total_gpu_ms;
-                }
+                bolt::vk::GpuSolveResult gres = solver.solve(assets, links, side.S, side.laid_in, gopts);
                 const CompareStats u_st = compare_colour(gres.u, cpu_sol.u);
                 const CompareStats in_st = compare_colour(gres.in_field, cpu_sol.in_field);
-                const CompareStats u_vs1 = compare_colour(gres.u, u_nat1);
-                const uint64_t nan_total = u_st.nonfinite + in_st.nonfinite;
-                const bool ok = (gres.rounds < max_rounds) && (gres.last_change <= numerics().solve_stop) &&
-                                (nan_total == 0) && (u_vs1.rel_l2 < 1e-2) &&
-                                (ci == 1 ? (u_st.rel_l2 < rel_tol) : true);
-                std::printf("  check_interval=%d: rounds=%d last_change=%.9g  u_rel_L2(vs CPU)=%.6e  "
-                            "in_rel_L2(vs CPU)=%.6e  rel_L2(u vs ci=1)=%.6e  NaN/Inf=%llu  wall_ms=%.4f  "
-                            "total_gpu_ms=%.4f  wall_speedup=%.2fx  gpu_speedup=%.2fx  gate=%s\n",
-                            ci, gres.rounds, static_cast<double>(gres.last_change), u_st.rel_l2, in_st.rel_l2,
-                            u_vs1.rel_l2, static_cast<unsigned long long>(nan_total), gres.wall_ms,
-                            gres.total_gpu_ms, gres.wall_ms > 0.0 ? nat_wall1 / gres.wall_ms : 0.0,
-                            gres.total_gpu_ms > 0.0 ? nat_gpu1 / gres.total_gpu_ms : 0.0, ok ? "PASS" : "FAIL");
+                const CompareStats xu_st = compare_colour(gres.xu, cpu_sol.xu);
+                const std::vector<Colour> b_gpu = download_vec4(ctx, gres.buffers.b, n_unknowns);
+                const CompareStats b_st = compare_colour(b_gpu, b_cpu);
+                const uint64_t nan_total = u_st.nonfinite + xu_st.nonfinite + in_st.nonfinite;
+
+                std::printf("\n[natural stop_tol=0 GPU solve, weights=%s, check_interval=%d]\n",
+                            fp16 ? "fp16" : "fp32", check_interval);
+                std::printf("  rounds: CPU=%d GPU=%d   last_change: CPU=%.9g GPU=%.9g   stop=%.9g\n", cpu_sol.rounds,
+                            gres.rounds, static_cast<double>(cpu_sol.last_change),
+                            static_cast<double>(gres.last_change), static_cast<double>(numerics().solve_stop));
+                std::printf("  u_rel_L2=%.6e  in_rel_L2=%.6e  rel_L2(xu)=%.6e  max_abs_diff(u)=%.6e  rel_L2(b)=%.6e  "
+                            "NaN/Inf=%llu\n",
+                            u_st.rel_l2, in_st.rel_l2, xu_st.rel_l2, u_st.max_abs, b_st.rel_l2,
+                            static_cast<unsigned long long>(nan_total));
+                print_timing_block(gres, cpu_solve_ms, pass_work(assets, links, gres.rounds));
+
+                const bool buffers_ok = gres.buffers.unknown_count == n_unknowns &&
+                                        gres.buffers.u.handle != VK_NULL_HANDLE &&
+                                        gres.buffers.u.handle != solver.working_buffers().u.handle;
+                const bool ok = (nan_total == 0u) && buffers_ok &&
+                                (check_interval == 1
+                                     ? (gres.rounds == cpu_sol.rounds && u_st.rel_l2 < rel_tol &&
+                                        in_st.rel_l2 < rel_tol)
+                                     : (u_st.rel_l2 < 5e-2 && in_st.rel_l2 < 5e-2));
+                std::printf("  natural gate (%s): %s\n",
+                            check_interval == 1 ? (fp16 ? "rounds==CPU, rel_L2<1e-3, 0 NaN/Inf"
+                                                       : "rounds==CPU, rel_L2<1e-6, 0 NaN/Inf")
+                                                : "rel_L2<5e-2 (batched overshoot reported), 0 NaN/Inf",
+                            ok ? "PASS" : "FAIL");
                 if (!ok) {
                     overall_pass = false;
                 }
                 bolt::vk::destroy_solve_buffers(ctx, gres.buffers);
+            }
+
+            // B. Exact-round parity vs CPU at CPU round count with requested check_interval (strict gate).
+            {
+                bolt::vk::GpuSolveOptions gopts;
+                gopts.max_rounds = std::max(1, cpu_sol.rounds);
+                gopts.stop_tol = -1.0f;
+                gopts.check_interval = check_interval;
+                gopts.download_vectors = true;
+                gopts.keep_gpu_buffers = true;
+                gopts.fp16_weights = fp16;
+
+                bolt::vk::GpuSolveResult gres = solver.solve(assets, links, side.S, side.laid_in, gopts);
+                const CompareStats u_st = compare_colour(gres.u, cpu_sol.u);
+                const CompareStats in_st = compare_colour(gres.in_field, cpu_sol.in_field);
+                const uint64_t nan_total = u_st.nonfinite + in_st.nonfinite;
+
+                std::printf("\n[exact-round parity vs CPU at R=%d, weights=%s, check_interval=%d]\n", gres.rounds,
+                            fp16 ? "fp16" : "fp32", check_interval);
+                std::printf("  u_rel_L2=%.6e  in_rel_L2=%.6e  rel_L2(xu)=%.6e  max_abs_diff(u)=%.6e  NaN/Inf=%llu\n",
+                            u_st.rel_l2, in_st.rel_l2, compare_colour(gres.xu, cpu_sol.xu).rel_l2, u_st.max_abs,
+                            static_cast<unsigned long long>(nan_total));
+                print_timing_block(gres, cpu_solve_ms, pass_work(assets, links, gres.rounds));
+
+                const bool ok = (gres.rounds == std::max(1, cpu_sol.rounds)) && (u_st.rel_l2 < rel_tol) &&
+                                (in_st.rel_l2 < rel_tol) && (nan_total == 0u);
+                std::printf("  parity gate (rounds==CPU, rel_L2(u)<%.0e, rel_L2(in_field)<%.0e, 0 NaN/Inf): %s\n",
+                            rel_tol, rel_tol, ok ? "PASS" : "FAIL");
+                if (!ok) {
+                    overall_pass = false;
+                }
+                bolt::vk::destroy_solve_buffers(ctx, gres.buffers);
+            }
+
+            // Free function solve_gpu backwards-compatibility (calls SolverGpu internally, default keep=true).
+            {
+                bolt::vk::GpuSolveOptions fopts;
+                fopts.max_rounds = std::max(1, cpu_sol.rounds);
+                fopts.stop_tol = -1.0f;
+                fopts.check_interval = 1;
+                fopts.download_vectors = true;
+                fopts.fp16_weights = fp16;
+                bolt::vk::GpuSolveResult fres =
+                    bolt::vk::solve_gpu(ctx, assets, links, side.S, side.laid_in, fopts);
+                const CompareStats u_st = compare_colour(fres.u, cpu_sol.u);
+                const bool ok = fres.buffers.unknown_count == n_unknowns &&
+                                fres.buffers.u.handle != VK_NULL_HANDLE && fres.rounds == std::max(1, cpu_sol.rounds) &&
+                                u_st.rel_l2 < rel_tol && u_st.nonfinite == 0u;
+                std::printf("  free solve_gpu backwards-compat (default keep_gpu_buffers=true): buffers=%u "
+                            "u_rel_L2=%.6e gate=%s\n",
+                            fres.buffers.unknown_count, u_st.rel_l2, ok ? "PASS" : "FAIL");
+                overall_pass = overall_pass && ok;
+                bolt::vk::destroy_solve_buffers(ctx, fres.buffers);
+            }
+
+            // C. check_interval 1 vs 4 vs 8 invariance (fixed-round + natural stop_tol=0).
+            {
+                const int fixed_r = std::max(1, cpu_sol.rounds);
+                const int intervals[3] = {1, 4, 8};
+                std::printf("\n[check_interval 1 vs 4 vs 8: fixed-round R=%d invariance & wall speedup]\n", fixed_r);
+                std::vector<Colour> u_ref, in_ref;
+                double wall_ci1 = 0.0, gpu_ci1 = 0.0;
+                for (int idx = 0; idx < 3; ++idx) {
+                    const int ci = intervals[idx];
+                    bolt::vk::GpuSolveOptions gopts;
+                    gopts.max_rounds = fixed_r;
+                    gopts.stop_tol = -1.0f;
+                    gopts.check_interval = ci;
+                    gopts.download_vectors = true;
+                    gopts.keep_gpu_buffers = true;
+                    gopts.fp16_weights = fp16;
+
+                    bolt::vk::GpuSolveResult gres = solver.solve(assets, links, side.S, side.laid_in, gopts);
+                    if (ci == 1) {
+                        u_ref = gres.u;
+                        in_ref = gres.in_field;
+                        wall_ci1 = gres.wall_ms;
+                        gpu_ci1 = gres.total_gpu_ms;
+                    }
+                    const CompareStats u_st = compare_colour(gres.u, u_ref);
+                    const CompareStats in_st = compare_colour(gres.in_field, in_ref);
+                    const CompareStats u_cpu = compare_colour(gres.u, cpu_sol.u);
+                    const uint64_t nan_total = u_st.nonfinite + in_st.nonfinite + u_cpu.nonfinite;
+                    const double wall_speedup = gres.wall_ms > 0.0 ? wall_ci1 / gres.wall_ms : 0.0;
+                    const double gpu_speedup = gres.total_gpu_ms > 0.0 ? gpu_ci1 / gres.total_gpu_ms : 0.0;
+                    const bool ok = (gres.rounds == fixed_r) && (u_st.rel_l2 < 1e-6) && (in_st.rel_l2 < 1e-6) &&
+                                    (u_cpu.rel_l2 < rel_tol) && (nan_total == 0u);
+                    std::printf("  check_interval=%d: rounds=%d  rel_L2(u vs ci=1)=%.6e  rel_L2(in_field vs ci=1)=%.6e  "
+                                "u_rel_L2(vs CPU)=%.6e  in_rel_L2(vs CPU)=%.6e  NaN/Inf=%llu  wall_ms=%.4f  "
+                                "total_gpu_ms=%.4f  wall_speedup=%.2fx  gpu_speedup=%.2fx  gate=%s\n",
+                                ci, gres.rounds, u_st.rel_l2, in_st.rel_l2, u_cpu.rel_l2,
+                                compare_colour(gres.in_field, cpu_sol.in_field).rel_l2,
+                                static_cast<unsigned long long>(nan_total), gres.wall_ms, gres.total_gpu_ms,
+                                wall_speedup, gpu_speedup, ok ? "PASS" : "FAIL");
+                    if (!ok) {
+                        overall_pass = false;
+                    }
+                    bolt::vk::destroy_solve_buffers(ctx, gres.buffers);
+                }
+
+                std::printf("\n[check_interval 1 vs 4 vs 8: natural stop_tol=0 convergence]\n");
+                std::vector<Colour> u_nat1, in_nat1;
+                double nat_wall1 = 0.0, nat_gpu1 = 0.0;
+                for (int idx = 0; idx < 3; ++idx) {
+                    const int ci = intervals[idx];
+                    bolt::vk::GpuSolveOptions gopts;
+                    gopts.max_rounds = max_rounds;
+                    gopts.stop_tol = 0.0f;
+                    gopts.check_interval = ci;
+                    gopts.download_vectors = true;
+                    gopts.keep_gpu_buffers = true;
+                    gopts.fp16_weights = fp16;
+
+                    bolt::vk::GpuSolveResult gres = solver.solve(assets, links, side.S, side.laid_in, gopts);
+                    if (ci == 1) {
+                        u_nat1 = gres.u;
+                        in_nat1 = gres.in_field;
+                        nat_wall1 = gres.wall_ms;
+                        nat_gpu1 = gres.total_gpu_ms;
+                    }
+                    const CompareStats u_st = compare_colour(gres.u, cpu_sol.u);
+                    const CompareStats in_st = compare_colour(gres.in_field, cpu_sol.in_field);
+                    const CompareStats u_vs1 = compare_colour(gres.u, u_nat1);
+                    const uint64_t nan_total = u_st.nonfinite + in_st.nonfinite;
+                    const bool ok = (gres.rounds < max_rounds) && (gres.last_change <= numerics().solve_stop) &&
+                                    (nan_total == 0u) && (u_vs1.rel_l2 < 1e-2) &&
+                                    (ci == 1 ? (u_st.rel_l2 < rel_tol) : true);
+                    std::printf("  check_interval=%d: rounds=%d last_change=%.9g  u_rel_L2(vs CPU)=%.6e  "
+                                "in_rel_L2(vs CPU)=%.6e  rel_L2(u vs ci=1)=%.6e  NaN/Inf=%llu  wall_ms=%.4f  "
+                                "total_gpu_ms=%.4f  wall_speedup=%.2fx  gpu_speedup=%.2fx  gate=%s\n",
+                                ci, gres.rounds, static_cast<double>(gres.last_change), u_st.rel_l2, in_st.rel_l2,
+                                u_vs1.rel_l2, static_cast<unsigned long long>(nan_total), gres.wall_ms,
+                                gres.total_gpu_ms, gres.wall_ms > 0.0 ? nat_wall1 / gres.wall_ms : 0.0,
+                                gres.total_gpu_ms > 0.0 ? nat_gpu1 / gres.total_gpu_ms : 0.0,
+                                ok ? "PASS" : "FAIL");
+                    if (!ok) {
+                        overall_pass = false;
+                    }
+                    bolt::vk::destroy_solve_buffers(ctx, gres.buffers);
+                }
+            }
+
+            // D. Persistent SolverGpu multi-frame benchmark: >=500 ms warm via keep_gpu_buffers=false, median of 10.
+            {
+                bolt::vk::GpuSolveOptions bopts;
+                bopts.max_rounds = max_rounds;
+                bopts.stop_tol = 0.0f;
+                bopts.check_interval = 4;
+                bopts.download_vectors = false;
+                bopts.keep_gpu_buffers = false;
+                bopts.fp16_weights = fp16;
+
+                const auto warm_t0 = Clock::now();
+                int warm_iters = 0;
+                double warm_ms = 0.0;
+                double warm_last_gpu_ms = 0.0;
+                do {
+                    const bolt::vk::GpuSolveResult wr = solver.solve(assets, links, side.S, side.laid_in, bopts);
+                    warm_last_gpu_ms = wr.total_gpu_ms;
+                    ++warm_iters;
+                    warm_ms = ms_since(warm_t0);
+                } while (warm_ms < 500.0);
+
+                double gpu_s[10], wall_s[10], e2e_s[10], tr_s[10], cell_s[10], rel_s[10], red_s[10];
+                bool ownership_ok = true, rounds_same = true;
+                int ref_rounds = -1;
+                for (int i = 0; i < 10; ++i) {
+                    const bolt::vk::GpuSolveResult r = solver.solve(assets, links, side.S, side.laid_in, bopts);
+                    gpu_s[i] = r.total_gpu_ms;
+                    wall_s[i] = r.wall_ms;
+                    e2e_s[i] = r.end_to_end_wall_ms;
+                    tr_s[i] = r.transport_gpu_ms;
+                    cell_s[i] = r.cell_apply_gpu_ms;
+                    rel_s[i] = r.relation_gpu_ms;
+                    red_s[i] = r.reduce_gpu_ms;
+                    if (i == 0) {
+                        ref_rounds = r.rounds;
+                    } else if (r.rounds != ref_rounds) {
+                        rounds_same = false;
+                    }
+                    if (r.buffers.unknown_count != 0u || r.buffers.u.handle != VK_NULL_HANDLE ||
+                        r.buffers.b.handle != VK_NULL_HANDLE) {
+                        ownership_ok = false;
+                    }
+                }
+
+                auto med10 = [](const double* a) {
+                    return median_of(std::vector<double>(a, a + 10));
+                };
+                const double med_gpu = med10(gpu_s);
+                const double med_wall = med10(wall_s);
+                const double med_e2e = med10(e2e_s);
+                const double med_tr = med10(tr_s), med_cell = med10(cell_s), med_rel = med10(rel_s),
+                             med_red = med10(red_s);
+                std::vector<double> sorted_gpu(gpu_s, gpu_s + 10);
+                std::sort(sorted_gpu.begin(), sorted_gpu.end());
+
+                double target_hi = 0.0, gate_ceiling = 0.0;
+                const char* target_label = "n/a";
+                if (scene_name == "enclosure") {
+                    target_hi = 2.0;
+                    gate_ceiling = 3.0;
+                    target_label = "~1.0-2.0 ms";
+                } else if (scene_name == "blog_spheres") {
+                    target_hi = fp16 ? 2.1 : 2.6;
+                    gate_ceiling = 3.2;
+                    target_label = fp16 ? "~1.5-2.0 ms" : "~1.5-2.6 ms (fp32)";
+                } else if (scene_name == "workshop") {
+                    target_hi = fp16 ? 15.0 : 19.0;
+                    gate_ceiling = fp16 ? 17.5 : 21.0;
+                    target_label = fp16 ? "~13 ms (fp16)" : "~13-18 ms (fp32)";
+                }
+                const bool within_or_faster = (gate_ceiling == 0.0) || (med_gpu <= target_hi);
+                const bool perf_ok = (gate_ceiling == 0.0) || (med_gpu <= gate_ceiling);
+                const bool ok = ownership_ok && rounds_same && (warm_ms >= 500.0) && perf_ok;
+
+                std::printf("\n[D persistent SolverGpu multi-frame benchmark: keep_gpu_buffers=false ci=4 weights=%s]\n",
+                            fp16 ? "fp16" : "fp32");
+                std::printf("  warm (>=500 ms via SolverGpu::solve): warm_ms=%.2f iters=%d last_gpu_ms=%.4f\n", warm_ms,
+                            warm_iters, warm_last_gpu_ms);
+                std::printf("  median of 10 consecutive solves: rounds=%d total_gpu_ms=%.4f "
+                            "(min=%.4f max=%.4f) loop_wall_ms=%.4f end_to_end_wall_ms=%.4f\n",
+                            ref_rounds, med_gpu, sorted_gpu.front(), sorted_gpu.back(), med_wall, med_e2e);
+                std::printf("  median pass GPU ms: transport=%.4f cell_apply=%.4f relation=%.4f reduce=%.4f\n",
+                            med_tr, med_cell, med_rel, med_red);
+                std::printf("  target %s: within_or_faster=%s  gate_ceiling=%.2f ms  ownership/rounds/gate=%s\n",
+                            target_label, within_or_faster ? "YES" : "no", gate_ceiling, ok ? "PASS" : "FAIL");
+
+                bolt::vk::GpuSolveOptions fopts = bopts;
+                fopts.keep_gpu_buffers = true;
+                fopts.download_vectors = true;
+                bolt::vk::GpuSolveResult one_shot =
+                    bolt::vk::solve_gpu(ctx, assets, links, side.S, side.laid_in, fopts);
+                std::printf("  one-shot free solve_gpu right after for reference: total_gpu_ms=%.4f "
+                            "end_to_end_wall_ms=%.4f (buffers.unknown_count=%u)\n",
+                            one_shot.total_gpu_ms, one_shot.end_to_end_wall_ms, one_shot.buffers.unknown_count);
+                bolt::vk::destroy_solve_buffers(ctx, one_shot.buffers);
+                if (!ok) {
+                    overall_pass = false;
+                }
+            }
+
+            // E. Option 2 active-cell subset: bucket_info.w cell_id, compact O(active_nnz) + direct SSBO mask parity.
+            {
+                const uint32_t cell_count = assets.cell_count;
+                std::vector<uint64_t> cell_nnz_host(cell_count, 0u);
+                for (uint32_t r = 0; r < assets.total_rows; ++r) {
+                    const uint32_t c = assets.host_cell_of_row[r];
+                    if (c < cell_count) {
+                        cell_nnz_host[c] += static_cast<uint64_t>(assets.host_row_ptr[r + 1] - assets.host_row_ptr[r]);
+                    }
+                }
+                std::vector<uint32_t> cell_order(cell_count);
+                for (uint32_t c = 0; c < cell_count; ++c) {
+                    cell_order[c] = c;
+                }
+                std::sort(cell_order.begin(), cell_order.end(), [&](uint32_t a, uint32_t b) {
+                    return cell_nnz_host[a] != cell_nnz_host[b] ? cell_nnz_host[a] > cell_nnz_host[b] : a < b;
+                });
+                // ~50% cells AND ~50% F nnz: alternate active/inactive in descending cell-nnz order.
+                std::vector<uint8_t> mask(cell_count, 0u);
+                uint32_t active_mask_cells = 0u;
+                for (uint32_t k = 0; k < cell_count; ++k) {
+                    if (k % 2u == 0u) {
+                        mask[cell_order[k]] = 1u;
+                        ++active_mask_cells;
+                    }
+                }
+
+                // Verify GPU assets.bucket_info.w carries owning cell_id on every record.
+                bool gpu_cell_ids_ok = !assets.host_cell_of_row.empty() &&
+                                       assets.host_bucket_info.size() == assets.buckets.non_empty_rows;
+                std::vector<bolt::vk::GpuBucketRecord> gpu_recs(assets.buckets.non_empty_rows);
+                if (!gpu_recs.empty()) {
+                    ctx.download_buffer(assets.bucket_info, gpu_recs.data(),
+                                        static_cast<VkDeviceSize>(gpu_recs.size()) * sizeof(bolt::vk::GpuBucketRecord),
+                                        0u);
+                    for (const bolt::vk::GpuBucketRecord& r : gpu_recs) {
+                        auto it = std::lower_bound(assets.host_row_ptr.begin(), assets.host_row_ptr.end(), r.begin);
+                        const std::size_t row = static_cast<std::size_t>(it - assets.host_row_ptr.begin());
+                        if (row >= assets.total_rows || assets.host_row_ptr[row] != r.begin ||
+                            assets.host_row_ptr[row + 1] != r.end || assets.host_row_target[row] != r.target ||
+                            assets.host_cell_of_row[row] != r.cell || r.cell >= cell_count) {
+                            gpu_cell_ids_ok = false;
+                            break;
+                        }
+                    }
+                }
+
+                bolt::vk::GpuActiveBuckets ab = bolt::vk::build_active_cell_buckets(ctx, assets, mask);
+                uint64_t csr_active_nnz = 0u;
+                uint32_t csr_active_nonempty_rows = 0u;
+                for (uint32_t r = 0; r < assets.total_rows; ++r) {
+                    const uint32_t len = assets.host_row_ptr[r + 1] - assets.host_row_ptr[r];
+                    const uint32_t c = assets.host_cell_of_row[r];
+                    if (c < cell_count && mask[c] != 0u) {
+                        csr_active_nnz += len;
+                        csr_active_nonempty_rows += len > 0u ? 1u : 0u;
+                    }
+                }
+                bool compact_host_ok = ab.active_cell_count == active_mask_cells &&
+                                       ab.buckets.non_empty_rows == csr_active_nonempty_rows &&
+                                       ab.active_nnz == csr_active_nnz &&
+                                       ab.buckets.b1_offset == 0u && ab.buckets.b8_offset == ab.buckets.b1_count &&
+                                       ab.buckets.b32_offset == ab.buckets.b1_count + ab.buckets.b8_count &&
+                                       ab.buckets.non_empty_rows ==
+                                           ab.buckets.b1_count + ab.buckets.b8_count + ab.buckets.b32_count;
+                if (compact_host_ok && ab.buckets.non_empty_rows > 0u) {
+                    std::vector<bolt::vk::GpuBucketRecord> compact_recs(ab.buckets.non_empty_rows);
+                    ctx.download_buffer(ab.bucket_info, compact_recs.data(),
+                                        static_cast<VkDeviceSize>(compact_recs.size()) *
+                                            sizeof(bolt::vk::GpuBucketRecord),
+                                        0u);
+                    for (const bolt::vk::GpuBucketRecord& r : compact_recs) {
+                        auto it = std::lower_bound(assets.host_row_ptr.begin(), assets.host_row_ptr.end(), r.begin);
+                        const std::size_t row = static_cast<std::size_t>(it - assets.host_row_ptr.begin());
+                        if (row >= assets.total_rows || assets.host_row_ptr[row] != r.begin ||
+                            assets.host_row_ptr[row + 1] != r.end || assets.host_row_target[row] != r.target ||
+                            assets.host_cell_of_row[row] != r.cell || r.cell >= cell_count || mask[r.cell] == 0u) {
+                            compact_host_ok = false;
+                            break;
+                        }
+                    }
+                }
+
+                std::vector<double> host_build_times;
+                host_build_times.push_back(ab.host_build_ms);
+                for (int rep = 0; rep < 4; ++rep) {
+                    bolt::vk::GpuActiveBuckets tmp = bolt::vk::build_active_cell_buckets(ctx, assets, mask);
+                    host_build_times.push_back(tmp.host_build_ms);
+                    bolt::vk::destroy_active_buckets(ctx, tmp);
+                }
+                const double med_host_build_ms = median_of(host_build_times);
+                const double max_host_build_ms = *std::max_element(host_build_times.begin(), host_build_times.end());
+
+                bolt::vk::GpuActiveBuckets ab_all = bolt::vk::build_active_cell_buckets(ctx, assets, {});
+                const bool empty_mask_ok =
+                    ab_all.active_cell_count == cell_count &&
+                    ab_all.buckets.non_empty_rows == assets.buckets.non_empty_rows &&
+                    ab_all.active_nnz == assets.buckets.total_nnz;
+                bolt::vk::destroy_active_buckets(ctx, ab_all);
+
+                bool bad_mask_threw = false;
+                try {
+                    std::vector<uint8_t> bad_mask(cell_count + 1u, 1u);
+                    bolt::vk::GpuActiveBuckets bad =
+                        bolt::vk::build_active_cell_buckets(ctx, assets, bad_mask);
+                    bolt::vk::destroy_active_buckets(ctx, bad);
+                } catch (const std::invalid_argument&) {
+                    bad_mask_threw = true;
+                }
+
+                // CPU reference with inactive cells' F operators masked out (H and G unchanged).
+                Operators masked_ops = ops;
+                for (uint32_t c = 0; c < cell_count; ++c) {
+                    if (mask[c] == 0u) {
+                        masked_ops.parts[c].reset();
+                    }
+                }
+                auto cpu_fixed_rounds = [&](const Operators& ops_ref, int rounds, std::vector<Colour>& out_u,
+                                            std::vector<Colour>& out_xu, std::vector<Colour>& out_in) {
+                    const std::size_t N = side.S.size();
+                    std::vector<Colour> b = side.S;
+                    const std::vector<Colour> dep = apply(ops_ref, asm_scene, side.laid_in, FORMAT_ALL, rel_ptr);
+                    for (std::size_t k = 0; k < N; ++k) {
+                        b[k] = b[k] + dep[k];
+                    }
+                    std::vector<Colour> u = b, hu, x(N), next(N);
+                    for (int it = 0; it < rounds; ++it) {
+                        apply_transport(transport, u, hu);
+                        for (std::size_t k = 0; k < N; ++k) {
+                            x[k] = u[k] + hu[k];
+                        }
+                        next = apply(ops_ref, asm_scene, x, FORMAT_ALL, rel_ptr);
+                        for (std::size_t k = 0; k < N; ++k) {
+                            next[k] = next[k] + b[k];
+                        }
+                        u.swap(next);
+                    }
+                    out_u = u;
+                    apply_transport(transport, u, out_xu);
+                    out_in.resize(N);
+                    for (std::size_t k = 0; k < N; ++k) {
+                        out_in[k] = out_xu[k] + side.laid_in[k];
+                    }
+                    if (rel_ptr != nullptr) {
+                        for (const std::vector<int>& entries : asm_scene.numbering.in_global) {
+                            for (int e : entries) {
+                                const std::size_t g = static_cast<std::size_t>(e);
+                                out_in[g] = out_in[g] + out_u[g];
+                                out_u[g] = Colour{};
+                            }
+                        }
+                    }
+                };
+
+                const int R_sub = std::min(24, std::max(8, cpu_sol.rounds));
+                std::vector<Colour> sub_u, sub_xu, sub_in, full_r_u, full_r_xu, full_r_in;
+                cpu_fixed_rounds(masked_ops, R_sub, sub_u, sub_xu, sub_in);
+                cpu_fixed_rounds(ops, R_sub, full_r_u, full_r_xu, full_r_in);
+
+                bolt::vk::GpuSolveOptions sub_opts;
+                sub_opts.max_rounds = R_sub;
+                sub_opts.stop_tol = -1.0f;
+                sub_opts.check_interval = check_interval;
+                sub_opts.download_vectors = true;
+                sub_opts.keep_gpu_buffers = false;
+                sub_opts.fp16_weights = fp16;
+                sub_opts.active_cell_mask = mask;
+
+                sub_opts.compact_active_buckets = true;
+                const bolt::vk::GpuSolveResult g_sub =
+                    solver.solve(assets, links, side.S, side.laid_in, sub_opts);
+                sub_opts.compact_active_buckets = false;
+                const bolt::vk::GpuSolveResult g_direct =
+                    solver.solve(assets, links, side.S, side.laid_in, sub_opts);
+
+                const CompareStats c_u = compare_colour(g_sub.u, sub_u);
+                const CompareStats c_in = compare_colour(g_sub.in_field, sub_in);
+                const CompareStats c_xu = compare_colour(g_sub.xu, sub_xu);
+                const CompareStats d_u = compare_colour(g_direct.u, sub_u);
+                const CompareStats d_in = compare_colour(g_direct.in_field, sub_in);
+                const CompareStats c_vs_d = compare_colour(g_sub.u, g_direct.u);
+
+                bolt::vk::GpuSolveOptions full_restore = sub_opts;
+                full_restore.active_cell_mask.clear();
+                full_restore.compact_active_buckets = true;
+                const bolt::vk::GpuSolveResult g_full_restored =
+                    solver.solve(assets, links, side.S, side.laid_in, full_restore);
+                const CompareStats fr_u = compare_colour(g_full_restored.u, full_r_u);
+
+                double sub_ref_sq = 0.0, full_ref_sq = 0.0;
+                uint64_t sub_nonzero = 0u;
+                for (std::size_t k = 0; k < sub_u.size(); ++k) {
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const double sv = static_cast<double>(sub_u[k][ch]);
+                        const double fv = static_cast<double>(full_r_u[k][ch]);
+                        sub_ref_sq += sv * sv;
+                        full_ref_sq += fv * fv;
+                        if (sv != 0.0) {
+                            ++sub_nonzero;
+                        }
+                    }
+                }
+                const CompareStats sub_vs_full = compare_colour(sub_u, full_r_u);
+                const bool non_trivial = (sub_nonzero > 0u) && (sub_vs_full.rel_l2 > 1e-2);
+                const bool subset_parity_ok =
+                    non_trivial && g_sub.rounds == R_sub && g_direct.rounds == R_sub &&
+                    g_sub.buffers.unknown_count == 0u && g_direct.buffers.unknown_count == 0u &&
+                    c_u.rel_l2 < rel_tol && c_in.rel_l2 < rel_tol && c_xu.rel_l2 < rel_tol &&
+                    d_u.rel_l2 < rel_tol && d_in.rel_l2 < rel_tol &&
+                    c_u.nonfinite == 0u && d_u.nonfinite == 0u &&
+                    c_vs_d.rel_l2 < (fp16 ? 1e-3 : 1e-5) && fr_u.rel_l2 < rel_tol;
+                const bool helper_ok = gpu_cell_ids_ok && compact_host_ok && empty_mask_ok && bad_mask_threw &&
+                                       med_host_build_ms < 1.0 && g_sub.active_nnz == ab.active_nnz &&
+                                       g_sub.active_cells == active_mask_cells;
+                const bool ok_e_base = subset_parity_ok && helper_ok;
+
+                std::printf("\n[E Option 2 active-cell subset: active cells=%u/%u active F nnz=%llu/%llu "
+                            "(%.2f%% of full F nnz), R=%d ci=%d weights=%s]\n",
+                            active_mask_cells, cell_count, static_cast<unsigned long long>(ab.active_nnz),
+                            static_cast<unsigned long long>(assets.buckets.total_nnz),
+                            100.0 * static_cast<double>(ab.active_nnz) /
+                                static_cast<double>(std::max<uint64_t>(1u, assets.buckets.total_nnz)),
+                            R_sub, check_interval, fp16 ? "fp16" : "fp32");
+                std::printf("  bucket_info.w cell_id=%s  compact CSR/bounds/nnz=%s  host filter build_ms: "
+                            "median=%.4f max=%.4f (helper upload+total ms=%.4f/%.4f)  empty/all mask=%s bad size throws=%s\n",
+                            gpu_cell_ids_ok ? "PASS" : "FAIL", compact_host_ok ? "PASS" : "FAIL",
+                            med_host_build_ms, max_host_build_ms, ab.upload_ms, ab.build_ms,
+                            empty_mask_ok ? "PASS" : "FAIL", bad_mask_threw ? "PASS" : "FAIL");
+                std::printf("  reference non-triviality: |u_sub|_L2=%.6e |u_full|_L2=%.6e rel_L2(u_sub vs u_full)=%.6e "
+                            "nonzero_channels=%llu/%zu\n",
+                            std::sqrt(sub_ref_sq), std::sqrt(full_ref_sq), sub_vs_full.rel_l2,
+                            static_cast<unsigned long long>(sub_nonzero), sub_u.size() * 3u);
+                std::printf("  compact active-only vs masked CPU: u_rel_L2=%.6e in_rel_L2=%.6e xu_rel_L2=%.6e "
+                            "NaN/Inf=%llu\n",
+                            c_u.rel_l2, c_in.rel_l2, c_xu.rel_l2, static_cast<unsigned long long>(c_u.nonfinite));
+                std::printf("  direct ActiveCellMask SSBO vs masked CPU: u_rel_L2=%.6e in_rel_L2=%.6e  "
+                            "compact-vs-direct u_rel_L2=%.6e  subset active_nnz match=%s\n",
+                            d_u.rel_l2, d_in.rel_l2, c_vs_d.rel_l2,
+                            g_sub.active_nnz == ab.active_nnz ? "yes" : "NO");
+                std::printf("  restore all-active on same SolverGpu after subset: u_rel_L2(vs CPU fixed)=%.6e\n",
+                            fr_u.rel_l2);
+
+                // Speedup vs full solve at identical fixed rounds (interleaved median of 5 after >=500 ms warm).
+                bolt::vk::GpuSolveOptions sf_full;
+                sf_full.max_rounds = R_sub;
+                sf_full.stop_tol = -1.0f;
+                sf_full.check_interval = 4;
+                sf_full.download_vectors = false;
+                sf_full.keep_gpu_buffers = false;
+                sf_full.fp16_weights = fp16;
+
+                bolt::vk::GpuSolveOptions sf_compact = sf_full;
+                sf_compact.active_cell_mask = mask;
+                sf_compact.compact_active_buckets = true;
+                bolt::vk::GpuSolveOptions sf_direct = sf_compact;
+                sf_direct.compact_active_buckets = false;
+
+                const auto sw_t0 = Clock::now();
+                double sw_ms = 0.0;
+                while (sw_ms < 500.0) {
+                    (void)solver.solve(assets, links, side.S, side.laid_in, sf_full);
+                    (void)solver.solve(assets, links, side.S, side.laid_in, sf_compact);
+                    sw_ms = ms_since(sw_t0);
+                }
+
+                double f_tot[5], f_cell[5], f_e2e[5];
+                double c_tot[5], c_cell[5], c_e2e[5];
+                double d_tot[5], d_cell[5], d_e2e[5];
+                for (int i = 0; i < 5; ++i) {
+                    const bolt::vk::GpuSolveResult rf = solver.solve(assets, links, side.S, side.laid_in, sf_full);
+                    const bolt::vk::GpuSolveResult rc = solver.solve(assets, links, side.S, side.laid_in, sf_compact);
+                    const bolt::vk::GpuSolveResult rd = solver.solve(assets, links, side.S, side.laid_in, sf_direct);
+                    f_tot[i] = rf.total_gpu_ms;
+                    f_cell[i] = rf.cell_apply_gpu_ms;
+                    f_e2e[i] = rf.end_to_end_wall_ms;
+                    c_tot[i] = rc.total_gpu_ms;
+                    c_cell[i] = rc.cell_apply_gpu_ms;
+                    c_e2e[i] = rc.end_to_end_wall_ms;
+                    d_tot[i] = rd.total_gpu_ms;
+                    d_cell[i] = rd.cell_apply_gpu_ms;
+                    d_e2e[i] = rd.end_to_end_wall_ms;
+                }
+                auto med5 = [](const double* a) { return median_of(std::vector<double>(a, a + 5)); };
+                const double mf_tot = med5(f_tot), mf_cell = med5(f_cell), mf_e2e = med5(f_e2e);
+                const double mc_tot = med5(c_tot), mc_cell = med5(c_cell), mc_e2e = med5(c_e2e);
+                const double md_tot = med5(d_tot), md_cell = med5(d_cell), md_e2e = med5(d_e2e);
+                const double cell_speedup = mc_cell > 0.0 ? mf_cell / mc_cell : 0.0;
+                const double total_speedup = mc_tot > 0.0 ? mf_tot / mc_tot : 0.0;
+                const double e2e_speedup = mc_e2e > 0.0 ? mf_e2e / mc_e2e : 0.0;
+                const double direct_total_speedup = md_tot > 0.0 ? mf_tot / md_tot : 0.0;
+                const double nnz_reduction = ab.active_nnz > 0u
+                                                 ? static_cast<double>(assets.buckets.total_nnz) /
+                                                       static_cast<double>(ab.active_nnz)
+                                                 : 1.0;
+                const bool speed_ok = (csr_active_nnz < assets.buckets.total_nnz)
+                                          ? (mc_cell < mf_cell && mc_tot < mf_tot)
+                                          : true;
+                const bool ok_e = ok_e_base && speed_ok;
+                std::printf("  speedup vs full solve at fixed R=%d ci=4 (median of 5 interleaved, warm_ms=%.1f):\n",
+                            R_sub, sw_ms);
+                std::printf("    full    : total_gpu=%.4f cell_gpu=%.4f e2e_wall=%.4f ms\n", mf_tot, mf_cell, mf_e2e);
+                std::printf("    compact : total_gpu=%.4f cell_gpu=%.4f e2e_wall=%.4f ms | cell speedup=%.2fx "
+                            "(ideal nnz ratio=%.2fx) total GPU speedup=%.2fx e2e wall speedup=%.2fx\n",
+                            mc_tot, mc_cell, mc_e2e, cell_speedup, nnz_reduction, total_speedup, e2e_speedup);
+                std::printf("    direct  : total_gpu=%.4f cell_gpu=%.4f e2e_wall=%.4f ms | total GPU speedup=%.2fx "
+                            "(H/G/reduce stay global, F is compact-only work reduction)\n",
+                            md_tot, md_cell, md_e2e, direct_total_speedup);
+                std::printf("  active-subset gate (parity fp32<1e-6/fp16<1e-3, host<1ms, compact O(active_nnz) "
+                            "faster, cell_id ok): %s\n",
+                            ok_e ? "PASS" : "FAIL");
+                bolt::vk::destroy_active_buckets(ctx, ab);
+                if (!ok_e) {
+                    overall_pass = false;
+                }
             }
         }
 
         bolt::vk::destroy_cell_assets(ctx, assets);
-        bolt::vk::destroy_transport_links(ctx, links);
-        std::printf("\nVK_SOLVE_CHECK scene=%s weights=%s check_interval=%d %s\n", scene_name.c_str(),
+        bolt::vk::destroy_transport_links(ctx, links);        std::printf("\nVK_SOLVE_CHECK scene=%s weights=%s check_interval=%d %s\n", scene_name.c_str(),
                     fp16 ? "fp16" : "fp32", check_interval, overall_pass ? "PASS" : "FAIL");
         return overall_pass ? 0 : 2;
     }
