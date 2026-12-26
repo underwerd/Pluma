@@ -26,11 +26,13 @@ void main() {
     int i = p.y * pc.size.x + p.x;
     uvec4 g = geom[i];
     vec4 c = src[i];
-    // Leave deterministic illumination and delta paths unchanged.
-    if (g.w != 0xffffffffu && c.w > 1e-12) {
+    // The propagated variance contracts at each scale. Avoid gathering
+    // another 24 taps once the estimated noise is below 2% of the signal.
+    float l = dot(c.rgb, luma);
+    float threshold = max(1e-6, 0.02 * l);
+    if (g.w != 0xffffffffu && c.w > threshold * threshold) {
         vec4 ng = vec4(unpackHalf2x16(g.x), unpackHalf2x16(g.y));
         float z = uintBitsToFloat(g.z);
-        float l = dot(c.rgb, luma);
         float inv_l = 1.0 / (pc.sigma_l * sqrt(c.w) + 1e-5);
         float inv_z = 1.0 / max(z * (0.001 + 2.0 * ng.w * pc.stride), 1e-6);
         vec3 sum = 36.0 * c.rgb;
