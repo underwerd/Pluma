@@ -815,15 +815,20 @@ namespace {
     // Both executors wait for their own Vulkan fences. Start simultaneously
     // after thread creation, including normal host gaps and convergence checks.
     void overlap(const char* label, const BatchFn& left, const BatchFn& right, int trials) {
-        std::vector<double> pilots[2];
-        auto until = Clock::now() + std::chrono::milliseconds(800);
+        // Exclude the initial power-state ramp. Time multi-call pilots so that
+        // the command recording cost of one short dispatch cannot set the ratio.
+        auto until = Clock::now() + std::chrono::milliseconds(1000);
         do {
-            pilots[0].push_back(timed(left, 1).wall);
-            pilots[1].push_back(timed(right, 1).wall);
-        } while (Clock::now() < until || pilots[0].size() < 5);
-        const double target = std::max<double>({20, quantile(pilots[0]), quantile(pilots[1])});
-        auto loops = [&](int i) { return std::clamp(int(std::round(target / quantile(pilots[i]))), 1, 128); };
-        int a = loops(0), b = loops(1);
+            left(1);
+            right(1);
+        } while (Clock::now() < until);
+        auto calibrate = [](const BatchFn& fn) {
+            std::vector<double> pilots;
+            for (int i = 0; i < 5; ++i)
+                pilots.push_back(timed(fn, 4).wall / 4);
+            return std::clamp(int(std::round(20 / quantile(pilots))), 1, 128);
+        };
+        int a = calibrate(left), b = calibrate(right);
         std::vector<double> sa, sb, wa, wb, ca, cb, walls;
         for (int t = 0; t < trials; ++t) {
             auto solo = [&]() {
@@ -895,7 +900,7 @@ namespace {
                 BatchFn pressure = [&](int loops) {
                     return r.time_gpu([&](VkCommandBuffer cmd) {
                         bind_compute(cmd, p, push);
-                        for (int j = 0; j < loops; ++j) {
+                        for (int j = 0; j < 16 * loops; ++j) {
                             vkCmdDispatch(cmd, groups(n), 1, 1);
                             barrier(cmd);
                         }
