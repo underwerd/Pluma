@@ -505,7 +505,7 @@ namespace {
         d.run(input, config);
         bool exact = jumped == output();
         std::printf("actor_reused=0 compose_exact=1 camera_cut_reused=%zu camera_cut_exact=%d\n", reused, exact);
-        if (reused || !exact || residual != 0.f)
+        if (remain || reused || !exact || residual != 0.f)
             throw std::runtime_error("history survived a hard transition");
     }
 
