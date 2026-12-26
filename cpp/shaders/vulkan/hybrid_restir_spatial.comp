@@ -10,7 +10,7 @@ Reservoir source(uint i) {
 }
 
 Reservoir resample(uvec2 pixel, uint i) {
-    Hit h = hits[i];
+    Hit h = unpack_hit(hits[i], pc.cam);
     if (h.tri == BOLT_INVALID_ID) return empty_res(0u);
     Surface s = surface_at(h, pixel);
     Reservoir curr = source(i);
@@ -28,7 +28,7 @@ Reservoir resample(uvec2 pixel, uint i) {
         uvec2 q = uvec2(ivec2(pixel) + d);
         if (all(equal(q, pixel)) || any(greaterThanEqual(q, pc.cam.dims.xy))) continue;
         uint j = index_of(q);
-        Hit neighbor = hits[j];
+        Hit neighbor = unpack_hit(hits[j], pc.cam);
         if (!similar(h, neighbor, h.z)) continue;
         Reservoir r = source(j);
         accepted[count++] = uvec2(j, r.M);
@@ -41,7 +41,7 @@ Reservoir resample(uvec2 pixel, uint i) {
     float denominator = float(curr.M) * m.selected.balance;
     for (uint k = 0u; k < count; ++k) {
         uvec2 v = accepted[k];
-        denominator += float(v.y) * balance_at(l, y, hits[v.x], pc.cam.eye_tanx.xyz);
+        denominator += float(v.y) * balance_at(l, y, unpack_hit(hits[v.x], pc.cam), pc.cam.eye_tanx.xyz);
     }
     return finish_merge(m, denominator);
 }

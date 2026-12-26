@@ -201,7 +201,7 @@ namespace bolt::vk {
             initial_ = ctx.create_buffer(pixels * 32, storage, local);
             spatial_ = ctx.create_buffer(pixels * 32, storage, local);
             for (int i = 0; i < 2; ++i) {
-                hits_[i] = ctx.create_buffer(pixels * 32, storage, local);
+                hits_[i] = ctx.create_buffer(pixels * 16, storage, local);
                 history_res_[i] = ctx.create_buffer(pixels * 32, storage, local);
             }
             const char* names[] = {"initial", "temporal", "spatial", "shade"};

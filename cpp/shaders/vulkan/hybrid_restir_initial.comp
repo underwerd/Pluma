@@ -7,10 +7,10 @@ void main() {
     uvec2 pixel = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(pixel, pc.cam.dims.xy))) return;
     uint i = index_of(pixel);
-    Hit h = camera_hit(pixel);
+    PackedHit h = camera_hit(pixel);
     Reservoir r = empty_res(pc.candidates);
     if (h.tri != BOLT_INVALID_ID) {
-        Surface s = surface_at(h, pixel);
+        Surface s = surface_at(unpack_hit(h, pc.cam), pixel);
         h.shading_normal = packSnorm4x8(vec4(s.n.diffuse, 0));
         uint rng = stream(i, 0u);
         uint tile = stream(index_of(gl_WorkGroupID.xy), 6u);

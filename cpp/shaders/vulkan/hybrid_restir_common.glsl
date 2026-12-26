@@ -27,7 +27,11 @@ struct Light {
 };
 struct Alias { float threshold; uint other; };
 
-// 32 bytes each. The hit belongs to this frame even when the selected sample is historical.
+// Retain exact raster coordinates in 16 bytes. Deferred passes reconstruct
+// position and camera-space depth instead of loading a second vector.
+struct PackedHit {
+    vec2 bary; uint tri; uint shading_normal;
+};
 struct Hit {
     vec3 pos; uint tri;
     vec2 bary; float z; uint shading_normal;
@@ -41,8 +45,8 @@ struct Reservoir {
 };
 layout(std430, binding = 10) readonly buffer Lights { Light lights[]; };
 layout(std430, binding = 11) readonly buffer Aliases { Alias aliases[]; };
-layout(std430, binding = 12) readonly buffer OldHits { Hit old_hits[]; };
-layout(std430, binding = 13) buffer Hits { Hit hits[]; };
+layout(std430, binding = 12) readonly buffer OldHits { PackedHit old_hits[]; };
+layout(std430, binding = 13) buffer Hits { PackedHit hits[]; };
 layout(std430, binding = 14) buffer Initial { Reservoir initial[]; };
 layout(std430, binding = 15) buffer Previous { Reservoir previous[]; };
 layout(std430, binding = 16) buffer Temporal { Reservoir temporal[]; };
@@ -99,8 +103,18 @@ float coverage(uint tri, vec2 bary) {
     return bolt_coverage(m, a);
 }
 
-Hit camera_hit(uvec2 pixel) {
-    Hit h = Hit(vec3(0), BOLT_INVALID_ID, vec2(0), 0.0, 0u);
+Hit unpack_hit(PackedHit p, GpuCamera cam) {
+    Hit h = Hit(vec3(0), p.tri, p.bary, 0.0, p.shading_normal);
+    if (p.tri == BOLT_INVALID_ID) return h;
+    GpuTriangleMeta t = tris[p.tri];
+    vec3 b = bary3(p.bary);
+    h.pos = b.x * t.p0_u0.xyz + b.y * t.p1_v0.xyz + b.z * t.p2_u1.xyz;
+    h.z = dot(h.pos - cam.eye_tanx.xyz, cam.forward_tany.xyz);
+    return h;
+}
+
+PackedHit camera_hit(uvec2 pixel) {
+    PackedHit h = PackedHit(vec2(0), BOLT_INVALID_ID, 0u);
     if (pc.light_count == 0u) return h;
     uvec4 v = imageLoad(vis_img, ivec2(pixel));
     if (v.y >= info.counts0.x) return h;
@@ -128,11 +142,8 @@ Hit camera_hit(uvec2 pixel) {
     GpuTriangleMeta t = tris[tri];
     if (dot(dir, t.geo_n_v1.xyz) > 0.0 && (t.ids0.z & TRI_FLAG_TWO_SIDED) == 0) return h;
     if ((mats[t.ids0.x].tex1.z & (MAT_FLAG_MIRROR | MAT_FLAG_SMOOTH_GLASS)) != 0) return h;
-    vec3 b = bary3(bary);
-    h.pos = b.x * t.p0_u0.xyz + b.y * t.p1_v0.xyz + b.z * t.p2_u1.xyz;
     h.tri = tri;
     h.bary = bary;
-    h.z = dot(h.pos - pc.cam.eye_tanx.xyz, pc.cam.forward_tany.xyz);
     return h;
 }
 

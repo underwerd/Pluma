@@ -14,7 +14,7 @@ vec3 estimate(Surface s, Reservoir r) {
 }
 
 vec3 shade(uvec2 pixel, uint i) {
-    Hit h = hits[i];
+    Hit h = unpack_hit(hits[i], pc.cam);
     if (h.tri == BOLT_INVALID_ID || pc.scale == 0.0) return vec3(0);
     Surface s = surface_at(h, pixel);
     vec3 local = estimate(s, initial[i]);
