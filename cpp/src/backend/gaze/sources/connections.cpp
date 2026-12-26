@@ -169,6 +169,9 @@ namespace bolt::gaze {
             Real reach = 0;
             Frame outward;  // world
             Shares pieces;
+            // Only for the batched visibility path. An asked piece without a
+            // field relation cannot receive a near lamp through another cell.
+            std::vector<char> field;
             // The lamps that the face sees and that connections can bring to it, by bound and by the demand
             // of the pieces they are not near to; and by lamp the whole probability of a draw, by either half.
             Shares seen;
@@ -291,7 +294,12 @@ namespace bolt::gaze {
                 const Real place = golden_fraction(static_cast<std::uint64_t>(k),
                                                    mix64(mix64(face) ^ mix64(stream_ ^ STREAM_CONNECTIONS)));
                 Real of_piece = 0;
-                const LitPiece& lit = from.lit->pieces[static_cast<std::size_t>(from.pieces.at(place, &of_piece))];
+                const auto index = static_cast<std::size_t>(from.pieces.at(place, &of_piece));
+                const LitPiece& lit = from.lit->pieces[index];
+                const bool near = lit.near.count(lamp) > 0;
+                if (pending && !from.field.empty() && !from.field[index] && (near || sky)) {
+                    return out;
+                }
                 const int p = lit.piece;
                 const UnifiedCell& cell = world_.cell(from.lit->face.cell);
                 const EntryPiece& piece = from.asset->entries.pieces[static_cast<std::size_t>(p)];
@@ -315,7 +323,6 @@ namespace bolt::gaze {
                 out.in = {from.lit->face.cell,
                           from.asset->entries.in_group[static_cast<std::size_t>(p)].first + square};
                 const Real scale = piece.area / (of_piece * probability * static_cast<Real>(draws));
-                const bool near = lit.near.count(lamp) > 0;
                 const Pending draw{out.in, lamp, seen, near, scale, key, leaving, x, way};
                 if (pending) {
                     pending->push_back(draw);
@@ -586,8 +593,21 @@ namespace bolt::gaze {
         std::vector<From> from;
         std::vector<long> draws;
         std::vector<Block> blocks;
+        const bool batch = counts.hooks && counts.hooks->source_regions;
         for (const LitFace& lit : lamps.faces()) {
             from.push_back(from_face(world, lit));
+            if (batch && lit.asked) {
+                auto& f = from.back();
+                for (const auto& piece : lit.pieces) {
+                    const auto& group = f.asset->entries.in_group[static_cast<std::size_t>(piece.piece)];
+                    bool field = false;
+                    for (int i = 0; i < group.count && !field; ++i) {
+                        const auto* r = region.relation_of({lit.face.cell, group.first + i});
+                        field = r && r->by == Through::FIELD;
+                    }
+                    f.field.push_back(field);
+                }
+            }
             draws.push_back(static_cast<long>(std::ceil(lit.demand / counts.source_price)));
             for (long k = 0; k < draws.back(); k += BLOCK) {
                 blocks.push_back({from.size() - 1, k, std::min(k + BLOCK, draws.back()), {}, {}, {}, {}, {}, 0});
@@ -612,7 +632,6 @@ namespace bolt::gaze {
         };
         // Bound the working set even at a small source price. Finish each block
         // in its original draw order, including the compensated history sums.
-        const bool batch = counts.hooks && counts.hooks->source_regions;
         const auto draw = [&](Block& b, std::vector<Connector::Pending>* pending) {
             const Face face = from[b.face].lit->face;
             const std::uint64_t name =
