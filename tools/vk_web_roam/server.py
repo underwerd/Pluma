@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 import base64
+from collections import deque
 import contextlib
 import hashlib
 import io
@@ -26,6 +27,9 @@ PAGES = {"index.html": "text/html; charset=utf-8", "studio.js": "text/javascript
          "studio.css": "text/css; charset=utf-8"}
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_INPUT = 16384
+# The browser can have two newer frames in flight while displaying a third.
+# Keep RGB bytes only, no extra image copies or GPU work for normal streaming.
+SNAPSHOT_FRAMES = 3
 
 
 def child_env(args):
@@ -85,6 +89,28 @@ def jpeg(width, height, data, quality):
     output = io.BytesIO()
     image.save(output, format="JPEG", quality=quality, subsampling=2)
     return output.getvalue()
+
+
+def encode_snapshot(width, height, data):
+    output = io.BytesIO()
+    Image.frombytes("RGB", (width, height), data).save(output, format="PNG", compress_level=2)
+    return output.getvalue()
+
+
+async def send_snapshot(writer, recent, seq):
+    for row, rgb in reversed(recent):
+        if row["seq"] != seq:
+            continue
+        payload = await asyncio.get_running_loop().run_in_executor(
+            None, encode_snapshot, row["width"], row["height"], rgb)
+        writer.write(message(type="snapshot", seq=seq, scene=row["scene"], frame=row["frame"],
+                             width=row["width"], height=row["height"], pt_spp=row["pt_spp"],
+                             png_bytes=len(payload)))
+        writer.write(frame(2, payload))
+        break
+    else:
+        writer.write(message(type="expired", seq=seq))
+    await writer.drain()
 
 
 class Renderer:
@@ -229,7 +255,9 @@ class Server:
         a = self.args
         state = initial(a.scene, a.resolution)
         renderer = Renderer(a)
+        recent = deque(maxlen=SNAPSHOT_FRAMES)
         writer.write(message(type="hello", scenes=SCENES, modes=MODES, sizes=SIZES,
+                             snapshot_frames=SNAPSHOT_FRAMES,
                              defaults={s: initial(s, a.resolution) for s in SCENES},
                              state=state, device=a.device, quality=a.quality))
         await writer.drain()
@@ -242,11 +270,14 @@ class Server:
                     break
                 try:
                     msg = json.loads(text)
-                    if not isinstance(msg, dict) or msg.get("type") != "frame":
-                        raise ValueError("Send a frame request.")
+                    if not isinstance(msg, dict) or msg.get("type") not in ("frame", "snapshot"):
+                        raise ValueError("Send a frame or snapshot request.")
                     seq = msg.get("seq", 0)
                     if type(seq) is not int or not 0 <= seq < 2**53:
                         raise ValueError("Invalid sequence number.")
+                    if msg["type"] == "snapshot":
+                        await send_snapshot(writer, recent, seq)
+                        continue
                     candidate, reset = update(state, msg.get("state", {}))
                 except (ValueError, RecursionError):
                     writer.write(message(type="error", detail="Invalid controls. Previous state retained."))
@@ -277,6 +308,7 @@ class Server:
                 last_reply = now
                 row.update(type="frame", seq=seq, scene=scene, fps=round(rate, 2),
                            jpeg_ms=round((now - started) * 1000, 3), jpeg_bytes=len(jpg))
+                recent.append((row, data))
                 writer.write(message(**row))
                 writer.write(frame(2, jpg))
                 await writer.drain()
