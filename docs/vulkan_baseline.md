@@ -584,7 +584,7 @@ do
 done
 ```
 
-The replay used headless Chrome 159 with GPU acceleration disabled, Python 3.8.10 and Pillow 7.0. It generated marked 640×360 RGB frames after a fixed 35 ms delay, encoded them through the real server and delayed each binary message in a serial output queue. Both viewers used the same server. The first two draws warmed up the page. Each trial took the median of 20 consecutive draw intervals and request-to-draw times, then held W for 470 ms and measured the time from key release to the first draw at the final camera coordinates. Values below are medians across three trials per setting. Each pair is the previous page at `e92c4f8e` followed by the updated page, in milliseconds.
+The replay used headless Chrome 159 with GPU acceleration disabled, Python 3.8.10 and Pillow 7.0. It generated marked 640×360 RGB frames after a fixed 35 ms delay, encoded them through the real server and delayed each binary message in a serial output queue. Both viewers used the same server. The first two draws warmed up the page. Each trial took the median of 20 consecutive draw intervals and request-to-draw times, then held W for 470 ms and measured the time from key release to the first draw at the final camera coordinates. Values below are medians across three trials per setting. Each pair is the previous page at `e92c4f8e` followed by the page at `cdecf413`, in milliseconds.
 
 | Injected binary delay | Draw interval | Request to draw | Key release to final pose |
 |---:|---:|---:|---:|
@@ -595,3 +595,20 @@ The replay used headless Chrome 159 with GPU acceleration disabled, Python 3.8.1
 Overlap shortened draw intervals when binary delivery was slow. Individual request-to-draw times rose slightly. Key release depends on where the event falls within a frame. At 45 ms body delay, the new release-to-display values ranged from 74.8 to 122.0 ms. These controlled timings exclude Vulkan, SSH and real link variability.
 
 All nine updated runs held the camera still after key release, accepted the flight shortcut from a slider and stayed within the two-frame limit. Moving the divider and immediately pausing advanced the previous viewer by two sequence numbers in each trial. The updated viewer stayed on the same frame, with no divider or coordinate mismatches. All 27 PNG filenames and pixel markers matched the displayed sequence during playback, pause and a subsequent paused edit.
+
+### 12.9 Session recovery and small screens
+
+Only one controller can connect at a time. Each accepted session starts a new renderer on the first frame request. Retry preserves camera, scene controls and pause state. A disconnect clears held flight keys and the connection overlay ignores further flight input. On reconnect, frame numbers start at one, the pause cutoff is cleared and the timing graph restarts. An already paused page requests exactly one fresh frame. Use a new flight key press to move again.
+
+```sh
+for delay in 0 45 110
+do
+    python3 tools/vk_web_roam/browser_replay.py --sessions --body-ms "$delay"
+done
+```
+
+This CPU test sends a focus-loss event, attempts a second control connection, drops the first socket without releasing W and presses the key again while offline. It retries during playback and while paused. The page at `8579b11b` failed the offline-key check. All six reconnects with the fix preserved the camera. Each paused retry produced one new frame and a matching PNG. The original controller stayed active after each duplicate connection attempt.
+
+A separate Chrome test used the production server with a CPU subprocess replaying a fixed workshop frame over the shared RGB slot. A second controller returned HTTP 409. While connected, one renderer child and one shared descriptor were open. Disconnecting or closing the tab left zero of each. A fresh tab could then connect. Terminating the server with that tab active returned status zero with no child remaining. This tested process lifetime without Vulkan or any GPU timing measurement.
+
+The same replay covered 19 Chrome viewports from 320 to 1366 CSS pixels wide. In short landscape windows the image consumed vertical drags for camera control while the pause button sat below the viewport. At 844×390 the image and pause button ended at Y 579 and 623 before the change, then Y 347 and 380 after it. Landscape layouts from 480 through 1000 pixels wide and up to 620 pixels tall now cap preview height. From 660 pixels wide the settings column scrolls independently. The split line draws behind labels while its handle remains in front. The checks found no horizontal overflow, clipped selector text or obscured labels. Simulated touch at 390 and 844 pixels wide and mouse input at 320 and 1024 moved the split from 53% to 69%. These are Chrome emulations. Physical phones and other browser engines were outside the test.
