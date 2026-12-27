@@ -111,6 +111,21 @@ class Viewer:
             require(max(ImageStat.Stat(image).mean) > 1, "Black frame")
         return row, image
 
+    def snapshot(self, seq):
+        self.send(1, json.dumps(dict(type="snapshot", seq=seq)).encode())
+        meta = self.text()
+        require(meta.get("seq") == seq, "Snapshot sequence changed")
+        if meta["type"] == "expired":
+            return None, None
+        require(meta["type"] == "snapshot", "Missing snapshot header")
+        raw = self.read(2)
+        require(len(raw) == meta["png_bytes"], "Short PNG payload")
+        image = Image.open(io.BytesIO(raw))
+        require(image.format == "PNG" and image.mode == "RGB" and
+                image.size == (meta["width"], meta["height"]), "Invalid snapshot format")
+        image.load()
+        return meta, image
+
     def close(self):
         try:
             self.send(8, struct.pack("!H", 1000))
@@ -206,6 +221,34 @@ def verify(viewer, out):
                           frames=viewer.seq, invalid=0)), flush=True)
 
 
+def snapshots(viewer, out):
+    require(viewer.hello.get("snapshot_frames") == 3, "Unexpected snapshot window")
+    require(viewer.snapshot(1) == (None, None), "Unrendered frame returned data")
+    first, preview = viewer.frame(initial("workshop", "640x360"))
+    viewer.frame(dict(mode_left="debug_albedo", actor=False))
+    viewer.frame(dict(mode_left="debug_normal"))
+    meta, rgb = viewer.snapshot(first["seq"])
+    require(meta["frame"] == first["frame"] and meta["scene"] == first["scene"], "Stale PNG")
+    rgb.save(out / "snapshot-first.png")
+    jpeg_mae = difference(rgb, preview)
+    require(jpeg_mae > 0, "Snapshot appears to be a JPEG transcode")
+    row, _ = viewer.frame(dict(mode_left="debug_albedo", actor=True))
+    require(viewer.snapshot(first["seq"]) == (None, None), "Expired frame was substituted")
+    meta, actor = viewer.snapshot(row["seq"])
+    actor.save(out / "snapshot-actor.png")
+    require((81, 217, 236) in actor.getdata() and (241, 184, 104) in actor.getdata(),
+            "PNG lost the exact cyan or gold actor material")
+    pt, _ = viewer.frame(dict(mode_left="hybrid", split=True, split_x=.45))
+    meta, ab = viewer.snapshot(pt["seq"])
+    require(meta["pt_spp"] == 1, "Snapshot did not preserve the PT sample counter")
+    resumed, _ = viewer.frame({})
+    require(resumed["pt_spp"] == 2 and resumed["frame"] == pt["frame"] + 1, "Snapshot advanced PT")
+    _, repeated = viewer.snapshot(pt["seq"])
+    require(ab.tobytes() == repeated.tobytes(), "Repeated snapshot changed")
+    ab.save(out / "snapshot-split.png")
+    print(json.dumps(dict(snapshots=4, jpeg_mae=jpeg_mae, pt_spp=resumed["pt_spp"], expired=2)), flush=True)
+
+
 def percentiles(values):
     ordered = sorted(values)
     return [round(ordered[math.ceil(p * len(ordered)) - 1], 4) for p in (.50, .95, .99)]
@@ -294,6 +337,8 @@ def run(args):
                     benchmark(viewer, args)
                 elif args.soak:
                     soak(viewer, args)
+                elif args.snapshots:
+                    snapshots(viewer, args.out)
                 else:
                     verify(viewer, args.out)
             finally:
@@ -329,11 +374,14 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("cpp/out/roam/check"))
     parser.add_argument("--cache-dir", type=Path, default=Path("cpp/out/roam-cache"))
     parser.add_argument("--build-dir", type=Path, default=Path("cpp/out/build"))
+    parser.add_argument("--validation", action="store_true")
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--validation", action="store_true")
+    group.add_argument("--snapshots", action="store_true", help="six-frame pre-JPEG snapshot test")
     group.add_argument("--frames", type=int, default=0, help="benchmark frames per scene and resolution")
     group.add_argument("--soak", type=int, default=0, help="frames over 10 scene cycles, a multiple of 40")
     args = parser.parse_args()
+    if args.validation and (args.frames or args.soak):
+        parser.error("Run timing and soak tests without validation.")
     if args.frames < 0 or args.soak < 0 or args.soak % 40:
         parser.error("Use positive frame counts and a multiple of 40 for the soak test.")
     run(args)
