@@ -48,6 +48,7 @@ let config, state, socket, current, header, nextSeq = 1, shown = 0, decoding = 0
 let cut = true, paused = false, dirty = true, generation = 0, selected = "actor", walking = false;
 let view = 0, walkTime = 0, lastUpdate = 0, frameCount = 0, startTime = 0;
 let snapshotSeq = 0, noticeTimer;
+let shownGeneration = 0, frozenThrough = 0;
 
 function status(title, info = "", failed = false) {
   $("overlay").hidden = !title;
@@ -124,8 +125,9 @@ function stats(meta, request, now) {
 }
 
 function display(meta, request, bitmap) {
-  if (request.seq <= shown || request.gen !== generation) return;
+  if (request.seq <= Math.max(shown, frozenThrough) || request.gen !== generation) return;
   shown = request.seq;
+  shownGeneration = request.gen;
   $("snapshot").disabled = snapshotSeq !== 0;
   const image = $("image");
   if (image.width !== meta.width || image.height !== meta.height) {
@@ -540,6 +542,14 @@ window.addEventListener("resize", drawPad);
 $("pause").onclick = () => {
   if (!state) return;
   paused = !paused;
+  if (paused && shown && shownGeneration === generation) {
+    // Older packets may still be on the wire. Keep the exact visible frame
+    // until a control is intentionally edited or playback resumes.
+    frozenThrough = nextSeq - 1;
+    dirty = false;
+    held.clear();
+    $("fps").textContent = "–";
+  }
   $("paused").hidden = !paused;
   setPressed($("pause"), paused);
   $("pause").querySelector("use").setAttribute("href", paused ? "#i-play" : "#i-pause");
@@ -579,7 +589,9 @@ const shortcuts = {Space: "pause", KeyH: "hudButton", KeyF: "fullscreen", KeyP: 
 const flightKeys = ["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "KeyZ", "KeyC", "ShiftLeft", "ShiftRight"];
 window.addEventListener("keydown", e => {
   if (!state || $("guide").open || e.ctrlKey || e.altKey || e.metaKey) return;
-  if (e.target.matches("input, select") || (e.code === "Tab" && ![document.body, $("stage")].includes(e.target))) return;
+  if (e.target.matches("select, textarea, [contenteditable], input:not([type=range]):not([type=checkbox])")) return;
+  if (e.code === "Space" && e.target.matches("input")) return;
+  if (e.code === "Tab" && (e.shiftKey || ![document.body, $("stage")].includes(e.target))) return;
   if (flightKeys.includes(e.code)) {
     e.preventDefault();
     held.add(e.code);
