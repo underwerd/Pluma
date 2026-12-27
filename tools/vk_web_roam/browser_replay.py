@@ -101,10 +101,11 @@ async def run_page(args, static, tmp):
         listener = await asyncio.start_server(app.connection, "127.0.0.1", 0)
         async with listener:
             port = listener.sockets[0].getsockname()[1]
+            url = f"http://127.0.0.1:{port}/" + ("?sessions" if args.sessions else "")
             browser = await asyncio.create_subprocess_exec(
                 args.browser, "--headless", "--disable-gpu", "--disable-extensions", "--no-first-run",
                 "--disable-background-networking", "--no-default-browser-check",
-                "--user-data-dir=" + str(tmp / "profile"), f"http://127.0.0.1:{port}/",
+                "--user-data-dir=" + str(tmp / "profile"), url,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             exited = asyncio.create_task(browser.wait())
             try:
@@ -136,7 +137,9 @@ async def main():
     parser.add_argument("--browser", default="google-chrome", help="local Chrome or Chromium executable")
     parser.add_argument("--request-ms", type=int, default=35)
     parser.add_argument("--body-ms", type=int, default=45)
-    parser.add_argument("--compare-static", type=Path, help="optional earlier viewer static directory")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--compare-static", type=Path, help="optional earlier viewer static directory")
+    mode.add_argument("--sessions", action="store_true", help="test focus, second controller and reconnects")
     args = parser.parse_args()
     if not shutil.which(args.browser):
         parser.error("Supply a local Chrome or Chromium executable with --browser.")
@@ -144,7 +147,8 @@ async def main():
         parser.error("Use a request delay of 0–100 ms and a body delay of 0–200 ms.")
     work = server.OUT / "roam"
     work.mkdir(parents=True, exist_ok=True)
-    for name, directory in (("previous", args.compare_static), ("current", server.HERE / "static")):
+    current = "sessions" if args.sessions else "current"
+    for name, directory in (("previous", args.compare_static), (current, server.HERE / "static")):
         if directory is None:
             continue
         with tempfile.TemporaryDirectory(prefix="pluma-replay-", dir=work) as tmp:

@@ -15,6 +15,53 @@
   const key = (type, target = "stage") => $(target).dispatchEvent(new KeyboardEvent(type, {
     bubbles: true, cancelable: true, code: "KeyW", key: "w"
   }));
+  if (location.search === "?sessions") {
+    const report = data => socket.send(JSON.stringify({type: "report", ...data}));
+    const eye = () => JSON.stringify(state.eye);
+    try {
+      await until(() => shown >= 3);
+      const other = new WebSocket(socket.url);
+      await until(() => other.readyState === WebSocket.CLOSED || other.readyState === WebSocket.OPEN);
+      if (other.readyState !== WebSocket.CLOSED || socket.readyState !== WebSocket.OPEN)
+        throw new Error("A second controller displaced the first");
+
+      const start = eye();
+      key("keydown");
+      await until(() => eye() !== start);
+      window.dispatchEvent(new Event("blur"));
+      const stopped = eye();
+      await wait(180);
+      if (eye() !== stopped) throw new Error("Camera moved after focus loss");
+
+      for (const freeze of [false, true]) {
+        if (freeze) $("pause").click();
+        else {
+          key("keydown");
+          await until(() => eye() !== stopped);
+        }
+        // Simulate a lost key release, then an extra press while offline.
+        socket.close(1000);
+        await until(() => !$("retry").hidden);
+        const offline = eye();
+        key("keydown");
+        const staleKeys = held.size;
+        $("retry").click();
+        await until(() => shown && $("overlay").hidden);
+        if (staleKeys) throw new Error("Flight keys persisted offline");
+        await wait(180);
+        if (eye() !== offline || paused !== freeze) throw new Error("Reconnect changed camera or pause");
+        if (shown !== Number($("image").dataset.frame) || historyMs.length > shown)
+          throw new Error("Previous frame numbers or telemetry persisted");
+      }
+      if (shown !== 1 || historyMs.length !== 1 || $("fps").textContent !== "–")
+        throw new Error("Paused reconnect did not show exactly one fresh frame");
+      report({second_rejected: true, drift: false, reconnects: 2, paused_png: await snapshot()});
+    } catch (error) {
+      report({error: String(error)});
+    }
+    return;
+  }
+
   const median = data => {
     const values = [...data].sort((a, b) => a - b);
     const mid = Math.floor(values.length / 2);
