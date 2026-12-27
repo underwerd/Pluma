@@ -55,7 +55,7 @@
         <span class="spacer"></span>
         <label class="select resolution"><svg><use href="#i-screen"/></svg><select id="resolution" aria-label="渲染分辨率"></select><svg><use href="#i-down"/></svg></label>
         <button class="icon" id="hudButton" title="性能面板 (H)" aria-label="性能面板" aria-pressed="true"><svg><use href="#i-hud"/></svg></button>
-        <button class="icon" id="snapshot" title="保存当前画面为 PNG (P)" aria-label="保存当前画面为 PNG"><svg><use href="#i-photo"/></svg></button>
+        <button class="icon" id="snapshot" title="保存无损 PNG (P)" aria-label="保存无损 PNG" disabled><svg><use href="#i-photo"/></svg></button>
         <button class="icon" id="fullscreen" title="全屏 (F)" aria-label="全屏"><svg><use href="#i-expand"/></svg></button>
       </div>
 
@@ -77,6 +77,7 @@
             <div class="transport"><span>JPEG <b id="jpegTime">–</b> ms</span><span>往返 <b id="rtt">–</b> ms</span></div>
           </section>
           <div class="glass" id="ptNote" hidden><strong id="spp"></strong><span>静态场景参考</span></div>
+          <div class="glass" id="notice" role="status" hidden></div>
           <div class="glass" id="paused" hidden>画面暂停</div>
           <div id="overlay" role="status">
             <div class="loader"></div><strong id="message">正在连接渲染器</strong>
@@ -142,7 +143,7 @@
     </dl>
     <p>在俯视图选择角色或补光灯，点击或拖动即可移动。补光灯影响直射光和参考路径追踪，光源倍率同时改变间接光。</p>
     <p>Hybrid 和 U8 原图包含动态角色。ReSTIR DI 与路径追踪单独显示静态场景。相机静止后，路径追踪会持续累积样本。对照画质时请关闭角色。切换到法线或反照率，可以查看角色转身时的表面朝向和各部件的固有颜色。</p>
-    <p>FPS 按浏览器实际显示帧数统计。GPU 耗时为各通道的时间戳之和。快照保存当前 JPEG 解码画面，不含界面。</p>
+    <p>FPS 按浏览器实际显示帧数统计。GPU 耗时为各通道的时间戳之和。快照保存当前帧压缩前的 RGB 原图，不含界面。</p>
   </dialog>
 </body>
 </html>

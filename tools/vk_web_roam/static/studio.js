@@ -45,6 +45,7 @@ const historyMs = [];
 let config, state, socket, current, header, nextSeq = 1, shown = 0, decoding = 0;
 let cut = true, paused = false, dirty = true, generation = 0, selected = "actor", walking = false;
 let view = 0, walkTime = 0, lastUpdate = 0, frameCount = 0, startTime = 0;
+let snapshotSeq = 0, noticeTimer;
 
 function status(title, info = "", failed = false) {
   $("overlay").hidden = !title;
@@ -109,6 +110,7 @@ function stats(meta, request, now) {
 function display(meta, request, bitmap) {
   if (request.seq <= shown || request.gen !== generation) return;
   shown = request.seq;
+  $("snapshot").disabled = snapshotSeq !== 0;
   const image = $("image");
   if (image.width !== meta.width || image.height !== meta.height) {
     image.width = meta.width;
@@ -131,6 +133,8 @@ function display(meta, request, bitmap) {
 function connect() {
   if (socket) socket.close();
   current = header = null;
+  shown = snapshotSeq = 0;
+  $("snapshot").disabled = true;
   generation++;
   status("正在连接渲染器");
   const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
@@ -139,6 +143,7 @@ function connect() {
   let reason = "";
   ws.onclose = () => {
     if (socket !== ws) return;
+    $("snapshot").disabled = true;
     status("连接已断开", reason || "请确认本地服务和 SSH 转发正常，并关闭其他控制页面。", true);
   };
   ws.onmessage = event => {
@@ -162,11 +167,28 @@ function connect() {
       } else if (msg.type === "error") {
         reason = msg.detail;
         ws.close();
-      } else if (msg.type === "frame") header = msg;
+      } else if (msg.type === "expired") {
+        if (msg.seq === snapshotSeq) finishSnapshot("该帧已过期，请暂停后重新保存");
+      } else if (msg.type === "frame" || msg.type === "snapshot") header = msg;
       return;
     }
     const req = current;
     const meta = header;
+    if (meta && meta.type === "snapshot") {
+      header = null;
+      if (meta.seq !== snapshotSeq || meta.png_bytes !== event.data.byteLength) {
+        finishSnapshot("快照不完整，请重新保存");
+        return;
+      }
+      const blob = new Blob([event.data], {type: "image/png"});
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "pluma-" + meta.scene + "-" + meta.seq + ".png";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      finishSnapshot("已生成无损 PNG · " + meta.width + " × " + meta.height);
+      return;
+    }
     if (!req || !meta || req.seq !== meta.seq || meta.jpeg_bytes !== event.data.byteLength ||
         meta.invalid_pixels || meta.invalid_paths) {
       reason = "收到无效画面，请检查渲染器日志。";
@@ -498,16 +520,20 @@ $("fullscreen").onclick = () => {
   if (document.fullscreenElement) document.exitFullscreen();
   else if ($("stage").requestFullscreen) $("stage").requestFullscreen();
 };
+function finishSnapshot(message) {
+  snapshotSeq = 0;
+  $("snapshot").disabled = false;
+  $("notice").textContent = message;
+  $("notice").hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { $("notice").hidden = true; }, 1600);
+}
+
 $("snapshot").onclick = () => {
-  if (!shown) return;
-  const filename = "pluma-" + state.scene + "-" + shown + ".png";
-  $("image").toBlob(blob => {
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = filename;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-  }, "image/png");
+  if (!shown || snapshotSeq || socket.readyState !== WebSocket.OPEN || !$("overlay").hidden) return;
+  snapshotSeq = shown;
+  $("snapshot").disabled = true;
+  socket.send(JSON.stringify({type: "snapshot", seq: snapshotSeq}));
 };
 $("help").onclick = () => $("guide").showModal();
 $("closeGuide").onclick = () => $("guide").close();

@@ -40,6 +40,7 @@ button, .select {
 }
 button:hover, .select:hover { border-color: #556069; color: white; background: #272d32; }
 button:active { transform: translateY(1px); }
+button:disabled { cursor: default; opacity: .5; }
 button[aria-pressed=true] { background: #213a35; color: var(--mint); border-color: #31574e; }
 button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focus-visible {
   outline: 2px solid var(--mint);
@@ -143,6 +144,7 @@ main {
 .transport b { font-weight: 500; color: #f4f5f6; }
 #ptNote, #paused { right: var(--edge); bottom: var(--edge); padding: 8px 12px; font-size: 12px; }
 #ptNote strong { color: var(--gold); font: bold 13px var(--mono); margin-right: 12px; }
+#notice { top: 50%; left: 50%; transform: translate(-50%, -50%); padding: 8px 14px; font-size: 12px; z-index: 3; white-space: nowrap; }
 #paused { bottom: auto; top: var(--edge); left: 50%; right: auto; transform: translateX(-50%); }
 #overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 10px; background: #101418ed; z-index: 3; }
 #detail { max-width: 90%; color: var(--muted); font-size: 13px; text-align: center; }
