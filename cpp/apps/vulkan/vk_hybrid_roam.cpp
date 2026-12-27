@@ -340,8 +340,11 @@ namespace bolt::vk::roam {
                             r.right,
                             uint32_t(std::lround(r.width * r.split)),
                             std::exp2(r.exposure),
-                            t.spp ? 1.f / float(t.spp) : 0.f};
-            t.present = presenter_.capture(d, inputs);
+                            t.spp ? 1.f / float(t.spp) : 0.f,
+                            uint32_t(r.actor && (r.uses(Normal) || r.uses(Albedo))),
+                            r.pose.transform(),
+                            {r.lens.eye[0], r.lens.eye[1], r.lens.eye[2], 1.f}};
+            t.present = presenter_.capture(d, inputs, view.actor->curr_verts(), view.target.vis.vis_image.view);
             previous_ = r;
             const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             const auto header = t.json(++frame_, presenter_.invalid(), ms);

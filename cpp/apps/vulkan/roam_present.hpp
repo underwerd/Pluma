@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <vector>
 
@@ -15,17 +16,22 @@ namespace bolt::vk::roam {
     struct Display {
         uint32_t width, height, left, right, split;
         float exposure, inv_spp;
+        uint32_t inspect_actor;
+        VkTransformMatrixKHR model;
+        std::array<float, 4> eye;
     };
-    static_assert(sizeof(Display) == 28);
+    static_assert(sizeof(Display) == 96);
+    static_assert(offsetof(Display, model) == 32 && offsetof(Display, eye) == 80);
 
     // Reuse a single packed staging allocation. All inputs stay in their original
     // GPU layout, including progressive float sums and packed half-normals.
     class Presenter {
     public:
         explicit Presenter(const VkContext& ctx) : ctx_(ctx), timer_(ctx.create_profiler(1)) {
-            std::vector<VkDescriptorSetLayoutBinding> bindings(7);
+            std::vector<VkDescriptorSetLayoutBinding> bindings(9);
             for (uint32_t i = 0; i < bindings.size(); ++i)
                 bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            bindings.back().descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             pipe_ = ctx.create_compute_pipeline(ctx.shader_path("roam_present.comp.spv"), bindings, sizeof(Display));
         }
         Presenter(const Presenter&) = delete;
@@ -44,20 +50,27 @@ namespace bolt::vk::roam {
             return bad;
         }
 
-        double capture(const Display& d, std::array<GpuBuffer, 6> sources) {
+        double capture(const Display& d, std::array<GpuBuffer, 6> sources, const GpuBuffer& vertices,
+                       VkImageView visibility) {
             const uint32_t count = d.width * d.height;
             if (!count || count % 4)
                 throw std::invalid_argument("RGB packing needs a multiple of four pixels");
             const VkDeviceSize bytes = sizeof(uint32_t) + 3ull * count;
             reserve(bytes);
-            std::array<VkDescriptorBufferInfo, 7> infos{};
-            std::array<VkWriteDescriptorSet, 7> writes{};
-            for (uint32_t i = 0; i < infos.size(); ++i) {
-                const auto& b = i == sources.size() ? device_ : (sources[i] ? sources[i] : dummy_);
+            std::array<VkDescriptorBufferInfo, 8> infos{};
+            std::array<VkWriteDescriptorSet, 9> writes{};
+            auto bind = [&](uint32_t i, const GpuBuffer& b) {
                 infos[i] = {b.handle, 0, b.size};
                 writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, pipe_.desc_set, i,      0, 1,
                              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,      nullptr, &infos[i],      nullptr};
-            }
+            };
+            for (uint32_t i = 0; i < sources.size(); ++i)
+                bind(i, sources[i] ? sources[i] : dummy_);
+            bind(6, device_);
+            bind(7, vertices);
+            const VkDescriptorImageInfo image{VK_NULL_HANDLE, visibility, VK_IMAGE_LAYOUT_GENERAL};
+            writes.back() = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, pipe_.desc_set, 8, 0, 1,
+                             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &image, nullptr, nullptr};
             vkUpdateDescriptorSets(ctx_.device(), writes.size(), writes.data(), 0, nullptr);
             ctx_.immediate_submit([&](VkCommandBuffer cmd) {
                 timer_.reset(cmd);
