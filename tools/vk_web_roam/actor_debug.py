@@ -70,7 +70,10 @@ def check_normals(camera, normal, mask):
 def render(args, build, label):
     state = initial("workshop", "640x360")
     result = []
-    with checked_renderer(args, build, label) as process:
+    # The original inspection baseline predates deterministic point/spot
+    # lighting. Match its proposal so the comparison isolates debug pixels.
+    flags = ["--sample-all-lamps"] if args.baseline_build and label == "current" else []
+    with checked_renderer(args, build, label, *flags) as process:
         for i, patch in enumerate(STEPS):
             state.update(patch)
             _, frame = capture(process, state, reset=i == 0)
