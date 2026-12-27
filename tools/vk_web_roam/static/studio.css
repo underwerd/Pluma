@@ -114,6 +114,7 @@ main {
 #stage:fullscreen #frame { width: min(100vw, 177.77778vh); }
 .glass {
   position: absolute;
+  z-index: 1;
   color: #fff;
   border: 1px solid #ffffff29;
   background: #10171bd4;
@@ -125,9 +126,10 @@ main {
 .badge { display: flex; gap: 8px; align-items: center; font: 600 12px var(--mono); letter-spacing: .4px; top: var(--edge); padding: 6px 11px 6px 6px; }
 #badgeA { left: var(--edge); }
 #badgeB { right: var(--edge); }
-#divider { position: absolute; inset-block: 0; width: 26px; transform: translateX(-50%); cursor: col-resize; touch-action: none; z-index: 2; }
+/* Keep the line below the labels and the drag handle above them. */
+#divider { position: absolute; inset-block: 0; width: 26px; margin-left: -13px; cursor: col-resize; touch-action: none; }
 #divider::before { content: ""; position: absolute; left: 12px; height: 100%; width: 2px; background: #f5f7f8ec; box-shadow: 0 0 4px #1d1e2280; }
-#divider svg { position: absolute; background: #f5f7f8; color: #171c20; width: 30px; height: 42px; top: calc(50% - 21px); left: -2px; border-radius: 10px; box-shadow: 0 2px 14px #17171a44; }
+#divider svg { position: absolute; z-index: 2; background: #f5f7f8; color: #171c20; width: 30px; height: 42px; top: calc(50% - 21px); left: -2px; border-radius: 10px; box-shadow: 0 2px 14px #17171a44; }
 #hud { bottom: var(--edge); left: var(--edge); padding: 12px 14px; width: 247px; font: 12px/1.4 var(--mono); }
 .headline, .headline div, .transport, .pass { display: flex; align-items: baseline; }
 .headline, .transport { justify-content: space-between; }
