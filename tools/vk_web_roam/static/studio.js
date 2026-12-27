@@ -79,7 +79,7 @@ function transmit() {
   }
   const seq = nextSeq++;
   const {mode_left, mode_right, split, split_x} = state;
-  current = {seq, gen: generation, begin: performance.now(), mode_left, mode_right, split, split_x};
+  current = {seq, gen: generation, begin: performance.now(), mode_left, mode_right, split, split_x, eye: state.eye};
   socket.send(JSON.stringify({type: "frame", seq, state: {...state, reset: cut}}));
   dirty = cut = false;
 }
@@ -105,7 +105,6 @@ function stats(meta, request, now) {
   $("ms").textContent = meta.total_ms.toFixed(2);
   $("jpegTime").textContent = meta.jpeg_ms.toFixed(1);
   $("rtt").textContent = Math.round(now - request.begin);
-  $("position").textContent = "XYZ  " + state.eye.map(x => x.toFixed(2)).join("  ");
   for (const {key, item, part, ms} of passes) {
     const value = meta[key];
     part.hidden = item.hidden = !value;
@@ -137,6 +136,12 @@ function display(meta, request, bitmap) {
   recorder.drawImage(bitmap, 0, 0);
   image.dataset.frame = meta.frame;
   const {mode_left: a, mode_right: b, split, split_x: x} = request;
+  // Controls can already target the next frame. Anchor the overlay to the
+  // same camera and split as the pixels, even if playback pauses mid-drag.
+  $("position").textContent = "XYZ  " + request.eye.map(v => v.toFixed(2)).join("  ");
+  $("divider").hidden = !split;
+  $("divider").style.left = x * 100 + "%";
+  $("divider").setAttribute("aria-valuenow", Math.round(x * 100));
   $("leftTitle").textContent = titles[a].toUpperCase();
   $("rightTitle").textContent = titles[b].toUpperCase();
   $("badgeA").hidden = split && x < .12;
@@ -267,9 +272,6 @@ function syncView(index) {
 function syncSplit() {
   setPressed($("split"), state.split);
   $("mode_right").parentElement.classList.toggle("active", state.split);
-  $("divider").hidden = !state.split;
-  $("divider").style.left = state.split_x * 100 + "%";
-  $("divider").setAttribute("aria-valuenow", Math.round(state.split_x * 100));
 }
 
 function refresh() {
@@ -382,7 +384,6 @@ function drag(el, onStart, onMove) {
 function wipe(event) {
   const area = $("image").getBoundingClientRect();
   state.split_x = clamp((event.clientX - area.left) / area.width, 0, 1);
-  syncSplit();
   change();
 }
 drag($("divider"), wipe, wipe);
@@ -390,7 +391,6 @@ $("divider").onkeydown = event => {
   if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
   event.preventDefault();
   state.split_x = clamp(state.split_x + (event.key === "ArrowLeft" ? -.02 : .02), 0, 1);
-  syncSplit();
   change();
 };
 
