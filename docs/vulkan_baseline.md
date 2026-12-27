@@ -422,3 +422,91 @@ Phase 7 proves end-to-end deployability of Vulkan Pluma inside a real-time game-
 - **Build**: All **20 Vulkan executables** (`15` from Phases 1–6 + `vk_hybrid_amortized_check`, `vk_hybrid_restir_check`, `vk_hybrid_actor_check`, `vk_hybrid_denoiser_check`, `vk_hybrid_realtime`) built with **`0` compiler warnings** (`-Wall -Wextra -Wpedantic`); all **61 SPIR-V modules** compiled with `-O` and validated with `spirv-val --target-env vulkan1.3`.
 - **Backend Layering**: `python3 tools/backend_includes.py` = **`0` violations**.
 - **Genuine Khronos + Sync Validation (`libVkLayer_khronos_validation.so` + `SYNCHRONIZATION_VALIDATION_EXT`)**: **`0` errors / `0` sync hazards / `0` leaks / `0` NaN or negative RGB** across all four standalone checkers (`vk_hybrid_{amortized,restir,actor,denoiser}_check`) and the unified 5-stage `vk_hybrid_realtime` engine (`UNIFIED_RT_ZERO_VAL_ERRORS`). Visually inspected across all 4 module galleries and the 6-frame 1080p `workshop` unified storyboard (moving camera + walking robot behind/in front of stools + live Neutral → Twilight Blue → Golden Boost lighting transitions).
+
+## 12. Browser flight workbench over SSH
+
+### 12.1 Run and verify
+
+From the repository root, use a Vulkan SDK with glslc, spirv-val and the Khronos validation layer, the NVIDIA driver ICD, Ninja, a C++20 compiler and Python 3.8+ with Pillow. The server needs no frontend build or third-party WebSocket library. Prefer a system Python with libjpeg-turbo and `os.memfd_create`. All measurements here used device 0.
+
+```sh
+export CUDA_VISIBLE_DEVICES=0
+export OMP_NUM_THREADS=12
+cmake -S cpp -B cpp/out/build -G Ninja -DBOLT_WITH_VULKAN=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-11
+cmake --build cpp/out/build --target vk_hybrid_roam vk_pathtrace --parallel 8
+python3 tools/backend_includes.py
+python3 tools/vk_web_roam/server.py --device 0 --prepare all
+python3 tools/vk_web_roam/server.py --device 0 --scene workshop --resolution 1280x720 --quality 84
+```
+
+The optional preparation step builds four missing snapshots with `vk_snapshot_replay --dump … --fp16 --n 8 --K 4 --g 1 --reps 1` at 320×180. The server otherwise builds them on demand. Allow several minutes for the first launch and about 926 MiB for the cache. Pass a fresh `--cache-dir` after upstream scene or snapshot changes. The server and checker accept `--build-dir`, `--cache-dir` and `--pipe`. JPEG quality ranges from 70 to 92. Default `--host 127.0.0.1 --port 8766` supports one active controller. Keep this unauthenticated service on loopback.
+
+On the client, run `ssh -N -L 8766:127.0.0.1:8766 <host>`, then open [the workbench](http://127.0.0.1:8766/). Drag to look around, scroll to change horizontal field of view, use WASD to fly, QE for altitude, ZC for roll, Shift to accelerate, Space to pause, 1–3 for presets, R to return, H for telemetry, F for fullscreen and P for PNG. Use the split button and drag the divider. The XZ pad moves the actor or point lamp. Moving a dark lamp sets its power to 2. The floor plan shows bounds, without collision constraints. The PNG captures the decoded JPEG without controls. Close the tab to release the renderer. Ctrl+C stops the server. An idle WebSocket times out after 120 seconds by default.
+
+Stop the manual server before running the checker. Each invocation owns its HTTP listener, one persistent renderer and its output directory.
+
+```sh
+python3 tools/vk_web_roam/check.py --device 0 --validation --out cpp/out/roam/check-val
+python3 tools/vk_web_roam/check.py --device 0 --frames 300 --out cpp/out/roam/check-frames
+python3 tools/vk_web_roam/check.py --device 0 --soak 6000 --out cpp/out/roam/check-soak
+```
+
+### 12.2 State, history and lighting
+
+* `tools/vk_web_roam/server.py` serves three local files and a masked WebSocket at `/ws`. The opening JSON `hello` supplies scenes, camera presets, initial state, modes and sizes. Send `{"type":"frame","seq":1,"state":{"split":true,"mode_left":"hybrid","mode_right":"pathtrace","split_x":0.5}}`. Each validated patch updates the previous state atomically. Optional `status` messages precede one `frame` JSON with the same sequence number and one binary JPEG. Invalid controls produce `error` and retain the last state. See `controls.py` for field limits and the exact stdin text protocol.
+* `cpp/apps/vulkan/vk_hybrid_roam.cpp` keeps a Vulkan context, static dual acceleration structures, solver, camera visibility, ReSTIR reservoirs, actor, denoiser and PT resources alive across frames. Scene changes rebuild the world in that process. Resolution changes rebuild view targets. The default output is newline-delimited JSON followed by exactly `width × height × 3` RGB8 bytes. With `--rgb-fd FD` the renderer publishes RGB to one shared slot before writing the header. The server copies it before the next request. The two transports matched on 102/102 CRCs.
+* Flight uses horizontal FOV. The second preset converts the scene kit's vertical FOV for a 16:9 frame. Smooth motion retains SVGF/TAA history. A cut occurs on explicit reset, scene or size changes, relighting, translation over 0.45 m, FOV change over 8°, pitch change over 0.25 rad or yaw/roll delta with cosine below 0.97. Switching the actor or primary direct method resets the room filters. PT also resets after any camera change or re-entering PT. Changing exposure or moving an interior divider preserves PT samples.
+* `hybrid` combines amortized U8 indirect illumination (1–6 rounds), Flight, optional ReSTIR for primary diffuse local lights, actor and SVGF/TAA. `u8_raw` shows the pre-filter composite. Sky, directional, secondary, alpha and sharp paths retain their Flight lighting. The actor has per-frame deformation, BLAS refit, motion, contact and cast shadow passes. Its static light probes follow global gain. The interactive actor pass approximates large area-emitter lists with at most 32 stratified representatives.
+* `restir` is direct local lighting on the static room. `pathtrace` is progressive room PT, one sample per frame by default. Both omit the dynamic actor, so pose changes do not invalidate PT. Disable the actor for matched comparisons. `debug_normal` and `debug_albedo` read the denoiser's static G-buffer. Dynamic pixels use a reversed camera ray and white bypass value. The pad lamp affects direct lighting, shadows and PT. Its new indirect bounce is absent from the precomputed U8 field. Global gain scales both the existing indirect response and the emitters. The extra lamp has a fixed nonzero ReSTIR proposal. A gain change updates solver lamps before the mobile lamp is rewritten.
+* `total_ms` sums GPU timestamp scopes for U8 including patch work, visibility plus Flight, ReSTIR, actor including bridge, denoiser, PT and display packing plus transfer. Nested counters such as `blas_refit_ms` must not be added again. It excludes setup, command submission gaps, CPU readback, JPEG and networking. `gpu_fps` is its reciprocal rate. Server `fps` smooths consecutive encoded replies. The HUD counts decoded browser draws and reports round trip separately.
+
+### 12.3 Measured results on one RTX 3090
+
+Release build, device 0, loopback, system Python 3.8 with Pillow 7, quality 84, shared memory. Each row follows the same sinusoidal camera and actor motion with Hybrid, ReSTIR, actor and two U8 rounds enabled. Exclude the initial frame and 24 warm-ups, then count 300 complete JPEG replies. Wall time runs from sending a request until the last binary byte arrives. This excludes client decoding and SSH latency. Columns with three numbers give p50 / p95 / p99 in milliseconds. Individual pass values are medians and need not add to the median total.
+
+| Scene | Size | Received FPS | GPU total | Wall | U8 | Vis + Flight | Actor | ReSTIR | Filter | Output | JPEG |
+|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| workshop | 1280x720 | 29.145 | 11.60 / 14.21 / 14.58 | 35.39 / 40.46 / 42.14 | 1.583 | 5.893 | 0.982 | 1.813 | 1.123 | 0.301 | 10.421 |
+| workshop | 1920x1080 | 19.862 | 18.90 / 20.05 / 20.42 | 50.55 / 55.20 / 56.24 | 1.605 | 7.884 | 1.834 | 4.391 | 2.537 | 0.670 | 16.657 |
+| enclosure | 1280x720 | 36.988 | 7.10 / 9.86 / 9.88 | 26.89 / 30.79 / 34.83 | 0.240 | 0.995 | 1.335 | 2.950 | 1.272 | 0.315 | 7.908 |
+| enclosure | 1920x1080 | 20.335 | 18.09 / 19.07 / 19.10 | 49.04 / 52.57 / 55.38 | 0.303 | 2.686 | 2.727 | 8.448 | 3.270 | 0.682 | 15.720 |
+| reading_room | 1280x720 | 28.531 | 13.23 / 13.55 / 13.74 | 34.90 / 38.00 / 40.25 | 3.603 | 3.984 | 1.913 | 2.246 | 1.139 | 0.305 | 9.329 |
+| reading_room | 1920x1080 | 19.486 | 19.75 / 20.23 / 20.41 | 51.04 / 55.37 / 60.99 | 3.575 | 5.090 | 3.123 | 4.533 | 2.493 | 0.670 | 16.543 |
+| blog_spheres | 1280x720 | 32.205 | 10.18 / 12.08 / 12.31 | 31.25 / 34.69 / 37.57 | 0.316 | 4.937 | 1.076 | 2.314 | 1.242 | 0.310 | 8.820 |
+| blog_spheres | 1920x1080 | 20.192 | 19.21 / 19.88 / 20.00 | 49.48 / 52.83 / 54.36 | 0.329 | 8.287 | 1.764 | 5.304 | 2.781 | 0.678 | 15.559 |
+
+The separate 89-frame Khronos run confirmed the synchronization feature in the layer's active settings and observed layer unload. It reported zero validation errors, synchronization hazards, leaks, non-finite paths and invalid pixels. HTTP returned 200 and WebSocket upgraded with 101. The camera move changed grayscale by 15.292 levels on average. Changed-pixel centroids moved from 59.5% to 30.0% of image width when dragging the actor. For five lighting states, the aligned right-hand PT crop after five samples matched PT alone exactly. Switching from no lamp to right, left, half gain, then off changed the crop by 41.45, 15.71, 25.37 and 9.95 grayscale levels. Validated hot switches into enclosure, reading room, spheres and workshop took 991, 2069, 1072 and 1543 ms, including the first frame.
+
+The 6000-frame soak used 10 cycles of all four scenes at 1080p, changing the divider, path tracing and iteration count. One child survived the full sequence. Device-wide memory at the end of each cycle was 1334 MiB in all ten measurements, then 4 MiB after exit. Chrome also exercised input, lamp and actor dragging, pause, split, 1080p snapshot download, fullscreen, hot switches and responsive sizes from 340 to 1920 pixels wide with no JavaScript errors.
+
+### 12.4 Matched quality audit
+
+The optional audit needs NumPy in addition to Pillow. Use the same prepared snapshots as the viewer.
+
+```sh
+ref=cpp/out/roam/reference
+mkdir -p "$ref"
+for scene in workshop enclosure reading_room blog_spheres; do
+  cpp/out/build/vk_pathtrace --device 0 --spp 4096 --batch-spp 4 --stream 65537 --tag ref4096 --out "$ref" "$scene" 1920 1080
+done
+python3 tools/vk_web_roam/quality.py --device 0 --samples 512 --references "$ref"
+python3 tools/vk_web_roam/quality.py --device 0 --flythrough --samples 1024 --out cpp/out/roam/flythrough
+```
+
+All values below use full-HD pre-JPEG RGB8 with zero exposure compensation, Reinhard mapping and gamma 2.2. Static columns compare the original camera without actor or mobile lamp to independent 4096 spp PT. The moving column averages nine PSNR values over a 121-frame continuous flight without the actor. Each fifteenth camera position was held for an independent reference. The conservative counter limit reduced the requested eight-sample batch to five, yielding 1025 spp at the final whole batch. Separate actor-motion runs checked refits on every frame, uninterrupted history until a hard cut, and finite pixels.
+
+| Scene | Raw + DI, 64th frame | Hybrid native, 64th | Hybrid + DI, 64th | PT 1 spp | PT 64 spp | PT 512 spp | Moving Hybrid + DI mean / minimum |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| workshop | 27.833 | 31.669 | 30.867 | 18.672 | 30.453 | 35.131 | 29.105 / 28.588 |
+| enclosure | 35.871 | 43.587 | 44.543 | 20.302 | 37.783 | 45.952 | 44.840 / 44.135 |
+| reading_room | 29.232 | 32.713 | 32.904 | 15.962 | 28.285 | 34.585 | 32.087 / 31.650 |
+| blog_spheres | 32.968 | 35.666 | 35.633 | 25.319 | 34.055 | 41.251 | 35.330 / 35.151 |
+
+These are display-domain dB values. They do not establish radiometric agreement. ReSTIR reduced static PSNR in the workshop and can leave speckle below the table. Use the direct-light toggle for a native comparison. A 64-frame denoised image and a 64 spp PT image have different costs. For limited GPU time, run `vk_pathtrace --time-budget-ms T --batch-spp 1 --ref-npy REF` with the same scene and size, using the actual completed sample count and time. The following illustrative pilot runs crossed each target at a whole-sample boundary. These runs were separate from the controlled streaming benchmark.
+
+| Scene | 16.67 ms target, spp / actual ms | 33.33 ms | 50 ms |
+|---|---:|---:|---:|
+| workshop | 2 / 25.216 | 3 / 41.552 | 4 / 55.306 |
+| enclosure | 3 / 21.025 | 5 / 35.065 | 8 / 56.109 |
+| reading_room | 1 / 20.093 | 2 / 40.266 | 3 / 60.208 |
+| blog_spheres | 2 / 17.461 | 4 / 36.016 | 6 / 54.077 |
