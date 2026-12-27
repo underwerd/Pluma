@@ -457,12 +457,12 @@ python3 tools/vk_web_roam/check.py --device 0 --soak 6000 --out cpp/out/roam/che
 * `cpp/apps/vulkan/vk_hybrid_roam.cpp` keeps a Vulkan context, static dual acceleration structures, solver, camera visibility, ReSTIR reservoirs, actor, denoiser and PT resources alive across frames. Scene changes rebuild the world in that process. Resolution changes rebuild view targets. The default output is newline-delimited JSON followed by exactly `width × height × 3` RGB8 bytes. With `--rgb-fd FD` the renderer publishes RGB to one shared slot before writing the header. The server copies it before the next request. The two transports matched on 102/102 CRCs.
 * Flight uses horizontal FOV. The second preset converts the scene kit's vertical FOV for a 16:9 frame. Smooth motion retains SVGF/TAA history. A cut occurs on explicit reset, scene or size changes, relighting, translation over 0.45 m, FOV change over 8°, pitch change over 0.25 rad or yaw/roll delta with cosine below 0.97. Switching the actor or primary direct method resets the room filters. PT also resets after any camera change or re-entering PT. Changing exposure or moving an interior divider preserves PT samples.
 * `hybrid` combines amortized U8 indirect illumination (1–6 rounds), Flight, optional ReSTIR for primary diffuse local lights, actor and SVGF/TAA. `u8_raw` shows the pre-filter composite. Sky, directional, secondary, alpha and sharp paths retain their Flight lighting. The actor has per-frame deformation, BLAS refit, motion, contact and cast shadow passes. Its static light probes follow global gain. The interactive actor pass approximates large area-emitter lists with at most 32 stratified representatives.
-* `restir` is direct local lighting on the static room. `pathtrace` is progressive room PT, one sample per frame by default. Both omit the dynamic actor, so pose changes do not invalidate PT. Disable the actor for matched comparisons. `debug_normal` and `debug_albedo` combine the static G-buffer with deformed actor normals and material colours reconstructed at display time. The pad lamp affects direct lighting, shadows and PT. Its new indirect bounce is absent from the precomputed U8 field. Global gain scales both the existing indirect response and the emitters. The extra lamp has a fixed nonzero ReSTIR proposal. A gain change updates solver lamps before the mobile lamp is rewritten.
+* `restir` is direct local lighting on the static room. `pathtrace` is progressive room PT, one sample per frame by default. Both omit the dynamic actor, so pose changes do not invalidate PT. Disable the actor for matched comparisons. `debug_normal` and `debug_albedo` combine the static G-buffer with deformed actor normals and material colours reconstructed at display time. The pad lamp affects direct lighting, shadows and PT. Its new indirect bounce is absent from the precomputed U8 field. Global gain scales both the existing indirect response and the emitters. Up to two spot and point emitters, including the draggable lamp, are evaluated explicitly when the scene supplies an area-light proposal. Section 12.7 covers the fallback. A gain change updates solver lamps before the mobile lamp is rewritten.
 * `total_ms` sums GPU timestamp scopes for U8 including patch work, visibility plus Flight, ReSTIR, actor including bridge, denoiser, PT and display packing plus transfer. Nested counters such as `blas_refit_ms` must not be added again. It excludes setup, command submission gaps, CPU readback, JPEG and networking. `gpu_fps` is its reciprocal rate. Server `fps` smooths consecutive encoded replies. The HUD counts decoded browser draws and reports round trip separately.
 
 ### 12.3 Measured results on one RTX 3090
 
-Release build, device 0, loopback, system Python 3.8 with Pillow 7, quality 84, shared memory. Each row follows the same sinusoidal camera and actor motion with Hybrid, ReSTIR, actor and two U8 rounds enabled. Exclude the initial frame and 24 warm-ups, then count 300 complete JPEG replies. Wall time runs from sending a request until the last binary byte arrives. This excludes client decoding and SSH latency. Columns with three numbers give p50 / p95 / p99 in milliseconds. Individual pass values are medians and need not add to the median total.
+Historical streaming baseline from the build at `4b4a6f8f` before the actor inspection, snapshot and lighting changes. Release build, device 0, loopback, system Python 3.8 with Pillow 7, quality 84, shared memory. Each row follows the same sinusoidal camera and actor motion with Hybrid, ReSTIR, actor and two U8 rounds enabled. Exclude the initial frame and 24 warm-ups, then count 300 complete JPEG replies. Wall time runs from sending a request until the last binary byte arrives. This excludes client decoding and SSH latency. Columns with three numbers give p50 / p95 / p99 in milliseconds. Individual pass values are medians and need not add to the median total.
 
 | Scene | Size | Received FPS | GPU total | Wall | U8 | Vis + Flight | Actor | ReSTIR | Filter | Output | JPEG |
 |---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -481,7 +481,7 @@ The 6000-frame soak used 10 cycles of all four scenes at 1080p, changing the div
 
 ### 12.4 Matched quality audit
 
-The optional audit needs NumPy in addition to Pillow. Use the same prepared snapshots as the viewer.
+The optional audit needs NumPy in addition to Pillow. Use the same prepared snapshots as the viewer. The table below records the original all-light proposal at `4b4a6f8f`. Current defaults use the small-lamp split described in Section 12.7.
 
 ```sh
 ref=cpp/out/roam/reference
@@ -502,7 +502,7 @@ All values below use full-HD pre-JPEG RGB8 with zero exposure compensation, Rein
 | reading_room | 29.232 | 32.713 | 32.904 | 15.962 | 28.285 | 34.585 | 32.087 / 31.650 |
 | blog_spheres | 32.968 | 35.666 | 35.633 | 25.319 | 34.055 | 41.251 | 35.330 / 35.151 |
 
-These are display-domain dB values. They do not establish radiometric agreement. ReSTIR reduced static PSNR in the workshop and can leave speckle below the table. Use the direct-light toggle for a native comparison. A 64-frame denoised image and a 64 spp PT image have different costs. For limited GPU time, run `vk_pathtrace --time-budget-ms T --batch-spp 1 --ref-npy REF` with the same scene and size, using the actual completed sample count and time. The following illustrative pilot runs crossed each target at a whole-sample boundary. These runs were separate from the controlled streaming benchmark.
+These are display-domain dB values. They do not establish radiometric agreement. The original all-light ReSTIR proposal reduced static PSNR in the workshop and left speckle below the table. Use the direct-light toggle for a native comparison. A 64-frame denoised image and a 64 spp PT image have different costs. For limited GPU time, run `vk_pathtrace --time-budget-ms T --batch-spp 1 --ref-npy REF` with the same scene and size, using the actual completed sample count and time. The following illustrative pilot runs crossed each target at a whole-sample boundary. These runs were separate from the controlled streaming benchmark.
 
 | Scene | 16.67 ms target, spp / actual ms | 33.33 ms | 50 ms |
 |---|---:|---:|---:|
@@ -515,7 +515,7 @@ These are display-domain dB values. They do not establish radiometric agreement.
 
 The denoiser deliberately bypasses dynamic geometry. The display shader instead checks the actor bit in the visibility image, reads the three deformed vertices and interpolates the local position and normal with the raster barycentrics. The deformer already compensates for lateral scaling. The display pass applies the same uniform instance scale and rotation as the actor shader, normalizes, and orients the result toward the camera. Normal RGB8 encodes `0.5 + 0.5 × n` linearly. Albedo uses the shared eight-entry material palette and gamma 2.2. Exposure does not affect either view.
 
-With NumPy and the workshop snapshot available, run `python3 tools/vk_web_roam/actor_debug.py --device 0 --validation`. Add `--baseline-build <previous-build-directory>` for an optional matched comparison to the executable and shaders from revision `4b4a6f8f`. Each build renders 13 frames at 640×360. PNGs and validation logs are under `cpp/out/roam/actor-debug`. This is a functional comparison on a shared RTX 3090 with about 3 GiB in other use. No performance claim follows from it.
+With NumPy and the workshop snapshot available, run `python3 tools/vk_web_roam/actor_debug.py --device 0 --validation`. Add `--baseline-build <previous-build-directory>` for an optional matched comparison to the executable and shaders from revision `4b4a6f8f`. Each build renders 13 frames at 640×360. Baseline comparison selects `--sample-all-lamps` in the current renderer to isolate the inspection change. PNGs and validation logs are under `cpp/out/roam/actor-debug`. This is a functional comparison on a shared RTX 3090 with about 3 GiB in other use. No performance claim follows from it.
 
 | Workshop pose | Actor material pixels | Interior normal samples | Mean interior X, pixels | Minimum view cosine | Median view cosine |
 |---|---:|---:|---:|---:|---:|
@@ -529,3 +529,33 @@ All eight palette entries appeared in both poses. Every changed albedo pixel bel
 The server keeps the most recent three raw frame payloads per connection, at most 17.8 MiB at 1920×1080. This covers the displayed frame plus two in flight or decoding. Each `frame` request must use a distinct sequence number for unambiguous snapshots. The page requests `{"type":"snapshot","seq":N}` using the sequence that has actually been drawn, including a paused frame. A `snapshot` JSON reply includes `scene`, `seq`, `frame`, `width`, `height`, `pt_spp` and `png_bytes`, followed by one binary PNG. If the sequence has left the window, the response is `{"type":"expired","seq":N}` without binary data. The server never substitutes another frame. This preserves the GPU's tone-mapped RGB8 values and excludes onscreen controls. It does not export linear HDR.
 
 Run `python3 tools/vk_web_roam/check.py --device 0 --validation --snapshots --out cpp/out/roam/shot-check` after preparing workshop. The six-frame functional test on the shared GPU returned four PNGs and two expected expiry notifications. Repeated split snapshots were identical. PT advanced from one to two samples on the next render. First-frame and actor material PNGs matched the direct renderer byte for byte against `actor-debug/current-0.png` and `actor-debug/current-3.png`. The first JPEG differed by 2.083 grayscale levels on average. Chrome downloads matched the displayed frame in all three cases tested (pause, walk and split). The validation log recorded layer unload without errors or synchronization hazards.
+
+### 12.7 Stable local illumination and reset checks
+
+A bright spot above the workbench often won a sample even where the tabletop blocked its path to the floor. Testing more candidates still left a noisy shadow. `HybridRestirDiGpu` now accepts an optional fourth constructor parameter, `exact_lamp_budget`. The library default of zero preserves the all-light proposal. The viewer passes two. When the combined point and spot count fits that budget and the area emitters have positive power, the alias table is normalized over area emitters only. The shading pass adds each remaining lamp once with its BRDF, geometric factor and visibility. No proposal factor applies to this sum. The room gain scales the combined result. If the budget does not cover the full group or the area proposal is empty, the original all-light sampler handles the entire list. Explicit evaluation can add shadow rays. The shared-device tests below assess correctness and image quality only.
+
+Run both short checks with Pillow, NumPy and prepared snapshots.
+
+```sh
+python3 tools/vk_web_roam/light_check.py --device 0 --validation --out cpp/out/roam/light-matched
+python3 tools/vk_web_roam/light_check.py --device 0 --validation --other-scenes --out cpp/out/roam/light-roundtrip
+```
+
+The workshop run compares `vk_hybrid_roam --sample-all-lamps` against the new default on a shared RTX 3090. Both runs start at the same 640×360 pinhole camera with the actor off, zero extra lamp power, zero exposure compensation, ReSTIR enabled and two GI iterations. The held-camera PT reference uses stream 65537 and 32 batches of eight samples at that same resolution. The table averages display-domain PSNR over frames 5–18. Temporal MAE averages absolute RGB8 changes to the preceding frame. The table shows inclusive pixel ranges measured from the upper left.
+
+| Region | Prior PSNR (dB) | New PSNR (dB) | Prior temporal MAE | New temporal MAE |
+|---|---:|---:|---:|---:|
+| Full frame | 28.209 | 28.877 | 2.0885 | 1.8710 |
+| Under bench, X 247–318, Y 236–266 | 22.598 | 37.588 | 4.2107 | 0.0645 |
+| Stool shadow, X 164–202, Y 319–333 | 27.971 | 37.251 | 3.0454 | 0.0455 |
+
+The all-light replay matched the previous executable byte for byte on the final workshop frame. The split test kept PT accumulation through an exposure adjustment. A small yaw change reset PT and retained the Hybrid filters. Changing the lamp or gain reset both. For a half-power change, the predicted encoded value is `255 × (0.5 × y / (1 − 0.5 × y))^(1/2.2)`, where `y = (full_power_code / 255)^2.2`. The largest PT discrepancy was 1.1043 RGB8 levels. Each scene went entirely black at zero gain. After restoring the light, the fixed-seed PT half matched its original pixels exactly.
+
+| Lamp moved from X −0.8 to +0.8 | Left view | Left MAE | Right PT MAE |
+|---|---|---:|---:|
+| Workshop | Hybrid | 12.9132 | 12.6579 |
+| Enclosure | ReSTIR DI | 21.6027 | 21.2089 |
+| Spheres | ReSTIR DI | 25.9291 | 30.8362 |
+| Reading room | ReSTIR DI | 21.2299 | 18.9981 |
+
+Both checks save PNGs and per-process validation logs in their output directories. The workshop used eight PT samples per update and the other three used one. The runs reported zero invalid paths, non-finite pixels, synchronization hazards, validation errors or leaks. These local shadow results do not estimate full-HD streaming speed or quality on other camera paths.
