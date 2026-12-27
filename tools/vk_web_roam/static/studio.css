@@ -240,7 +240,7 @@ dialog p { margin-top: 12px; color: var(--muted); }
   .hint:nth-of-type(n+4) { display: none; }
   #hud { transform-origin: left bottom; transform: scale(.8); }
 }
-@media (max-width: 590px) {
+@media (max-width: 590px), (min-width: 480px) and (max-width: 1000px) and (max-height: 620px) and (orientation: landscape) {
   :root { --gap: 9px; --edge: 9px; }
   aside { display: block; }
   .group + .interaction { border-top: 1px solid var(--line); border-left: 0; }
@@ -254,4 +254,31 @@ dialog p { margin-top: 12px; color: var(--muted); }
   .brand strong { font-size: 17px; }
   .select b, .badge b { font-size: 10px; }
   .select select { font-size: 11px; padding-left: 30px; }
+}
+
+/* A touch drag on the image looks around. Keep the complete view and
+   pause button reachable without having to scroll through the image. */
+@media (min-width: 480px) and (max-width: 1000px) and (max-height: 620px) and (orientation: landscape) {
+  :root { --gap: 7px; --header: 46px; --tool: 30px; }
+  header { grid-template-columns: auto 1fr auto; height: var(--header); padding: 0 var(--gap); }
+  .brand strong { display: none; }
+  nav { grid-row: auto; grid-column: auto; justify-content: center; }
+  nav button { height: 30px; padding: 0 5px; font-size: 12px; }
+  .toolbar { gap: 4px; flex-wrap: nowrap; margin-bottom: 6px; }
+  .toolbar .spacer, .select svg { display: none; }
+  .select:not(.resolution) { flex: 1; min-width: 0; }
+  .select select { padding: 0 3px 0 23px; }
+  .select b { left: 4px; padding: 4px; }
+  .resolution { flex: 0 0 82px; }
+  .resolution select { padding-left: 3px; text-align: center; }
+  #split { width: var(--tool); }
+  #stage:not(:fullscreen) { max-width: calc((100dvh - 132px) * 16 / 9); margin-inline: auto; }
+  #hud { transform-origin: left bottom; transform: scale(.8); }
+  footer { height: 36px; }
+}
+@media (min-width: 660px) and (max-width: 1000px) and (max-height: 620px) and (orientation: landscape) {
+  main { display: grid; grid-template-columns: minmax(0, 1fr) clamp(232px, 31vw, 286px); }
+  aside { margin-top: 0; max-height: calc(100dvh - var(--header) - 2 * var(--gap)); overflow: auto; }
+  .group { padding: 11px var(--edge); }
+  #padCoords { font-size: 10px; }
 }
