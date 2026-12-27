@@ -207,7 +207,7 @@ namespace bolt::vk::roam {
         GpuReadOptions options;
 
         Targets(const VkContext& ctx, World& world, const RasterizerGpu& raster, FlightReaderGpu& reader,
-                const GpuCamera& camera)
+                const GpuCamera& camera, uint32_t exact_lamp_budget)
             : target{raster} {
             auto& vis = target.vis;
             auto& solver = *world.solver;
@@ -219,7 +219,9 @@ namespace bolt::vk::roam {
             options.cell_light_mask = &target.mask;
             auto n = world.live.info.area_light_count;
             options.use_cell_light_mask = n > 0 && n <= 64;
-            restir = std::make_unique<HybridRestirDiGpu>(ctx, world.gpu.scene, vis);
+            // Evaluate up to two analytical lamps separately from area-light
+            // reservoirs, including the optional draggable lamp.
+            restir = std::make_unique<HybridRestirDiGpu>(ctx, world.gpu.scene, vis, exact_lamp_budget);
 
             // Bake the actor's static probes once at unit room gain without the
             // mobile lamp. Moving illumination uses the live direct/shadow pass.
@@ -236,8 +238,10 @@ namespace bolt::vk::roam {
 
     class Engine {
     public:
-        Engine(const VkContext& ctx, const fs::path& dir, uint32_t pt_batch, uint64_t pt_stream)
-            : ctx_(ctx), dir_(dir), presenter_(ctx), raster_(ctx), reader_(ctx), denoiser_(ctx), pt_batch_(pt_batch) {
+        Engine(const VkContext& ctx, const fs::path& dir, uint32_t pt_batch, uint64_t pt_stream,
+               uint32_t exact_lamp_budget)
+            : ctx_(ctx), dir_(dir), presenter_(ctx), raster_(ctx), reader_(ctx), denoiser_(ctx), pt_batch_(pt_batch),
+              exact_lamp_budget_(exact_lamp_budget) {
             pt_options_.stream = pt_stream;
         }
 
@@ -254,7 +258,7 @@ namespace bolt::vk::roam {
             const bool rebuild = !targets_ || r.width != previous_.width || r.height != previous_.height;
             if (rebuild) {
                 targets_.reset();
-                targets_ = std::make_unique<Targets>(ctx_, w, raster_, reader_, cam);
+                targets_ = std::make_unique<Targets>(ctx_, w, raster_, reader_, cam, exact_lamp_budget_);
             }
             auto& view = *targets_;
             Timings t;
@@ -380,6 +384,7 @@ namespace bolt::vk::roam {
         PixelJitter last_jitter_{};
         uint64_t frame_ = 0;
         const uint32_t pt_batch_;
+        const uint32_t exact_lamp_budget_;
         PathTraceOptions pt_options_{};
     };
 
@@ -392,6 +397,7 @@ int main(int argc, char** argv) try {
     config.device_index = 0;
     int rgb_fd = -1;
     int pt_batch = 1;
+    uint32_t exact_lamp_budget = 2;
     uint64_t pt_stream = 0;
     std::filesystem::path dir = std::filesystem::path(BOLT_OUT_DIR) / "roam-cache";
     for (int i = 1; i < argc; ++i) {
@@ -400,6 +406,8 @@ int main(int argc, char** argv) try {
             config.device_index = std::stoi(argv[++i]);
         else if (arg == "--validation")
             config.enable_validation = true;
+        else if (arg == "--sample-all-lamps")
+            exact_lamp_budget = 0;
         else if (arg == "--pt-batch" && i + 1 < argc)
             pt_batch = std::stoi(argv[++i]);
         else if (arg == "--pt-stream" && i + 1 < argc)
@@ -413,7 +421,7 @@ int main(int argc, char** argv) try {
             dir = argv[++i];
         else if (arg == "--help") {
             std::puts("vk_hybrid_roam [--device N] [--validation] [--cache-dir DIR] [--rgb-fd FD]\n"
-                      "               [--pt-batch 1..16] [--pt-stream N]\n"
+                      "               [--pt-batch 1..16] [--pt-stream N] [--sample-all-lamps]\n"
                       "Run tools/vk_web_roam/server.py for the browser UI and automatic snapshot setup.");
             return 0;
         } else
@@ -434,7 +442,7 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("cannot open frame stream");
     VkContext ctx(config);
     std::cerr << "Roam GPU " << config.device_index << " " << ctx.features().device_name << "\n";
-    Engine engine(ctx, dir, static_cast<uint32_t>(pt_batch), pt_stream);
+    Engine engine(ctx, dir, static_cast<uint32_t>(pt_batch), pt_stream, exact_lamp_budget);
     std::string line;
     while (std::getline(std::cin, line))
         engine.frame(parse(line), output.get(), rgb_fd);
