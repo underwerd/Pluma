@@ -31,13 +31,16 @@ namespace bolt::vk {
     // Recreate on scene/light edits or resize. Re-render visibility for the supplied camera first.
     class HybridRestirDiGpu {
     public:
-        HybridRestirDiGpu(const VkContext& ctx, const GpuScene& scene, const GpuVisibilityBuffer& visibility);
+        // If an area proposal exists, up to exact_lamp_budget point/spot
+        // emitters can be summed exactly instead of competing in reservoirs.
+        HybridRestirDiGpu(const VkContext& ctx, const GpuScene& scene, const GpuVisibilityBuffer& visibility,
+                          uint32_t exact_lamp_budget = 0);
         ~HybridRestirDiGpu();
         HybridRestirDiGpu(const HybridRestirDiGpu&) = delete;
         HybridRestirDiGpu& operator=(const HybridRestirDiGpu&) = delete;
 
-        // Update a point emitter that had nonzero probability at setup. Keeps
-        // the original proposal PMF and resets reuse. Wait for any prior use.
+        // Update an exact point emitter or one with nonzero proposal support.
+        // Keeps the PMF fixed and resets reuse. Wait for any prior use externally.
         void update_point_lamp(uint32_t index, const GpuPointLamp& lamp);
 
         // Record once per frame and submit in order on one queue. No CPU waits or readbacks.
@@ -53,7 +56,7 @@ namespace bolt::vk {
         void destroy() noexcept;
 
         const VkContext& ctx_;
-        uint32_t width_, height_, light_count_ = 0, frame_ = 0;
+        uint32_t width_, height_, light_count_ = 0, sampled_count_ = 0, frame_ = 0;
         std::vector<float> point_pmf_;
         bool history_ = false;
         std::array<ComputePipeline, 4> pipes_{};

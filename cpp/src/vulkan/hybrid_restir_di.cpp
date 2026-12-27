@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <numbers>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -75,7 +76,7 @@ namespace bolt::vk {
             return lights;
         }
 
-        std::vector<Alias> build_alias(std::vector<Light>& lights) {
+        std::vector<Alias> build_alias(std::span<Light> lights) {
             const auto n = lights.size();
             std::vector<double> mass;
             for (const Light& l : lights) {
@@ -90,10 +91,8 @@ namespace bolt::vk {
                 mass.push_back(lum * angle * std::numbers::pi);
             }
             const double total = std::accumulate(mass.begin(), mass.end(), double{0});
-            if (total == 0) {
-                lights.clear();
+            if (total == 0)
                 return {};
-            }
             std::vector<Alias> table(n);
             std::vector<uint32_t> small, large;
             for (uint32_t i = 0; i < n; ++i) {
@@ -182,7 +181,8 @@ namespace bolt::vk {
         }
     }  // namespace
 
-    HybridRestirDiGpu::HybridRestirDiGpu(const VkContext& ctx, const GpuScene& scene, const GpuVisibilityBuffer& vis)
+    HybridRestirDiGpu::HybridRestirDiGpu(const VkContext& ctx, const GpuScene& scene, const GpuVisibilityBuffer& vis,
+                                         uint32_t exact_lamp_budget)
         : ctx_(ctx), width_(vis.width), height_(vis.height), profiler_(ctx.create_profiler(6)) {
         if (!width_ || !height_ || !vis.vis_image || !scene.scene_tlas)
             throw std::invalid_argument("ReSTIR requires a scene and visibility buffer");
@@ -193,7 +193,19 @@ namespace bolt::vk {
             throw std::invalid_argument("ReSTIR image exceeds maxStorageBufferRange");
         try {
             auto lights = gather_lights(ctx, scene);
-            const auto aliases = build_alias(lights);
+            // A bright, occluded spot would otherwise win most samples below
+            // a blocker. Keep the area proposal normalized on its own domain.
+            // If it has no power, fall back to the original all-light proposal.
+            const size_t areas = scene.info.area_light_count;
+            const size_t lamps = lights.size() - areas;
+            std::vector<Alias> aliases;
+            if (areas && lamps && lamps <= exact_lamp_budget)
+                aliases = build_alias(std::span<Light>(lights).first(areas));
+            if (aliases.empty())
+                aliases = build_alias(lights);
+            if (aliases.empty())
+                lights.clear();
+            sampled_count_ = static_cast<uint32_t>(aliases.size());
             light_count_ = static_cast<uint32_t>(lights.size());
             for (const auto& light : lights)
                 if (light.triangle == -1)
@@ -245,7 +257,7 @@ namespace bolt::vk {
     }
 
     void HybridRestirDiGpu::update_point_lamp(uint32_t index, const GpuPointLamp& lamp) {
-        if (index >= point_pmf_.size() || !(point_pmf_[index] > 0))
+        if (index >= point_pmf_.size() || (sampled_count_ == light_count_ && !(point_pmf_[index] > 0)))
             throw std::invalid_argument("ReSTIR: point lamp outside sampling support");
         for (int i = 0; i < 3; ++i)
             if (!std::isfinite(lamp.position[i]) || !std::isfinite(lamp.intensity[i]) || lamp.intensity[i] < 0)
@@ -269,8 +281,8 @@ namespace bolt::vk {
             !(o.light_scale >= 0 && std::isfinite(o.light_scale)) || o.max_history > (1u << 24))
             throw std::invalid_argument("Invalid ReSTIR camera or options");
         const bool reuse = o.temporal && history_ && !o.reset_history && o.max_history > 0;
-        Push pc{camera,          frame_,           o.seed, light_count_, o.candidates,  reuse ? o.max_history : 0u,
-                o.neighbors,     o.spatial_passes, 0,      o.radius,     o.light_scale, o.temporal,
+        Push pc{camera,      frame_,           o.seed, sampled_count_, o.candidates,  reuse ? o.max_history : 0u,
+                o.neighbors, o.spatial_passes, 0,      o.radius,       o.light_scale, o.temporal,
                 o.test_neighbors};
         constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         constexpr auto all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;

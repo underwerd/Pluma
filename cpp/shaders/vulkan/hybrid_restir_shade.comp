@@ -13,10 +13,7 @@ vec3 estimate(Surface s, Reservoir r) {
     return w * contribution(s, l, r.uv, b);
 }
 
-vec3 shade(uvec2 pixel, uint i) {
-    Hit h = unpack_hit(hits[i], pc.cam);
-    if (h.tri == BOLT_INVALID_ID || pc.scale == 0.0) return vec3(0);
-    Surface s = surface_at(h, pixel);
+vec3 sampled_lights(Surface s, uint i) {
     vec3 local = estimate(s, initial[i]);
     Reservoir r;
     if (pc.spatial_passes == 2u) r = previous[i];
@@ -26,6 +23,23 @@ vec3 shade(uvec2 pixel, uint i) {
     // Retain the already traced local estimate as a second unbiased observation.
     // A fixed mixture is valid even when the two reservoirs are correlated.
     return 0.5 * (local + estimate(s, r));
+}
+
+vec3 shade(uvec2 pixel, uint i) {
+    Hit h = unpack_hit(hits[i], pc.cam);
+    if (h.tri == BOLT_INVALID_ID || pc.scale == 0.0) return vec3(0);
+    Surface s = surface_at(h, pixel);
+    vec3 sum = sampled_lights(s, i);
+    // The alias table spans [0, light_count). Any remaining records are
+    // deterministic point or spot lights and require no proposal weighting.
+    for (uint j = pc.light_count; j < uint(lights.length()); ++j) {
+        Light l = lights[j];
+        if (all(equal(l.energy, vec3(0)))) continue;
+        float balance;
+        vec3 value = contribution(s, l, vec2(0), balance);
+        if (any(greaterThan(value, vec3(0)))) sum += value * visibility(s, l, vec2(0));
+    }
+    return sum;
 }
 
 void main() {
