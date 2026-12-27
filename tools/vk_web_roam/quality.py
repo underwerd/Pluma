@@ -1,8 +1,10 @@
 """Optional image quality and deterministic movement audit (requires NumPy)."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import math
+import os
 import statistics
 import subprocess
 from pathlib import Path
@@ -11,6 +13,38 @@ import numpy as np
 from PIL import Image
 
 from controls import SCENES, initial, request
+
+
+@contextmanager
+def checked_renderer(args, build, label, *flags):
+    """Run a short pre-JPEG audit and collect only this child's validation log."""
+    cmd = [str(build / "vk_hybrid_roam"), "--device", str(args.device),
+           "--cache-dir", str(args.cache_dir), *flags]
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(args.device), NODEVICE_SELECT="1")
+    if (build / "shaders").is_dir():
+        env["BOLT_VK_SHADER_DIR"] = str(build / "shaders")
+    if args.validation:
+        cmd.append("--validation")
+        env.update(VK_LOADER_DEBUG="layer", VK_LAYER_REPORT_FLAGS="info,warn,error")
+        if "VULKAN_SDK" in env:
+            layers = Path(env["VULKAN_SDK"]) / "share/vulkan/explicit_layer.d"
+            if (layers / "VkLayer_khronos_validation.json").is_file():
+                env["VK_LAYER_PATH"] = str(layers)
+    log = args.out / f"{label}.log"
+    with log.open("w") as stream, subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                    stderr=stream, env=env) as process:
+        yield process
+        process.stdin.close()
+        if process.wait():
+            raise RuntimeError(f"Renderer failed, see {log}")
+    if args.validation:
+        text = log.read_text()
+        expected = ("Khronos Validation Layer Active",
+                    "Current Enables: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT",
+                    "Unloading layer library libVkLayer_khronos_validation")
+        errors = ("Validation Error", "VUID-", "SYNC-HAZARD", "not been destroyed", "leaked")
+        if not all(s in text for s in expected) or any(s in text for s in errors):
+            raise RuntimeError(f"Validation failed, see {log}")
 
 
 def capture(process, state, reset=False):

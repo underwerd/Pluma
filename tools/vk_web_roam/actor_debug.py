@@ -4,15 +4,13 @@
 import argparse
 import json
 import math
-import os
 from pathlib import Path
-import subprocess
 
 import numpy as np
 from PIL import Image, ImageFilter
 
 from controls import initial
-from quality import capture
+from quality import capture, checked_renderer
 
 # Expected sRGB-like gamma-2.2 codes for the eight authored linear base colours.
 PALETTE = [(234, 234, 234), (133, 145, 160), (241, 184, 104), (62, 81, 99),
@@ -70,30 +68,14 @@ def check_normals(camera, normal, mask):
 
 
 def render(args, build, label):
-    cmd = [str(build / "vk_hybrid_roam"), "--device", str(args.device), "--cache-dir", str(args.cache_dir)]
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(args.device), NODEVICE_SELECT="1")
-    if args.validation:
-        cmd.append("--validation")
-        env.update(VK_LOADER_DEBUG="layer", VK_LAYER_REPORT_FLAGS="info,warn,error")
     state = initial("workshop", "640x360")
     result = []
-    log = args.out / f"{label}.log"
-    with log.open("w") as stream, subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                                    stderr=stream, env=env) as process:
+    with checked_renderer(args, build, label) as process:
         for i, patch in enumerate(STEPS):
             state.update(patch)
             _, frame = capture(process, state, reset=i == 0)
             result.append(frame)
             Image.fromarray(frame).save(args.out / f"{label}-{i}.png")
-        process.stdin.close()
-        if process.wait():
-            raise RuntimeError(f"Renderer failed, see {log}")
-    if args.validation:
-        text = log.read_text()
-        if not all(s in text for s in ("Khronos Validation Layer Active", "Current Enables: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT",
-                                       "Unloading layer library libVkLayer_khronos_validation")) or any(
-                s in text for s in ("Validation Error", "VUID-", "SYNC-HAZARD", "not been destroyed")):
-            raise RuntimeError(f"Validation failed, see {log}")
     return result
 
 
