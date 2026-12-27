@@ -62,7 +62,7 @@ function status(title, info = "", failed = false) {
 
 function transmit() {
   // Bound outstanding work to two frames, including any binary body on
-  // the wire. The three-slot server window then always covers the shown PNG.
+  // the wire. Tell the server which RGB frame still needs to be retained.
   const receiving = Number(header?.type === "frame");
   if (!state || !socket || socket.readyState !== WebSocket.OPEN ||
       current || decoding + receiving >= 2 || (paused && !dirty) || document.hidden) return;
@@ -80,7 +80,7 @@ function transmit() {
   const seq = nextSeq++;
   const {mode_left, mode_right, split, split_x} = state;
   current = {seq, gen: generation, begin: performance.now(), mode_left, mode_right, split, split_x, eye: state.eye};
-  socket.send(JSON.stringify({type: "frame", seq, state: {...state, reset: cut}}));
+  socket.send(JSON.stringify({type: "frame", seq, visible: shown, state: {...state, reset: cut}}));
   dirty = cut = false;
 }
 

@@ -278,6 +278,9 @@ class Server:
                     if msg["type"] == "snapshot":
                         await send_snapshot(writer, recent, seq)
                         continue
+                    visible = msg.get("visible")
+                    if visible is not None and (type(visible) is not int or not 0 <= visible < 2**53):
+                        raise ValueError("Invalid displayed sequence number.")
                     candidate, reset = update(state, msg.get("state", {}))
                 except (ValueError, RecursionError):
                     writer.write(message(type="error", detail="Invalid controls. Previous state retained."))
@@ -308,6 +311,10 @@ class Server:
                 last_reply = now
                 row.update(type="frame", seq=seq, scene=scene, fps=round(rate, 2),
                            jpeg_ms=round((now - started) * 1000, 3), jpeg_bytes=len(jpg))
+                # Pausing can discard both in-flight frames. The first edit
+                # after that must not evict the still-visible PNG source.
+                if len(recent) == SNAPSHOT_FRAMES and recent[0][0]["seq"] == visible:
+                    del recent[1]
                 recent.append((row, data))
                 writer.write(message(**row))
                 writer.write(frame(2, jpg))
