@@ -160,8 +160,14 @@ namespace bolt::vk::roam {
                 std::swap(gpu.field, read.field);
             }
             assets = std::make_unique<GpuU8OperatorAssets>(ctx, gpu.assets, gpu.links);
-            solver = std::make_unique<AmortizedSolverGpu>(*assets, 1, collect_sources(s.source, s.laid_in));
-            solver->step_frame(64, DynamicLightScale{{Colour{1, 1, 1}}, false}, true);
+            // A black frame has no indirect field left to rescale. Cache the
+            // single unit response so restoring the gain while paused does
+            // not leave a partially solved frame on screen.
+            constexpr uint32_t unit_rounds = 64;
+            solver = std::make_unique<AmortizedSolverGpu>(*assets, 1, collect_sources(s.source, s.laid_in),
+                                                          unit_rounds);
+            std::cerr << "Roam unit light cache " << solver->response_bytes() << " bytes\n";
+            solver->step_frame(unit_rounds, DynamicLightScale{{Colour{1, 1, 1}}, false}, true);
             (void)solver->last_timing();
             solver->attach_flight(s.transport, gpu.scene, gpu.field);
             live = gpu.scene;
