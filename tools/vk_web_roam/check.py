@@ -89,10 +89,13 @@ class Viewer:
     def text(self):
         return json.loads(self.read(1))
 
-    def frame(self, patch, decode=True):
+    def frame(self, patch, decode=True, visible=None):
         self.seq += 1
         start = time.perf_counter()
-        self.send(1, json.dumps(dict(type="frame", seq=self.seq, state=patch)).encode())
+        request = dict(type="frame", seq=self.seq, state=patch)
+        if visible is not None:
+            request["visible"] = visible
+        self.send(1, json.dumps(request).encode())
         row = self.text()
         while row["type"] == "status":
             row = self.text()
@@ -224,21 +227,26 @@ def verify(viewer, out):
 def snapshots(viewer, out):
     require(viewer.hello.get("snapshot_frames") == 3, "Unexpected snapshot window")
     require(viewer.snapshot(1) == (None, None), "Unrendered frame returned data")
+    viewer.send(1, json.dumps(dict(type="frame", seq=1, visible=True)).encode())
+    require(viewer.text()["type"] == "error", "Invalid visible sequence accepted")
     first, preview = viewer.frame(initial("workshop", "640x360"))
-    viewer.frame(dict(mode_left="debug_albedo", actor=False))
+    skipped, _ = viewer.frame(dict(mode_left="debug_albedo", actor=False))
     viewer.frame(dict(mode_left="debug_normal"))
     meta, rgb = viewer.snapshot(first["seq"])
     require(meta["frame"] == first["frame"] and meta["scene"] == first["scene"], "Stale PNG")
     rgb.save(out / "snapshot-first.png")
     jpeg_mae = difference(rgb, preview)
     require(jpeg_mae > 0, "Snapshot appears to be a JPEG transcode")
-    row, _ = viewer.frame(dict(mode_left="debug_albedo", actor=True))
-    require(viewer.snapshot(first["seq"]) == (None, None), "Expired frame was substituted")
+    row, _ = viewer.frame(dict(mode_left="debug_albedo", actor=True), visible=first["seq"])
+    _, held = viewer.snapshot(first["seq"])
+    require(held is not None and held.tobytes() == rgb.tobytes(), "Paused frame was evicted or changed")
+    require(viewer.snapshot(skipped["seq"]) == (None, None), "Skipped frame still occupies a slot")
     meta, actor = viewer.snapshot(row["seq"])
     actor.save(out / "snapshot-actor.png")
     require((81, 217, 236) in actor.getdata() and (241, 184, 104) in actor.getdata(),
             "PNG lost the exact cyan or gold actor material")
     pt, _ = viewer.frame(dict(mode_left="hybrid", split=True, split_x=.45))
+    require(viewer.snapshot(first["seq"]) == (None, None), "Expired frame was substituted")
     meta, ab = viewer.snapshot(pt["seq"])
     require(meta["pt_spp"] == 1, "Snapshot did not preserve the PT sample counter")
     resumed, _ = viewer.frame({})
@@ -246,7 +254,7 @@ def snapshots(viewer, out):
     _, repeated = viewer.snapshot(pt["seq"])
     require(ab.tobytes() == repeated.tobytes(), "Repeated snapshot changed")
     ab.save(out / "snapshot-split.png")
-    print(json.dumps(dict(snapshots=4, jpeg_mae=jpeg_mae, pt_spp=resumed["pt_spp"], expired=2)), flush=True)
+    print(json.dumps(dict(snapshots=5, jpeg_mae=jpeg_mae, pt_spp=resumed["pt_spp"], expired=3)), flush=True)
 
 
 def percentiles(values):
