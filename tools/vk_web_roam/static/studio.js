@@ -156,7 +156,13 @@ function display(meta, request, bitmap) {
 function connect() {
   if (socket) socket.close();
   current = header = null;
-  shown = snapshotSeq = 0;
+  // A new socket starts a fresh renderer. Keep the chosen controls but
+  // never carry frame counters, paused cutoffs or timings across sessions.
+  nextSeq = 1;
+  shown = snapshotSeq = frozenThrough = 0;
+  frameCount = startTime = lastUpdate = 0;
+  $("fps").textContent = "–";
+  historyMs.length = 0;
   headerDelays.length = 0;
   transferMs = 0;
   $("snapshot").disabled = true;
@@ -168,6 +174,7 @@ function connect() {
   let reason = "";
   ws.onclose = () => {
     if (socket !== ws) return;
+    held.clear();
     $("snapshot").disabled = true;
     status("连接已断开", reason || "请确认本地服务和 SSH 转发正常，并关闭其他控制页面。", true);
   };
@@ -593,6 +600,7 @@ window.addEventListener("keydown", e => {
   if (e.code === "Space" && e.target.matches("input")) return;
   if (e.code === "Tab" && (e.shiftKey || ![document.body, $("stage")].includes(e.target))) return;
   if (flightKeys.includes(e.code)) {
+    if (!$("overlay").hidden) return;
     e.preventDefault();
     held.add(e.code);
   } else if (shortcuts[e.code]) {
