@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 import contextlib
+import errno
 import json
 from pathlib import Path
 import shutil
@@ -132,6 +133,26 @@ async def run_page(args, static, tmp):
     return result
 
 
+@contextlib.asynccontextmanager
+async def replay_directory(work):
+    tmp = Path(tempfile.mkdtemp(prefix="pluma-replay-", dir=work))
+    try:
+        yield tmp
+    finally:
+        # Chrome helpers can finish writing profile state after the main
+        # process exits. Retry disappearing files or newly created entries.
+        for attempt in range(5):
+            try:
+                shutil.rmtree(tmp)
+                break
+            except OSError as error:
+                if error.errno == errno.ENOENT and not tmp.exists():
+                    break
+                if error.errno not in (errno.ENOENT, errno.ENOTEMPTY) or attempt == 4:
+                    raise
+                await asyncio.sleep(.05 * 2**attempt)
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", default="google-chrome", help="local Chrome or Chromium executable")
@@ -151,8 +172,8 @@ async def main():
     for name, directory in (("previous", args.compare_static), (current, server.HERE / "static")):
         if directory is None:
             continue
-        with tempfile.TemporaryDirectory(prefix="pluma-replay-", dir=work) as tmp:
-            result = await run_page(args, directory, Path(tmp))
+        async with replay_directory(work) as tmp:
+            result = await run_page(args, directory, tmp)
         print(json.dumps(dict(cpu_replay=name, request_ms=args.request_ms, body_ms=args.body_ms, **result)), flush=True)
         if name == "current":
             if result["late_after_pause"] or result["wrongDivider"] or result["wrongPosition"]:
