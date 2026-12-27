@@ -42,6 +42,8 @@ const sliders = {
 const held = new Set();
 const recorder = $("image").getContext("2d", {alpha: false});
 const historyMs = [];
+const headerDelays = [];
+let transferMs = 0;
 let config, state, socket, current, header, nextSeq = 1, shown = 0, decoding = 0;
 let cut = true, paused = false, dirty = true, generation = 0, selected = "actor", walking = false;
 let view = 0, walkTime = 0, lastUpdate = 0, frameCount = 0, startTime = 0;
@@ -58,8 +60,22 @@ function status(title, info = "", failed = false) {
 }
 
 function transmit() {
+  // Bound outstanding work to two frames, including any binary body on
+  // the wire. The three-slot server window then always covers the shown PNG.
+  const receiving = Number(header?.type === "frame");
   if (!state || !socket || socket.readyState !== WebSocket.OPEN ||
-      current || decoding >= 2 || (paused && !dirty) || document.hidden) return;
+      current || decoding + receiving >= 2 || (paused && !dirty) || document.hidden) return;
+  if (receiving) {
+    const packet = header;
+    const wait = packet.nextAt - performance.now();
+    if (wait > 1) {
+      if (!packet.timer) packet.timer = setTimeout(() => {
+        packet.timer = null;
+        if (packet === header) transmit();
+      }, wait);
+      return;
+    }
+  }
   const seq = nextSeq++;
   const {mode_left, mode_right, split, split_x} = state;
   current = {seq, gen: generation, begin: performance.now(), mode_left, mode_right, split, split_x};
@@ -75,7 +91,7 @@ function change(reset = false) {
 
 function stats(meta, request, now) {
   if (!startTime) startTime = now;
-  ++frameCount;
+  else ++frameCount;
   historyMs.push(meta.total_ms);
   if (historyMs.length > 120) historyMs.shift();
   if (now - startTime >= 500) {
@@ -134,6 +150,8 @@ function connect() {
   if (socket) socket.close();
   current = header = null;
   shown = snapshotSeq = 0;
+  headerDelays.length = 0;
+  transferMs = 0;
   $("snapshot").disabled = true;
   generation++;
   status("正在连接渲染器");
@@ -169,11 +187,26 @@ function connect() {
         ws.close();
       } else if (msg.type === "expired") {
         if (msg.seq === snapshotSeq) finishSnapshot("该帧已过期，请暂停后重新保存");
-      } else if (msg.type === "frame" || msg.type === "snapshot") header = msg;
+      } else if (msg.type === "frame") {
+        if (!current || current.seq !== msg.seq || header) {
+          reason = "渲染帧序号异常。";
+          ws.close();
+          return;
+        }
+        // Overlap the next request with this JPEG transfer. On slow links
+        // send it near the end of the transfer to avoid queuing old poses.
+        const received = performance.now();
+        headerDelays.push(received - current.begin);
+        if (headerDelays.length > 6) headerDelays.shift();
+        const nextAt = received + transferMs - Math.min(...headerDelays);
+        header = {...msg, request: current, received, nextAt};
+        current = null;
+        transmit();
+      } else if (msg.type === "snapshot") header = msg;
       return;
     }
-    const req = current;
     const meta = header;
+    const req = meta?.request;
     if (meta && meta.type === "snapshot") {
       header = null;
       if (meta.seq !== snapshotSeq || meta.png_bytes !== event.data.byteLength) {
@@ -195,8 +228,11 @@ function connect() {
       ws.close();
       return;
     }
-    current = header = null;
-    // Decode while the GPU prepares the next frame. Keep the backlog bounded.
+    clearTimeout(meta.timer);
+    const bodyMs = performance.now() - meta.received;
+    transferMs = transferMs ? .7 * transferMs + .3 * bodyMs : bodyMs;
+    header = null;
+    // Decoding owns this slot until the bitmap is displayed or discarded.
     decoding++;
     transmit();
     createImageBitmap(new Blob([event.data], {type: "image/jpeg"})).then(bitmap => {
