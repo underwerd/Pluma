@@ -526,9 +526,11 @@ All eight palette entries appeared in both poses. Every changed albedo pixel bel
 
 ### 12.6 Exact-frame PNG snapshots
 
-The server keeps the most recent three raw frame payloads per connection, at most 17.8 MiB at 1920×1080. This covers the displayed frame plus two in flight or decoding. Each `frame` request must use a distinct sequence number for unambiguous snapshots. The page requests `{"type":"snapshot","seq":N}` using the sequence that has actually been drawn, including a paused frame. A `snapshot` JSON reply includes `scene`, `seq`, `frame`, `width`, `height`, `pt_spp` and `png_bytes`, followed by one binary PNG. If the sequence has left the window, the response is `{"type":"expired","seq":N}` without binary data. The server never substitutes another frame. This preserves the GPU's tone-mapped RGB8 values and excludes onscreen controls. It does not export linear HDR.
+The server retains up to three raw RGB8 frames per connection, at most 17.8 MiB at 1920×1080. Each `frame` request needs a distinct sequence number. The optional top-level `visible` field identifies the sequence currently on screen. For example, `{"type":"frame","seq":8,"visible":5,"state":{"split_x":0.72}}` keeps frame 5 available even if frames 6 and 7 were discarded after pause. When the window is full, the server evicts the oldest frame other than the acknowledged one. Omitting `visible` restores ordinary FIFO eviction.
 
-Run `python3 tools/vk_web_roam/check.py --device 0 --validation --snapshots --out cpp/out/roam/shot-check` after preparing workshop. The six-frame functional test on the shared GPU returned four PNGs and two expected expiry notifications. Repeated split snapshots were identical. PT advanced from one to two samples on the next render. First-frame and actor material PNGs matched the direct renderer byte for byte against `actor-debug/current-0.png` and `actor-debug/current-3.png`. The first JPEG differed by 2.083 grayscale levels on average. Chrome downloads matched the displayed frame in all three cases tested (pause, walk and split). The validation log recorded layer unload without errors or synchronization hazards.
+The page sends `{"type":"snapshot","seq":N}` for the frame it actually drew. A `snapshot` JSON reply includes `scene`, `seq`, `frame`, `width`, `height`, `pt_spp` and `png_bytes`, followed by one binary PNG. If the sequence has left the window, the response is `{"type":"expired","seq":N}` without binary data. The server never substitutes another frame. The PNG preserves the GPU's tone-mapped RGB8 values and excludes onscreen controls. It does not export linear HDR.
+
+After preparing workshop, run `python3 tools/vk_web_roam/check.py --device 0 --validation --snapshots --out cpp/out/roam/final-shot`. The six-frame test on the shared RTX 3090 rejected a malformed acknowledgement, returned five PNGs and sent three expected expiry notices. The paused image survived two skipped renders and the next edit. Repeated split snapshots were identical. PT advanced from one to two samples on the next render. Both the initial frame and the actor material PNG matched direct rendering byte for byte (691200 bytes each). The initial JPEG differed by 1.945 grayscale levels on average with the current lighting at quality 84. A separate 1280×720 Chrome session captured frame 8 in Hybrid and frame 15 after dragging the normal/albedo divider to 72%. Both downloads matched the visible sequences. Khronos and synchronization validation were active in both tests, with no errors, hazards or leaks.
 
 ### 12.7 Stable local illumination and reset checks
 
@@ -559,3 +561,37 @@ The all-light replay matched the previous executable byte for byte on the final 
 | Reading room | ReSTIR DI | 21.2299 | 18.9981 |
 
 Both checks save PNGs and per-process validation logs in their output directories. The workshop used eight PT samples per update and the other three used one. The runs reported zero invalid paths, non-finite pixels, synchronization hazards, validation errors or leaks. These local shadow results do not estimate full-HD streaming speed or quality on other camera paths.
+
+### 12.8 Browser controls under simulated delivery delay
+
+The page can send the next pose after receiving the frame metadata, while the current JPEG is still in transit. It estimates body delivery time with a moving average (30% newest sample) and subtracts the shortest of the last six request-to-header times to schedule the next send. Completion of the current body also wakes the sender. At most two frames can be awaiting delivery or decode. Pausing freezes the visible sequence and discards already issued requests from the display. Explicit edits still work while paused. The divider, view labels and XYZ readout use the displayed request.
+
+The optional CPU replay uses a local Chrome or Chromium binary, Python 3.8+ and Pillow. It starts a temporary loopback listener, injects test code into a private copy of the page and removes the profile afterward. No renderer, scene cache or browser automation library is required. Run `python3 tools/vk_web_roam/browser_replay.py` for one check or reproduce the paired comparison with the following commands.
+
+```sh
+base=cpp/out/roam/web-baseline
+mkdir -p "$base"
+for file in index.html studio.css studio.js
+do
+    git show "e92c4f8e:tools/vk_web_roam/static/$file" > "$base/$file"
+done
+for trial in 1 2 3
+do
+    for delay in 0 45 110
+    do
+        python3 tools/vk_web_roam/browser_replay.py --request-ms 35 --body-ms "$delay" --compare-static "$base"
+    done
+done
+```
+
+The replay used headless Chrome 159 with GPU acceleration disabled, Python 3.8.10 and Pillow 7.0. It generated marked 640×360 RGB frames after a fixed 35 ms delay, encoded them through the real server and delayed each binary message in a serial output queue. Both viewers used the same server. The first two draws warmed up the page. Each trial took the median of 20 consecutive draw intervals and request-to-draw times, then held W for 470 ms and measured the time from key release to the first draw at the final camera coordinates. Values below are medians across three trials per setting. Each pair is the previous page at `e92c4f8e` followed by the updated page, in milliseconds.
+
+| Injected binary delay | Draw interval | Request to draw | Key release to final pose |
+|---:|---:|---:|---:|
+| 0 | 40.85 → 40.75 | 43.50 → 43.55 | 62.4 → 58.3 |
+| 45 | 86.45 → 45.90 | 89.20 → 89.45 | 129.3 → 87.2 |
+| 110 | 151.65 → 112.15 | 154.60 → 154.65 | 280.0 → 204.3 |
+
+Overlap shortened draw intervals when binary delivery was slow. Individual request-to-draw times rose slightly. Key release depends on where the event falls within a frame. At 45 ms body delay, the new release-to-display values ranged from 74.8 to 122.0 ms. These controlled timings exclude Vulkan, SSH and real link variability.
+
+All nine updated runs held the camera still after key release, accepted the flight shortcut from a slider and stayed within the two-frame limit. Moving the divider and immediately pausing advanced the previous viewer by two sequence numbers in each trial. The updated viewer stayed on the same frame, with no divider or coordinate mismatches. All 27 PNG filenames and pixel markers matched the displayed sequence during playback, pause and a subsequent paused edit.
