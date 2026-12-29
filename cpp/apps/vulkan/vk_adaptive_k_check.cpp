@@ -5,6 +5,8 @@
 #include "bolt/vulkan/solve_gpu.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdlib>
 #include <omp.h>
 #include <optional>
@@ -16,7 +18,7 @@ namespace {
 
     struct Metrics {
         Real l2, psnr, mean;
-        bool pass() const { return l2 < Real(.01) && psnr >= 45; }
+        bool pass() const { return l2 <= Real(.001) && psnr >= 75; }
     };
 
     Metrics compare(const Result& ref, const Result& test) {
@@ -65,6 +67,56 @@ namespace {
         AssembledScene geometry;
         Sources light;
     };
+
+    struct Matrix {
+        const VkContext& ctx;
+        GpuCellAssetTable assets{};
+        MatrixAudit audit{};
+        Real pack_ms = 0;
+        explicit Matrix(const VkContext& ctx) : ctx(ctx) {}
+        Matrix(const Matrix&) = delete;
+        Matrix& operator=(const Matrix&) = delete;
+        ~Matrix() { destroy_cell_assets(ctx, assets); }
+    };
+
+    // Wall timestamps align the measurement window with external nvidia-smi sampling.
+    // The intervals themselves use steady_clock and the solver's Vulkan timestamps.
+    long long epoch_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
+
+    void benchmark(SolverGpu& solver, const GpuTransportLinks& links, const Sources& light,
+                   const std::array<Matrix*, 2>& matrices, const char* name, const std::string& policy, int trial) {
+        GpuSolveOptions config;
+        config.keep_gpu_buffers = config.download_vectors = false;
+        auto pair = [&](int index, bool record) {
+            for (int j = 0; j < 2; ++j) {
+                int k = j ^ (index & 1);
+                auto begin = epoch_ms();
+                auto result = solver.solve(matrices[k]->assets, links, light.lamp.S, light.lamp.laid_in, config);
+                require(result.rounds < config.max_rounds && result.last_change <= numerics().solve_stop,
+                        "Benchmark solve did not converge");
+                if (record) {
+                    std::printf("pair scene=%s policy=%s trial=%d index=%d first=%d fmt=%s begin=%lld end=%lld "
+                                "rounds=%d spmv=%.6f gpu=%.6f wall=%.6f\n",
+                                name, policy.c_str(), trial + 1, index, j == 0, k ? "u8" : "fp16", begin, epoch_ms(),
+                                result.rounds, result.cell_apply_gpu_ms, result.total_gpu_ms, result.wall_ms);
+                }
+            }
+        };
+        auto start = Clock::now();
+        int warm = 0;
+        while (warm < 12 || ms(start) < 1200) {
+            pair(warm++, false);
+        }
+        std::printf("steady scene=%s policy=%s warm_pairs=%d warm_ms=%.3f begin=%lld\n", name, policy.c_str(), warm,
+                    ms(start), epoch_ms());
+        for (int i = 0; i < 32; ++i) {
+            pair(i, true);
+        }
+    }
 
     bool run(const VkContext& ctx, const std::shared_ptr<const Scene>& scene, const Options& o,
              const std::string& policy, const std::vector<CellCounts>& counts, Reference& ref, TrialCache& cache,
@@ -158,28 +210,35 @@ namespace {
         FlightReaderGpu flight(ctx);
         SolverGpu solver(ctx);
         bool passed = true;
-        for (auto fmt : {MatrixCompression::FP16, MatrixCompression::U8Delta16}) {
-            const char* label = fmt == MatrixCompression::FP16 ? "fp16" : "u8";
-            MatrixAudit audit;
+        Matrix half(ctx), compact(ctx);
+        const std::array<Matrix*, 2> matrices{&half, &compact};
+        for (auto* matrix : matrices) {
+            auto fmt = matrix == &half ? MatrixCompression::FP16 : MatrixCompression::U8Delta16;
             start = Clock::now();
-            v.cpu = pack_solver_matrix(ctx, raw, fmt, audit, &light.relation);
-            Real pack = ms(start);
-            // Keep allocation pressure equal for paired timings. In the correctness
-            // run exercise Flight after the raw operator and scratch have gone.
-            if (!timing && fmt == MatrixCompression::U8Delta16) {
-                full.release_build_storage();
-                require(full.bytes() < builder_bytes, "Build storage was not released");
-                std::printf("retained scene=%s policy=%s bytes=%llu\n", name, policy.c_str(),
-                            static_cast<unsigned long long>(full.bytes()));
-            }
+            matrix->assets = pack_solver_matrix(ctx, raw, fmt, matrix->audit, &light.relation);
+            matrix->pack_ms = ms(start);
+        }
+        const auto& b = half.assets.buckets;
+        const auto& rows = half.assets.host_bucket_info;
+        std::printf("distribution scene=%s policy=%s nonempty=%u rows=%u/%u/%u terms=%llu/%llu/%llu longest=%u\n", name,
+                    policy.c_str(), b.non_empty_rows, b.b1_count, b.b8_count, b.b32_count,
+                    static_cast<unsigned long long>(b.b1_nnz), static_cast<unsigned long long>(b.b8_nnz),
+                    static_cast<unsigned long long>(b.b32_nnz), rows.empty() ? 0 : rows.back().end - rows.back().begin);
+        if (timing) {
+            benchmark(solver, v.links, light, matrices, name, policy, trial);
+        } else {
+            full.release_build_storage();
+            require(full.bytes() < builder_bytes, "Build storage was not released");
+            std::printf("retained scene=%s policy=%s bytes=%llu\n", name, policy.c_str(),
+                        static_cast<unsigned long long>(full.bytes()));
+        }
+        for (auto* matrix : matrices) {
+            const auto& assets = matrix->assets;
+            const auto& audit = matrix->audit;
+            const char* label = matrix == &half ? "fp16" : "u8";
             GpuSolveOptions config;
             config.keep_gpu_buffers = false;
-            if (timing) {
-                config.download_vectors = false;
-                solver.solve(v.cpu, v.links, light.lamp.S, light.lamp.laid_in, config);
-                config.download_vectors = true;
-            }
-            auto solved = solver.solve(v.cpu, v.links, light.lamp.S, light.lamp.laid_in, config);
+            auto solved = solver.solve(assets, v.links, light.lamp.S, light.lamp.laid_in, config);
             require(solved.rounds < config.max_rounds && solved.last_change <= numerics().solve_stop,
                     "Did not converge");
             auto products = full.flight(solved, solver.working_buffers(), light.relation, light.lamp.incident);
@@ -199,7 +258,7 @@ namespace {
             }
             require(!bad && out.rgb.size() == size_t(o.width) * o.height * 3, "Invalid solve or image");
             save(scene->name + "_" + policy + "_" + label + ".ppm", o, out);
-            if (policy == "uniform" && fmt == MatrixCompression::FP16) {
+            if (policy == "uniform" && matrix == &half) {
                 static_cast<Result&>(ref) = out;
             }
             auto m = compare(ref, out);
@@ -209,15 +268,14 @@ namespace {
                 "builder=%llu matrix=%llu links=%llu payload=%llu escapes=%u sent=%.9g peak=%.9g peak_h=%.9g "
                 "peak_fg=%.9g "
                 "rounds=%d change=%.8g gpu=%.6f spmv=%.6f wall=%.6f bad=%zu l2=%.9g psnr=%.7g mean=%.8g ok=%d\n",
-                name, policy.c_str(), label, hist[1], hist[2], hist[4], v.cpu.unknown_count, v.cpu.total_nnz,
-                v.links.h_nnz, v.links.g_nnz, build, pack, static_cast<unsigned long long>(builder_bytes),
-                static_cast<unsigned long long>(v.cpu.vram_bytes), static_cast<unsigned long long>(v.links.vram_bytes),
+                name, policy.c_str(), label, hist[1], hist[2], hist[4], assets.unknown_count, assets.total_nnz,
+                v.links.h_nnz, v.links.g_nnz, build, matrix->pack_ms, static_cast<unsigned long long>(builder_bytes),
+                static_cast<unsigned long long>(assets.vram_bytes), static_cast<unsigned long long>(v.links.vram_bytes),
                 static_cast<unsigned long long>(audit.payload_bytes), audit.escapes, s.max_column, audit.max_column,
                 peak_h, audit.max_with_relation, solved.rounds, solved.last_change, solved.total_gpu_ms,
                 solved.cell_apply_gpu_ms, solved.wall_ms, bad, m.l2, m.psnr, m.mean, ok);
             passed &= ok;
             destroy_flight_field(ctx, v.field);
-            destroy_cell_assets(ctx, v.cpu);
         }
         return passed;
     }
@@ -231,6 +289,7 @@ int main(int argc, char** argv) try {
     Options o;
     o.read.use_spot_shadow_cull = o.read.use_cell_light_mask = false;
     bool sweep = false, probe_only = false, timing = false;
+    int trials = 3;
     std::vector<std::string> scenes;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -244,6 +303,9 @@ int main(int argc, char** argv) try {
             cfg.enable_validation = true;
         } else if (a == "--benchmark") {
             timing = true;
+        } else if (a == "--trials") {
+            trials = std::stoi(value());
+            require(trials > 0, "Expected a positive trial count");
         } else if (a == "--probe-only") {
             probe_only = true;
         } else if (a == "--sweep") {
@@ -283,7 +345,7 @@ int main(int argc, char** argv) try {
         auto measure = [&](const std::string& policy, const std::vector<CellCounts>& counts) {
             TrialCache cache;
             bool valid = true;
-            for (int t = 0; t < (timing ? 3 : 1); ++t) {
+            for (int t = 0; t < (timing ? trials : 1); ++t) {
                 std::printf("trial scene=%s policy=%s index=%d\n", name.c_str(), policy.c_str(), t + 1);
                 snapshot();
                 valid &= run(ctx, scene, o, policy, counts, ref, cache, t, timing);
