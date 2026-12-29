@@ -6,6 +6,7 @@
 #include "bolt/vulkan/solve_gpu.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <omp.h>
 
 namespace {
@@ -58,8 +59,16 @@ namespace {
         EntryNumbering numbering;
     };
 
+    // One immutable pre-operator assembly and one set of lamp samples per
+    // policy. Trial builds get fresh cells, uploads, operators and solvers.
+    struct TrialCache {
+        AssembledScene geometry;
+        Sources light;
+    };
+
     bool run(const VkContext& ctx, const std::shared_ptr<const Scene>& scene, const Options& o,
-             const std::string& policy, const std::vector<CellCounts>& counts, Reference& ref) {
+             const std::string& policy, const std::vector<CellCounts>& counts, Reference& ref, TrialCache& cache,
+             int trial, bool timing) {
         Resources v(ctx);
         KindChoice choice;
         choice.lattice.l_p = choice.lattice.l_d = 1;
@@ -73,7 +82,10 @@ namespace {
             ++hist[count.K];
         }
         std::printf("start scene=%s policy=%s cells=%d/%d/%d\n", name, policy.c_str(), hist[1], hist[2], hist[4]);
-        auto assembled = assemble(cells, 8, 8);
+        if (trial == 0) {
+            cache.geometry = assemble(cells, 8, 8);
+        }
+        auto assembled = cache.geometry;
         std::vector<const UnifiedCell*> pointers;
         for (auto& cell : cells) {
             pointers.push_back(&cell);
@@ -94,16 +106,17 @@ namespace {
         require(!s.fault && s.max_column <= Real(1.0001), "Operator passivity");
         std::printf("built scene=%s policy=%s nnz=%u build=%.4f bytes=%llu sent=%.9g\n", name, policy.c_str(), s.terms,
                     build, static_cast<unsigned long long>(full.bytes()), s.max_column);
-        Sources light;
-        if (policy == "matched") {
+        auto& light = policy == "uniform" ? ref.light : cache.light;
+        if (trial == 0 && policy == "matched") {
             AdaptiveKSources mapping(ref.numbering, assembled.numbering, counts);
             light.lamp.S = mapping.restrict_flux(ref.light.lamp.S);
             light.lamp.laid_in = mapping.restrict_flux(ref.light.lamp.laid_in);
             light.lamp.incident = mapping.restrict_flux(ref.light.lamp.incident);
             light.relation = mapping.project(ref.light.relation);
-        } else {
+        } else if (trial == 0) {
             sources(light, cells, assembled, carrier, channels, ops, builder);
         }
+        require(light.relation.unknowns == assembled.numbering.unknown_count, "Repeated numbering mismatch");
         const auto& raw = full.assets(light.relation);
         Real peak_h;
         {
@@ -142,6 +155,11 @@ namespace {
             Real pack = ms(start);
             GpuSolveOptions config;
             config.keep_gpu_buffers = false;
+            if (timing) {
+                config.download_vectors = false;
+                solver.solve(v.cpu, v.links, light.lamp.S, light.lamp.laid_in, config);
+                config.download_vectors = true;
+            }
             auto solved = solver.solve(v.cpu, v.links, light.lamp.S, light.lamp.laid_in, config);
             require(solved.rounds < config.max_rounds && solved.last_change <= numerics().solve_stop,
                     "Did not converge");
@@ -162,7 +180,7 @@ namespace {
             }
             require(!bad && out.rgb.size() == size_t(o.width) * o.height * 3, "Invalid solve or image");
             save(scene->name + "_" + policy + "_" + label + ".ppm", o, out);
-            if (ref.u.empty()) {
+            if (policy == "uniform" && fmt == MatrixCompression::FP16) {
                 static_cast<Result&>(ref) = out;
             }
             auto m = compare(ref, out);
@@ -181,9 +199,6 @@ namespace {
             destroy_flight_field(ctx, v.field);
             destroy_cell_assets(ctx, v.cpu);
         }
-        if (policy == "uniform") {
-            ref.light = std::move(light);
-        }
         return passed;
     }
 }  // namespace
@@ -195,7 +210,7 @@ int main(int argc, char** argv) try {
     cfg.device_index = 0;
     Options o;
     o.read.use_spot_shadow_cull = o.read.use_cell_light_mask = false;
-    bool sweep = false, probe_only = false;
+    bool sweep = false, probe_only = false, timing = false;
     std::vector<std::string> scenes;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -207,6 +222,8 @@ int main(int argc, char** argv) try {
             cfg.device_index = std::stoi(value());
         } else if (a == "--validation") {
             cfg.enable_validation = true;
+        } else if (a == "--benchmark") {
+            timing = true;
         } else if (a == "--probe-only") {
             probe_only = true;
         } else if (a == "--sweep") {
@@ -235,12 +252,32 @@ int main(int argc, char** argv) try {
         auto scene = std::make_shared<const Scene>(load_scene(name, o.width, o.height));
         auto owned = own_scene(*scene);
         Reference ref;
-        pass &= run(ctx, scene, o, "uniform", std::vector<CellCounts>(scene->regions.size(), {o.n, o.k}), ref);
-        pass &= run(ctx, scene, o, "matched", adaptive_k_counts(*scene, owned, o.n, 1, Real(1)), ref);
+        auto snapshot = [&] {
+            if (timing) {
+                auto cmd = "nvidia-smi -i " + std::to_string(cfg.device_index) +
+                           " --query-gpu=timestamp,utilization.gpu,memory.used,power.draw,clocks.sm "
+                           "--format=csv,noheader,nounits";
+                require(std::system(cmd.c_str()) == 0, "GPU load snapshot failed");
+            }
+        };
+        auto measure = [&](const std::string& policy, const std::vector<CellCounts>& counts) {
+            TrialCache cache;
+            bool valid = true;
+            for (int t = 0; t < (timing ? 3 : 1); ++t) {
+                std::printf("trial scene=%s policy=%s index=%d\n", name.c_str(), policy.c_str(), t + 1);
+                snapshot();
+                valid &= run(ctx, scene, o, policy, counts, ref, cache, t, timing);
+                snapshot();
+            }
+            return valid;
+        };
+        pass &= measure("uniform", std::vector<CellCounts>(scene->regions.size(), {o.n, o.k}));
+        auto guarded = adaptive_k_counts(*scene, owned, o.n, 1, Real(1));
+        pass &= measure("matched", guarded);
         if (sweep) {
-            run(ctx, scene, o, "projected", adaptive_k_counts(*scene, owned, o.n, 1, Real(1)), ref);
-            run(ctx, scene, o, "balanced", adaptive_k_counts(*scene, owned, o.n, 2, Real(.6)), ref);
-            run(ctx, scene, o, "aggressive", adaptive_k_counts(*scene, owned, o.n, 1, Real(.5)), ref);
+            measure("projected", guarded);
+            measure("balanced", adaptive_k_counts(*scene, owned, o.n, 2, Real(.6)));
+            measure("aggressive", adaptive_k_counts(*scene, owned, o.n, 1, Real(.5)));
         }
     }
     std::printf("vk_adaptive_k_check %s\n", pass ? "PASS" : "FAIL");
