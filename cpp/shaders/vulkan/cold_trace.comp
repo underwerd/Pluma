@@ -240,7 +240,7 @@ void continuePath() {
 
 void main() {
     uint i=index1D();
-    if(i>=pc.jobs) return;
+    if(i>=schedule.groups.w) return;
     ray=pc.phase==0?queueA[i]:queueB[i];
     float limit=pc.gain;
     bool home=(ray.flags&HOME)!=0;

@@ -25,7 +25,7 @@ void survey(uint i) {
     }
     Receiver r=receivers[a.piece];
     float spread=0;
-    for(uint k=0;k<r.count;k++) spread+=sink[pc.maxSweeps+a.piece+k];
+    for(uint k=0;k<r.count;k++) spread+=sink[sink.length()/2+a.piece+k];
     spread/=r.count;
     if(spread<=0) return;
     for(int c=0;c<3;c++) {
@@ -120,5 +120,11 @@ void main() {
             a.child.weight*=share;
             enqueue(a.child);
         }
+    } else if(pc.step==11) {
+        uint n=status.fault==0 ? status.nextCount : 0;
+        uint g=(n+127)/128;
+        uint y=max(1u,(g+65534)/65535);
+        schedule.groups=uvec4((g+y-1)/y,y,1,n);
+        status.nextCount=0;
     }
 }

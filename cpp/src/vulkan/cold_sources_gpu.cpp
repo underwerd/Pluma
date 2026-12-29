@@ -25,7 +25,7 @@ namespace bolt::vk {
         const GpuScene& gpu;
         const AssembledScene& scene;
         std::shared_ptr<full::Layout> layout;
-        std::array<GpuBuffer, 62> b{};
+        std::array<GpuBuffer, 63> b{};
         ComputePipeline trace{}, pack{};
         Push pc{};
         Counts status{};
@@ -139,6 +139,10 @@ namespace bolt::vk {
             b[55] = upload(lamps.sky);
             b[56] = upload(lamps.laid);
             b[57] = allocate(16);
+            auto& indirect = allocations.emplace_back();
+            indirect = ctx.create_buffer(16, STORAGE | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            b[62] = indirect;
             trace = pipeline("cold_trace", sizeof(pc), b, gpu.scene_tlas.handle);
             pack = pipeline("cold_pack", sizeof(pc), b, gpu.scene_tlas.handle);
             ctx.immediate_submit([&](VkCommandBuffer cmd) {
@@ -173,14 +177,12 @@ namespace bolt::vk {
                 throw std::length_error("Ray queue capacity");
             }
             ctx.upload_buffer(b[45], rays.data(), rays.size() * sizeof(Ray));
-            pc.jobs = rays.size();
-            follow(depth);
+            follow(depth, rays.size());
         }
         void share() {
             if (!status.delayed)
                 return;
-            const U depth = pc.depth;
-            pc.depth = scene.numbering.entry_count;
+
             pc.phase = 1;
             ctx.immediate_submit([&](VkCommandBuffer cmd) {
                 barrier(cmd);
@@ -190,23 +192,35 @@ namespace bolt::vk {
                 barrier(cmd);
             });
             check();
-            pc.depth = depth;
-            pc.jobs = status.next;
+
             std::printf("deposits=%u continued=%u\n", status.delayed, status.next);
-            follow(depth);
+            follow(pc.depth, status.next);
         }
-        void follow(U depth) {
-            for (U step = 0; step < depth && pc.jobs; step++) {
-                pc.phase = step % 2;
-                pc.step = step;
+        // Keep queue lengths on device. Check one small status record per
+        // batch to bound command storage even for an almost lossless scene.
+        void follow(U depth, U jobs) {
+            constexpr U batch = 64;
+            for (U begin = 0; begin < depth && jobs; begin += batch) {
                 ctx.immediate_submit([&](VkCommandBuffer cmd) {
                     barrier(cmd);
-                    vkCmdFillBuffer(cmd, b[50].handle, 0, 4, 0);
-                    dispatch(cmd, trace, pc, (pc.jobs + 127) / 128);
+                    if (!begin) {
+                        vkCmdUpdateBuffer(cmd, b[50].handle, 0, sizeof(jobs), &jobs);
+                    }
+                    for (U step = begin; step < std::min(begin + batch, depth); step++) {
+                        stage(cmd, 11, 1);
+                        barrier(cmd);
+                        pc.phase = step % 2;
+                        pc.step = step;
+                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, trace.pipeline);
+                        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, trace.layout, 0, 1,
+                                                &trace.desc_set, 0, nullptr);
+                        vkCmdPushConstants(cmd, trace.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                        vkCmdDispatchIndirect(cmd, b[62].handle, 0);
+                    }
                     barrier(cmd);
                 });
                 check();
-                pc.jobs = status.next;
+                jobs = status.next;
             }
         }
         void illuminate(const Carrier& carrier, const Operators& ops, const FieldBuildCounts& builder,

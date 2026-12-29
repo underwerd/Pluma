@@ -128,3 +128,5 @@ layout(std430,binding=59) buffer Landings { Landing landings[]; };
 layout(std430,binding=60) buffer Lists { uint headsByBundle[]; };
 layout(std430,binding=61) buffer Shares { uint shares[]; };
 const uint SHARED=16;
+// The first three words are a VkDispatchIndirectCommand.
+layout(std430,binding=62) buffer Dispatch { uvec4 groups; } schedule;
