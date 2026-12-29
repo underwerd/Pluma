@@ -1,7 +1,15 @@
 #version 460
 #extension GL_EXT_ray_query : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "gaze_native_asset.glsl"
 layout(local_size_x=128) in;
+
+// Eight lanes split the long rows of a surface or a narrow receiving bin.
+const uint WIDTH=8;
+vec3 reduceRow(vec3 x) {
+    for (uint mask=WIDTH/2;mask>0;mask/=2) x+=subgroupShuffleXor(x,mask);
+    return x;
+}
 
 // The persistent field holds x, y, z, p followed by the alternating p,
 // straight source a, and the scattered part of x used by K and Flight.
@@ -14,16 +22,19 @@ void main() {
     uint count = pc.phase==0 ? n : pc.phase==1 ? 2*n+m : c.atlas.y;
     if (pc.phase==2 && gl_GlobalInvocationID.x==0)
         ranges[id]=GpuCellFieldRange(c.atlas.x,c.atlas.y,1,0);
-    for (uint i=gl_GlobalInvocationID.x;i<count;i+=gl_NumWorkGroups.x*128) {
+    uint lane=gl_SubgroupInvocationID%WIDTH;
+    uint rowId=(gl_WorkGroupID.x*128+gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID)/WIDTH;
+    for (uint i=rowId;i<count;i+=gl_NumWorkGroups.x*(128/WIDTH)) {
         vec3 sum = vec3(0);
         if (pc.phase==0) {
             uvec2 row = c.rows.items[i];
-            for(uint j=0;j<row.y;++j) {
+            for(uint j=lane;j<row.y;j+=WIDTH) {
                 uvec2 e = edges[row.x+j];
                 Cell from = assets[e.x];
                 sum+=from.field.x[from.shape.x+e.y].rgb+from.field.x[2*from.shape.x+e.y].rgb;
             }
-            sum/=pc.rays;
+            sum=reduceRow(sum)/pc.rays;
+            if (lane!=0) continue;
             field.x[diffuse+i]=vec4(sum,0);
             sum+=field.x[src+i].rgb;
             field.x[i]=vec4(sum,0);
@@ -31,7 +42,8 @@ void main() {
             bool surface = pc.phase==2;
             uint row = surface ? 2*n+m+i : i;
             uint begin = c.data.words[c.shape.w+row], end = c.data.words[c.shape.w+row+1];
-            for (uint j=begin; j<end; j+=surface ? 4 : 2) {
+            uint stride=surface ? 4 : 2;
+            for (uint j=begin+stride*lane; j<end; j+=stride*WIDTH) {
                 uint t = c.base.x+j;
                 uint w = c.data.words[t];
                 uint col = surface ? w : w&65535;
@@ -42,6 +54,8 @@ void main() {
                 else if (col>=3*n) col+=(pc.iteration&1)*m;
                 sum+=weight*field.x[col].rgb;
             }
+            sum=reduceRow(sum);
+            if (lane!=0) continue;
             if (surface) patches[c.atlas.x+i].irradiance_pad=vec4(sum,0);
             else field.x[n+i+(i>=2*n ? (1-(pc.iteration&1))*m : 0)]=vec4(sum,0);
         }
