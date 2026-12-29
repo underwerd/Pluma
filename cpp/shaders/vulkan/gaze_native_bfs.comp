@@ -1,0 +1,21 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#include "gaze_native_state.glsl"
+layout(local_size_x=64) in;
+void main() {
+    uint q = (pc.phase-1)&1;
+    uint cell = frame.queue[q][gl_WorkGroupID.x];
+    uint lane = gl_LocalInvocationIndex;
+    uvec2 span = directory[cell].xy;
+    if (span.x==span.y) return;
+    uint seed = mixBits(cell*64+lane);
+    uint f = span.x+lane%(span.y-span.x);
+    GpuRegionFace face = faces[f];
+    float u = rand01(seed), v = rand01(seed);
+    vec3 o = face.origin_uu.xyz+u*face.eu_vv.xyz+v*face.ev_area.xyz;
+    float a = rand01(seed), b = rand01(seed);
+    vec3 d = cosineRay(normal[f].xyz,a,b);
+    float hi = pc.camera.up_zfar.w;
+    uint target = enterRegion(o,d,0,hi,cell);
+    if (target!=BOLT_INVALID_ID) insertCell(faces[target].ids.x,1-q);
+}
