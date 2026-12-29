@@ -96,7 +96,8 @@ void join(uint a,uint b) {
         a=findRoot(a); b=findRoot(b);
         if(a==b) break;
         uint hi=max(a,b);
-        if(atomicMin(rows[hi].root,min(a,b))==hi) break;
+        // Redirect only a root. Replacing a concurrent parent would split its component.
+        if(atomicCompSwap(rows[hi].root,hi,min(a,b))==hi) break;
     }
 }
 void main() {

@@ -7,7 +7,7 @@ void main(){
     uint i=index1D();
     uint stage=pc.step&7, sweep=pc.step>>3;
     if(stage==3) {
-        if(i>=pc.cells) return;
+        if(i>=pc.cells || account[i].stop!=0) return;
         float now=account[i].loss;
         float gain=account[i].previous-now;
         if(sweep>16 && gain<=pc.gain*cells[i].measure) account[i].stop=1;
