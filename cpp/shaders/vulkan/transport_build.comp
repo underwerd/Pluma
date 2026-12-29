@@ -36,7 +36,7 @@ struct GpuTransportFace {
 struct GpuTransportPiece {
     vec4 bbox;  // s_lo, t_lo, s_hi, t_hi
     ivec4 tri;  // tri_start, tri_count, poly_start, poly_count
-    ivec4 ids;  // in_base, 0, 0, 0
+    ivec4 ids;  // in_base, reserved, median s/t bits
 };
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT region_tlas;
@@ -74,7 +74,7 @@ layout(push_constant) uniform Push {
     float tmax;
     float entry_settle;
     uint seed;
-    uint pad0;
+    uint receiver_spread;
 } pc;
 
 const uint TB_INVALID_KEY = 0xFFFFFFFFu;
@@ -250,7 +250,26 @@ int locate_in_entry(GpuTransportFace hf, vec3 dir, vec3 pos) {
     return pieces.v[piece].ids.x + sq;
 }
 
-int trace_ray_entry(GpuTransportFace of, int piece_id, int square_k, uint out_global, uint r) {
+// Histogram of the receiving region face (including escape) conditioned
+// on the sending position quarter. Pool overflow faces in the last bin.
+shared uint faceKey[128];
+shared uvec4 tally[129];
+shared uvec4 quarters;
+void observe(uint face, uint quarter) {
+    if(pc.receiver_spread==0) return;
+    uint j=hash_u32(face)&127;
+    for(uint k=0;k<128;k++,j=(j+1)&127) {
+        uint old=atomicCompSwap(faceKey[j], TB_INVALID_KEY, face);
+        if(old==TB_INVALID_KEY || old==face) {
+            atomicAdd(tally[j][quarter],1);
+            return;
+        }
+    }
+    atomicAdd(tally[128][quarter],1);
+}
+
+int trace_ray_entry(GpuTransportFace of, int piece_id, int square_k, uint out_global, uint r, out uint quarter, out uint receiver) {
+    quarter=0; receiver=0;
     GpuTransportPiece p = pieces.v[piece_id];
     int tri_count = p.tri.y;
     if (tri_count <= 0) {
@@ -287,6 +306,8 @@ int trace_ray_entry(GpuTransportFace of, int piece_id, int square_k, uint out_gl
     float b1 = sr1 * (1.0 - r2);
     float b2 = sr1 * r2;
     vec2 st = b0 * vec2(ta.x, ta.y) + b1 * vec2(ta.z, ta.w) + b2 * vec2(tb.x, tb.y);
+    vec2 med=intBitsToFloat(p.ids.zw);
+    quarter=uint(st.x>=med.x)+2*uint(st.y>=med.y);
     vec3 origin = of.origin_invuu.xyz + st.x * of.eu_invvv.xyz + st.y * of.ev_area.xyz;
 
     float su = (float(dx) + rand01(h3)) / float(pc.dir_side);
@@ -328,6 +349,7 @@ int trace_ray_entry(GpuTransportFace of, int piece_id, int square_k, uint out_gl
         return -1;
     }
     vec3 hit_pos = origin + t * dir;
+    receiver=uint(fidx+1);
     return locate_in_entry(hf, dir, hit_pos);
 }
 
@@ -348,6 +370,11 @@ void mode_trace() {
     uint lid = gl_LocalInvocationID.x;
     uint total_rays = pc.total_rays;
 
+    if(pc.receiver_spread!=0) {
+        faceKey[lid]=TB_INVALID_KEY;
+        tally[lid]=uvec4(0);
+        if(lid==0) { tally[128]=uvec4(0); quarters=uvec4(0); }
+    }
     for (uint chunk_start = 0u; chunk_start < total_rays; chunk_start += TB_CHUNK_RAYS) {
         for (uint i = lid; i < TB_HT_CAP; i += 128u) {
             s_keys[i] = TB_INVALID_KEY;
@@ -363,7 +390,9 @@ void mode_trace() {
 
         uint chunk_end = min(total_rays, chunk_start + TB_CHUNK_RAYS);
         for (uint r = chunk_start + lid; r < chunk_end; r += 128u) {
-            int in_e = trace_ray_entry(of, piece_id, square_k, out_global, r);
+            uint quarter,receiver;
+            int in_e = trace_ray_entry(of, piece_id, square_k, out_global, r, quarter, receiver);
+            observe(receiver,quarter);
             if (in_e < 0) {
                 atomicAdd(s_total_sink, 1u);
             } else {
@@ -405,6 +434,20 @@ void mode_trace() {
                                floatBitsToUint(float(s_out_cnt[j]) * pc.inv_total_rays), 0u);
         }
         barrier();
+    }
+    if(pc.receiver_spread!=0) {
+        // table_effect for the four position classes.
+        if(lid==0) {
+            for(int j=0;j<=128;j++) quarters+=tally[j];
+            float effect=0;
+            for(int j=0;j<=128;j++) {
+                vec4 counts=vec4(tally[j]);
+                vec4 rc=vec4(quarters)*dot(counts,vec4(1));
+                vec4 d=counts-rc*pc.inv_total_rays;
+                effect+=dot(d,d/max(rc,vec4(1)));
+            }
+            sink.v[pc.entry_count+out_global]=effect;
+        }
     }
     if (lid == 0u) {
         sink.v[out_global] = float(s_total_sink) * pc.inv_total_rays;
