@@ -31,7 +31,7 @@ namespace bolt::vk::frame {
     }
     struct Options {
         int n = 8, k = 4, width = 1920, height = 1080, order = 0;
-        bool audit = false, report = false, profile = false;
+        bool audit = false, report = false, profile = false, operator_only = false;
         int check_interval = 1;
         std::optional<TransportGpuOptions> transport;
         GpuReadOptions read{};
@@ -239,7 +239,7 @@ namespace bolt::vk::frame {
         auto begin = Clock::now();
         Operators ops;
         if (out.accelerated) {
-            ops = full.build(cells, assembled, builder, carrier, channels, !reuse, o.profile);
+            ops = full.build(cells, assembled, builder, carrier, channels, !reuse && !o.operator_only, o.profile);
         } else if (mode == "synth") {
             ScopedFormulaTauSynthGpu synth(ctx, *scene, v.gpu);
             ops = prepare_operators(cells, assembled, builder, {}, &carrier, &channels);
@@ -260,6 +260,10 @@ namespace bolt::vk::frame {
                 std::printf("pass=%s gpu_ms=%.4f\n", t.name.c_str(), t.milliseconds);
             }
             require(!s.fault && s.max_column <= Real(1.0001), "Cell passivity");
+        }
+        // Time the resident construction contract separately when no CPU export was requested.
+        if (o.operator_only) {
+            return out;
         }
         begin = Clock::now();
         if (!reuse) {

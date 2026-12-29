@@ -52,6 +52,8 @@ int main(int argc, char** argv) try {
             cfg.device_index = std::stoi(value());
         } else if (a == "--validation") {
             cfg.enable_validation = true;
+        } else if (a == "--operator-only") {
+            o.operator_only = true;
         } else if (a == "--audit") {
             o.audit = true;
         } else if (a == "--profile") {
@@ -73,10 +75,10 @@ int main(int argc, char** argv) try {
         } else if (a == "--report") {
             o.report = true;
         } else if (a == "--help") {
-            std::puts(
-                "vk_operator_full_check [--mode compare|independent|full|cpu|synth] [--device N] [--validation] "
-                "[--audit] "
-                "[--profile] [--out DIR] [--n N] [--K K] [--order N] [--report] [--width W --height H] [scene ...]");
+            std::puts("vk_operator_full_check [--mode compare|independent|full|cpu|synth] [--device N] [--validation] "
+                      "[--audit] "
+                      "[--profile] [--operator-only] [--out DIR] [--n N] [--K K] [--order N] [--report] [--width W "
+                      "--height H] [scene ...]");
             return 0;
         } else {
             require(!a.starts_with("-"), "Unknown option " + a);
@@ -86,6 +88,8 @@ int main(int argc, char** argv) try {
     require(o.n > 0 && o.k > 0 && o.width > 0 && o.height > 0 &&
                 (mode == "compare" || mode == "independent" || mode == "cpu" || mode == "full" || mode == "synth"),
             "Invalid options");
+    require(!o.operator_only || ((mode == "full" || mode == "synth" || mode == "cpu") && !o.audit && o.out.empty()),
+            "Use --operator-only with a single build mode and no image or post-solve audit");
     VkContext ctx(cfg);
     std::printf("device=%d %s threads=%d n=%d K=%d size=%dx%d validation=%d\n", cfg.device_index,
                 ctx.features().device_name.c_str(), omp_get_max_threads(), o.n, o.k, o.width, o.height,
