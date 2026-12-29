@@ -1,5 +1,7 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Compact F only. A record is (first word, first word + term count, target, cell).
@@ -24,39 +26,74 @@ vec3 rgb(uint start, uint i) {
     return vec3(v & 255, (v>>8) & 255, (v>>16) & 255);
 }
 
-void main() {
-    uint wg = gl_WorkGroupID.x;
-    bool shortRow = wg < pc.g1End;
-    // The packer routes every row longer than 16 to the whole-subgroup bucket.
-    uint id = shortRow ? gl_GlobalInvocationID.x :
-        (wg-pc.g8End)*(128/gl_SubgroupSize)+gl_SubgroupID;
-    if (id >= (shortRow ? pc.n1 : pc.n32)) return;
-    uvec4 row = rows[(shortRow ? pc.b1 : pc.b32)+id];
-    if ((pc.flags & 2) != 0 && activeCell[row.w] == 0) return;
-    uint lane = shortRow ? 0 : gl_SubgroupInvocationID;
-    uint stride = shortRow ? 1 : gl_SubgroupSize;
-    vec3 sum = vec3(0);
-    uint p = row.x;
-    for (uint left = row.y-row.x; left > 0;) {
-        uint n = min(left, 16u);
-        uint col = data[p];
-        vec3 scale = uintBitsToFloat(uvec3(data[p+1],data[p+2],data[p+3]));
-        uint weights = p+4+(n+1)/2;
-        uint escape = weights+(3*n+3)/4;
-        for (uint j=0; j<n; j+=stride) {
-            uint i = j+lane;
-            uint gap = i<n ? (data[p+4+i/2] >> (16*(i%2))) & 65535 : 0;
-            uint wide = uint(gap == 65535);
-            uint rank = shortRow ? 0 : subgroupExclusiveAdd(wide);
-            if (wide != 0) gap = data[escape+rank];
-            escape += shortRow ? wide : subgroupAdd(wide);
-            uint offset = shortRow ? gap : subgroupInclusiveAdd(gap);
-            if (i<n) sum += rgb(weights,i)*scale*x[col+offset].xyz;
-            if (j+stride<n) col += shortRow ? gap : subgroupAdd(gap);
+vec3 scales(uint p) {
+    return uintBitsToFloat(uvec3(data[p+1],data[p+2],data[p+3]));
+}
+
+// Scalar rows have one header. Consume both halves of each gap word
+// together and keep the next column in a register.
+vec3 shortProduct(uint p, uint n) {
+    uint col=data[p];
+    vec3 scale=scales(p);
+    uint weights=p+4+(n+1)/2;
+    uint escape=weights+(3*n+3)/4;
+    vec3 sum=vec3(0);
+    for (uint i=0; i<n; i+=2) {
+        uint pair=data[p+4+i/2];
+        uint gap=pair&65535;
+        if (gap==65535) gap=data[escape++];
+        col+=gap;
+        sum+=rgb(weights,i)*scale*x[col].xyz;
+        if (i+1<n) {
+            gap=pair>>16;
+            if (gap==65535) gap=data[escape++];
+            col+=gap;
+            sum+=rgb(weights,i+1)*scale*x[col].xyz;
         }
-        p = escape;
-        left -= n;
     }
-    if (!shortRow) sum = subgroupAdd(sum);
-    if (lane == 0) y[row.z] = vec4(y[row.z].xyz+sum,0);
+    return sum;
+}
+
+// Cover two blocks in parallel when the first is the usual 24 words.
+// The speculative second gap load is within the row even when the first
+// block has extra words. In that case discard the second half and retry
+// at the exact offset. Only committed blocks fetch weights and vectors.
+vec3 longProduct(uint p, uint left) {
+    uint lane=gl_SubgroupInvocationID;
+    vec3 sum=vec3(0);
+    while (left!=0) {
+        uint block=lane/16;
+        uint i=lane%16;
+        uint count=min(left,min(32u,gl_SubgroupSize));
+        uint header=p+24*block;
+        uint gap=lane<count ? (data[header+4+i/2]>>(16*(i%2)))&65535 : 0;
+        uvec4 wide=subgroupBallot(gap==65535);
+        if ((wide.x&65535)!=0) count=min(count,16u);
+        uint n=block==0 ? min(count,16u) : count-min(count,16u);
+        uint weights=header+4+(n+1)/2;
+        uint rank=subgroupBallotExclusiveBitCount(wide);
+        if (gap==65535 && lane<count) gap=data[weights+(3*n+3)/4+rank];
+        uint offset=subgroupInclusiveAdd(gap);
+        uint lower=subgroupShuffle(offset,15);
+        if (lane<count) {
+            uint column=data[header]+offset-(block==0 ? 0 : lower);
+            sum+=rgb(weights,i)*scales(header)*x[column].xyz;
+        }
+        // Every nonfinal block is full. The loop only needs its successor.
+        p+=24*((count+15)/16)+bitCount(wide.x & (count<=16 ? 65535u : ~0u));
+        left-=count;
+    }
+    return subgroupAdd(sum);
+}
+
+void main() {
+    uint wg=gl_WorkGroupID.x;
+    bool scalar=wg<pc.g1End;
+    uint id=scalar ? gl_GlobalInvocationID.x : (wg-pc.g8End)*gl_NumSubgroups+gl_SubgroupID;
+    if (id>=(scalar ? pc.n1 : pc.n32)) return;
+    uvec4 row=rows[(scalar ? pc.b1 : pc.b32)+id];
+    if ((pc.flags&2)!=0 && activeCell[row.w]==0) return;
+    uint n=row.y-row.x;
+    vec3 sum=scalar ? shortProduct(row.x,n) : longProduct(row.x,n);
+    if (scalar || gl_SubgroupInvocationID==0) y[row.z]=vec4(y[row.z].xyz+sum,0);
 }
