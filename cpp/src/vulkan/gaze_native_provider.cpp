@@ -170,6 +170,7 @@ namespace bolt::vk {
         // indexes just the contact polygons intersecting that bucket.
         void geometry(const CellGeometry& g, const CellEntries& e, NativeOperator& op, Words& data,
                       const std::vector<gaze::OtherSide>& across) {
+            op.entry_faces.resize(op.entries);
             op.pieces = data.size();
             data.resize(data.size() + op.entries);
             op.faces = data.size();
@@ -197,6 +198,7 @@ namespace bolt::vk {
                     uint32_t offset = planes.size();
                     for (int j = 0; j < group.count; ++j) {
                         data[op.pieces + group.first + j] = offset;
+                        op.entry_faces[group.first + j] = f;
                     }
                     buckets.at(p.iu + p.iv * grid.nu).push_back(offset);
                     planes.insert(planes.end(), {uint32_t(f), uint32_t(group.first), uint32_t(p.polygons.size())});
@@ -232,8 +234,8 @@ namespace bolt::vk {
                 : ctx(context), scene(s), gpu(g), carrier(c), space(c), kind(choice), k(squares), builder(counts) {}
 
             void prepare(std::span<const int> ids) override {
-                auto owner =
-                    std::make_shared<native::FullBatch>(ctx, scene, gpu, carrier, space, ids, kind, k, builder);
+                auto owner = std::make_shared<native::FullBatch>(ctx, scene, gpu, carrier, space, ids, kind, k, builder,
+                                                                 profile);
                 auto& batch = *owner;
                 for (int id : ids) {
                     batches[id] = owner;
@@ -244,6 +246,7 @@ namespace bolt::vk {
                 for (size_t j = 0; j < ids.size(); ++j) {
                     index.emplace(ids[j], j);
                 }
+                native::Stopwatch timer;
                 native::for_cells(ids.size(), [&](size_t j) {
                     auto& [op, data] = packed[j];
                     const auto& cell = batch.cells[j];
@@ -296,6 +299,7 @@ namespace bolt::vk {
                     pack(rows, op, data);
                     geometry(cell.geometry, e, op, data, batch.across[j]);
                 });
+                profile.pack = timer.ms();
                 batch.ptr = {};
                 batch.value = {};
                 batch.col = {};
@@ -309,14 +313,21 @@ namespace bolt::vk {
                 }
                 front::Complement light;
                 light.cells.resize(carrier.count());
+                native::Stopwatch timer;
                 for (auto& [batch, slots] : active) {
                     native::gpu_arrivals(*batch, slots, light);
                 }
-                return upload_flight_field(ctx, scene, carrier, {}, {}, &light, gpu);
+                profile.arrivals = timer.ms();
+                timer = {};
+                auto result = upload_flight_field(ctx, scene, carrier, {}, {}, &light, gpu);
+                profile.flight = timer.ms();
+                return result;
             }
             NativeOperator supply(const VkContext& context, int id) override {
                 auto& [op, data] = packed.at(index.at(id));
+                native::Stopwatch timer;
                 op.storage = context.create_device_buffer(data, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+                profile.upload += timer.ms();
                 Words{}.swap(data);
                 return std::move(op);
             }

@@ -23,6 +23,7 @@ namespace bolt::vk {
         GpuBuffer storage;
         uint32_t entries, unknowns, squares, rows, terms, faces, pieces, planes, emission;
         std::vector<GpuPatchField> patches;
+        std::vector<int32_t> entry_faces;
         Real largest_column, largest_row;
         uint32_t excess_rows;
     };
@@ -33,8 +34,13 @@ namespace bolt::vk {
         GpuBuffer field;
     };
 
+    struct NativeProfile {
+        Real build{}, download{}, pack{}, upload{}, arrivals{}, flight{};
+    };
+
     class CellOperatorProvider {
     public:
+        NativeProfile profile;
         virtual ~CellOperatorProvider() = default;
         // Optional refresh of chart and triangle support after a change in light.
         virtual GpuFlightField project(const VkContext&, const GpuScene&, std::span<const NativeField>) { return {}; }
@@ -62,6 +68,8 @@ namespace bolt::vk {
 
     struct NativeLight {
         uint32_t id, entries, unknowns;
+        std::vector<int32_t> faces;
+        std::vector<Real> scattered;
         std::vector<Real> values;  // x, y, z, p in cell-local order
     };
 
@@ -74,6 +82,7 @@ namespace bolt::vk {
         NativeFrame render(const Camera& camera, bool download);
         // Explicit diagnostic readback, outside the frame.
         std::vector<NativeLight> light() const;
+        std::vector<int32_t> visibility() const;
 
     private:
         struct Impl;

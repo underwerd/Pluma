@@ -346,6 +346,7 @@ namespace bolt::vk {
 
         NativeFrame render(const Camera& cam, bool download) {
             auto start = Clock::now();
+            provider.profile = {};
             if (uint32_t(cam.width) != camera.vis.width || uint32_t(cam.height) != camera.vis.height || !++pc.epoch) {
                 throw std::invalid_argument("camera dimensions changed or cache epoch exhausted");
             }
@@ -430,17 +431,34 @@ namespace bolt::vk {
     NativeFrame GazeNativeGpu::render(const Camera& camera, bool download) {
         return impl_->render(camera, download);
     }
+    std::vector<int32_t> GazeNativeGpu::visibility() const {
+        std::vector<uint32_t> pixels;
+        std::vector<Real> depth;
+        impl_->camera.raster.download_visibility(impl_->camera.vis, pixels, depth);
+        std::vector<int32_t> ids;
+        ids.reserve(depth.size());
+        for (size_t i = 0; i < depth.size(); ++i) {
+            ids.push_back(static_cast<int32_t>(pixels[4 * i]));
+        }
+        return ids;
+    }
     std::vector<NativeLight> GazeNativeGpu::light() const {
         std::vector<NativeLight> cells;
         for (auto slot : impl_->active_slots) {
             const auto& a = impl_->cache.assets[slot];
-            NativeLight l{a.id, a.op.entries, a.op.unknowns, {}};
+            NativeLight l{a.id, a.op.entries, a.op.unknowns, a.op.entry_faces, {}, {}};
             std::vector<std::array<Real, 4>> data(3 * l.entries + l.unknowns);
             if (!data.empty()) {
                 impl_->ctx.download_buffer(a.field, data.data(), data.size() * 16);
             }
             for (auto row : data) {
                 l.values.insert(l.values.end(), row.begin(), row.begin() + 3);
+            }
+            data.resize(l.entries);
+            impl_->ctx.download_buffer(a.field, data.data(), data.size() * 16,
+                                       16ull * (4 * l.entries + 2 * l.unknowns));
+            for (auto row : data) {
+                l.scattered.insert(l.scattered.end(), row.begin(), row.begin() + 3);
             }
             cells.push_back(std::move(l));
         }

@@ -2,11 +2,18 @@
 // because native transport, unlike the static solver, applies passage itself.
 #pragma once
 
+#include <chrono>
 #include "gaze_native_batch.hpp"
 #include "bolt/core/numerics.hpp"
 #include "../backend/gaze/world/world_turned.hpp"
 
 namespace bolt::vk::native {
+    struct Stopwatch {
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point start = Clock::now();
+        Real ms() const { return std::chrono::duration<Real, std::milli>(Clock::now() - start).count(); }
+    };
+
     struct FullBatch {
         const VkContext& ctx;
         Scene subset;
@@ -27,7 +34,7 @@ namespace bolt::vk::native {
 
         FullBatch(const VkContext& context, const Scene& scene, const GpuScene& gpu, const Carrier& carrier,
                   const gaze::SpaceIndex& space, std::span<const int> misses, KindChoice kind, int k,
-                  FieldBuildCounts build)
+                  FieldBuildCounts build, NativeProfile& profile)
             : ctx(context), subset(scene), builder(ctx, subset, gpu), ids(misses.begin(), misses.end()),
               assembly(local_entries(carrier, space, misses, across)), counts(build) {
             subset.regions.clear();
@@ -51,7 +58,9 @@ namespace bolt::vk::native {
             const Channels channels(empty, links);
             counts.share = ShareSetting::ALL_FIELD;
             counts.hand_on = HandOn::NONE;
+            Stopwatch timer;
             ops = builder.build(cells, assembly, counts, empty, channels, true, false);
+            profile.build = timer.ms();
             binding->layout.reset();
             supports.reserve(layout->bindings.size());
             for (auto& b : layout->bindings) {
@@ -67,9 +76,11 @@ namespace bolt::vk::native {
                     ctx.download_buffer(b, a.data(), n * sizeof(a.front()));
                 }
             };
+            timer = {};
             download(ptr, table.row_ptr, table.total_rows + 1);
             download(col, table.col_idx, table.total_nnz);
             download(value, table.val_rgb, table.total_nnz);
+            profile.download = timer.ms();
             if (ptr.back() != table.total_nnz || builder.stats().fault ||
                 builder.stats().max_column > 1 + numerics().check_table_sum) {
                 throw std::runtime_error("invalid P9 sparse operator");
