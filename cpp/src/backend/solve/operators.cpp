@@ -601,7 +601,8 @@ namespace bolt {
     }  // namespace
 
     Operators prepare_operators(std::vector<UnifiedCell>& cells, AssembledScene& scene, const FieldBuildCounts& counts,
-                                const StorageMode& mode, const Carrier* carrier, const Channels* channels) {
+                                const StorageMode& mode, const Carrier* carrier, const Channels* channels,
+                                bool parallel_cells) {
         if (cells.size() != scene.cell_entries.size()) {
             throw std::invalid_argument("prepare_operators: the cells of the assembly");
         }
@@ -651,7 +652,7 @@ namespace bolt {
             for (const std::size_t u : expressing) {
                 total_in += scene.cell_entries[u].in_count();
             }
-            const long threads = std::max(1, omp_get_max_threads());
+            const long threads = parallel_cells ? 1 : std::max(1, omp_get_max_threads());
             std::vector<std::size_t> large, small;
             for (const std::size_t u : expressing) {
                 (static_cast<long>(scene.cell_entries[u].in_count()) * threads > total_in ? large : small).push_back(u);
