@@ -1,0 +1,17 @@
+#version 460
+#include "operator_full.glsl"
+
+// Recover the pre-response flux S_x x + S_z z using reciprocity, including
+// zero-albedo patches. Flight adds the incident twin of the relation separately.
+void main() {
+    uint i=index1D();
+    if(i>=pc.nodes || nodes[i].patchId<0) return;
+    vec3 sum=vec3(0);
+    for(uint j=rows[i].first;j<rows[i].first+rows[i].count;j++) {
+        Edge e=edges[j];
+        Node n=nodes[e.dest];
+        vec3 x=n.patchId<0?incoming[n.col].rgb:flux[n.col].rgb;
+        sum+=x*(e.weight*(nodes[i].measure/n.measure));
+    }
+    field[nodes[i].col]=vec4(sum,0);
+}
