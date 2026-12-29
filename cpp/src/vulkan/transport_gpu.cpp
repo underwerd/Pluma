@@ -604,7 +604,9 @@ namespace bolt::vk {
             }
             push.mode = mode;
             vkCmdPushConstants(cmd, pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(TransportPush), &push);
-            vkCmdDispatch(cmd, groups, 1u, 1u);
+            // Workshop has more exposed columns than the portable X limit.
+            const uint32_t y = (groups + 65534u) / 65535u;
+            vkCmdDispatch(cmd, (groups + y - 1u) / y, y, 1u);
         };
         const auto dispatch_mode_indirect = [&](uint32_t mode) {
             push.mode = mode;
@@ -783,7 +785,9 @@ namespace bolt::vk {
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pack_pipe_.layout, 0, 1, &pack_pipe_.desc_set,
                                     0, nullptr);
             vkCmdPushConstants(cmd, pack_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-            vkCmdDispatch(cmd, std::max(1u, (count + 255u) / 256u), 1u, 1u);
+            const uint32_t groups = std::max(1u, (count + 255u) / 256u);
+            const uint32_t y = (groups + 65534u) / 65535u;
+            vkCmdDispatch(cmd, (groups + y - 1u) / y, y, 1u);
         };
 
         // Split submissions at the one allowed readback so the returned allocations

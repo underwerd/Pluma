@@ -331,8 +331,12 @@ int trace_ray_entry(GpuTransportFace of, int piece_id, int square_k, uint out_gl
     return locate_in_entry(hf, dir, hit_pos);
 }
 
+uint group_index() {
+    return gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y;
+}
+
 void mode_trace() {
-    uint out_idx = gl_WorkGroupID.x;
+    uint out_idx = group_index();
     if (out_idx >= pc.exposed_out_count) {
         return;
     }
@@ -465,7 +469,7 @@ void main() {
     if (pc.mode == 0u) {
         mode_trace();
     } else if (pc.mode == 1u) {
-        uint i = gl_GlobalInvocationID.x;
+        uint i = group_index() * 128u + gl_LocalInvocationID.x;
         if (i >= ctrl.v[0]) {
             return;
         }
@@ -488,7 +492,7 @@ void main() {
             }
         }
     } else if (pc.mode == 5u) {
-        uint i = gl_GlobalInvocationID.x;
+        uint i = group_index() * 128u + gl_LocalInvocationID.x;
         if (i >= ctrl.v[0]) {
             return;
         }
@@ -498,9 +502,10 @@ void main() {
     } else if (pc.mode == 6u) {
         if (gl_LocalInvocationID.x == 0u) {
             uint nnz = ctrl.v[0];
-            uint groups = (nnz + 127u) / 128u;
-            indirect.v[0] = max(groups, 1u);
-            indirect.v[1] = 1u;
+            uint groups = max((nnz + 127u) / 128u, 1u);
+            uint y = (groups + 65534u) / 65535u;
+            indirect.v[0] = (groups + y - 1u) / y;
+            indirect.v[1] = y;
             indirect.v[2] = 1u;
         }
     }
