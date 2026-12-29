@@ -9,18 +9,18 @@ void main() {
     if(i>=pc.nodes) return;
     uint cell=nodes[i].cell;
     if(account[cell].stop!=0) return;
-    float m=-3.402823e38;
-    if(rows[i].sink>0) m=log2(rows[i].sink);
+    float sink=rows[i].sink;
     uint begin=rows[i].first,end=begin+rows[i].count;
-    if(begin==end && rows[i].sink==0) return;
+    if(begin==end && sink==0) return;
+    // Online log-sum-exp visits the sparse row once. Every exponential has
+    // a nonpositive argument, even for severely unbalanced components.
+    float m=sink>0?log2(sink):-3.402823e38, sum=sink>0?1:0;
     for(uint j=begin;j<end;j++) {
         Edge e=edges[j];
-        m=max(m,e.weight+scaleAt(e.dest));
-    }
-    float sum=rows[i].sink>0?exp2(log2(rows[i].sink)-m):0;
-    for(uint j=begin;j<end;j++) {
-        Edge e=edges[j];
-        sum+=exp2((e.weight+scaleAt(e.dest))-m);
+        float z=e.weight+scaleAt(e.dest);
+        float r=exp2(-abs(m-z));
+        sum=z>m ? sum*r+1 : sum+r;
+        m=max(m,z);
     }
     float total=m+log2(sum);
     float next=0.5*(scaleAt(i)+(log2(nodes[i].measure)-total));
