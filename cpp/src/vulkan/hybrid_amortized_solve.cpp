@@ -99,23 +99,42 @@ namespace bolt::vk {
         struct Apply {
             ComputePipeline pipe{};
             uint32_t count = 0;
-            std::array<uint32_t, 8> push{};
+            std::array<uint32_t, 11> push{};
 
-            void bind(Resources& resources, const Matrix& m, GpuBuffer x, GpuBuffer y) {
+            struct Transport {
+                uint32_t n;
+                GpuBuffer mask, rhs, next, laid, published, incident;
+            };
+
+            void bind(Resources& resources, const Matrix& m, GpuBuffer x, GpuBuffer y,
+                      const Transport* tail = nullptr) {
                 const auto& b = m.buckets;
-                if (!b.non_empty_rows)
+                if (!b.non_empty_rows && !tail) {
                     return;
+                }
                 const uint32_t g1 = groups(b.b1_count), g8 = groups(b.b8_count, width / 8);
                 count = g1 + g8 + groups(b.b32_count, width / resources.ctx.features().subgroup_size);
-                push = {g1, g1 + g8, b.b1_offset, b.b8_offset, b.b32_offset, b.b1_count, b.b8_count, b.b32_count};
+                push = {g1,          g1 + g8, b.b1_offset,         b.b8_offset, b.b32_offset, b.b1_count, b.b8_count,
+                        b.b32_count, count,   tail ? tail->n : 0u, 0u};
                 const VkBool32 scalar = m.scalar;
                 const VkSpecializationMapEntry entry{0, 0, sizeof(scalar)};
                 const VkSpecializationInfo spec{1, &entry, sizeof(scalar), &scalar};
-                pipe = resources.pipeline("hybrid_solve_u8.comp.spv", sizeof(push),
-                                          {m.rows, m.cols, m.weights, m.scales, x, y}, &spec);
+                // F/G specialize out the dense tail. Supply valid descriptors
+                // for its statically declared bindings even in those pipelines.
+                const Transport unused{0, x, x, y, x, y, y};
+                const auto& t = tail ? *tail : unused;
+                count += groups(t.n);
+                pipe = resources.pipeline(
+                    "hybrid_solve_u8.comp.spv", sizeof(push),
+                    {m.rows, m.cols, m.weights, m.scales, x, y, t.mask, t.rhs, t.next, t.laid, t.published, t.incident},
+                    &spec);
             }
 
-            void run(VkCommandBuffer cmd) const { dispatch(cmd, pipe, push, count); }
+            void run(VkCommandBuffer cmd, bool publish = false) const {
+                auto params = push;
+                params.back() = publish;
+                dispatch(cmd, pipe, params, count);
+            }
         };
     }  // namespace
 
@@ -408,7 +427,7 @@ namespace bolt::vk {
         struct VectorPush {
             Float4 gain;
             uint32_t n;
-            enum Mode : uint32_t { Source, Restart, Warm, Prepare, Publish, Predict, RhsOnly } mode;
+            enum Mode : uint32_t { Source, Restart, Warm, Predict, RhsOnly } mode;
             uint32_t groups;
         };
 
@@ -497,11 +516,12 @@ namespace bolt::vk {
             }
             for (uint32_t i : {0u, 1u}) {
                 vector[i] = owned.pipeline("hybrid_vector.comp.spv", sizeof(VectorPush),
-                                           {u[i], u[1 - i], x, b, laid, a.mask, offsets, deposits, scales, published,
-                                            incident, bake ? response_x : offsets, bake ? response_b : offsets});
+                                           {u[i], u[1 - i], x, b, laid, a.mask, offsets, deposits, scales,
+                                            bake ? response_x : offsets, bake ? response_b : offsets});
                 f[i].bind(owned, a.f, x, u[1 - i]);
                 g[i].bind(owned, a.g, x, u[1 - i]);
-                h[i].bind(owned, a.h, u[i], x);
+                const Apply::Transport tail{n, a.mask, b, u[1 - i], laid, published, incident};
+                h[i].bind(owned, a.h, u[i], x, &tail);
             }
             rhs_f.bind(owned, a.f, laid, b);
             rhs_g.bind(owned, a.g, laid, b);
@@ -565,10 +585,8 @@ namespace bolt::vk {
                 f[p].run(cmd);
                 g[p].run(cmd);
                 p = 1 - p;
-                run(VectorPush::Prepare);
-                h[p].run(cmd);
+                h[p].run(cmd, i == rounds - 1);
             }
-            run(VectorPush::Publish);
             frame.timer.end(cmd, solve);
             if (flight) {
                 const auto update = frame.timer.begin(cmd, "patch_update", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
