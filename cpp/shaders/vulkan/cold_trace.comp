@@ -1,0 +1,287 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#include "cold_paths.glsl"
+
+Line ray;
+uint64_t answerKey;
+uint primitive;
+vec3 point;
+vec3 post[32];
+int base[2];
+vec3 branches[34], directionsOut[34];
+int branchCount=0;
+void branchRay(vec3 dir, vec3 weight) {
+    if(bolt_max3(weight)<=0) return;
+    if(branchCount>=34) { atomicOr(status.fault,8); return; }
+    branches[branchCount]=weight;
+    directionsOut[branchCount++]=dir;
+}
+
+vec2 discSquare(vec2 d) {
+    float r=length(d), q=BOLT_PI*.25;
+    float phi=r>0 ? atan(d.y,d.x) : 0;
+    if(phi < -q) phi+=8*q;
+    vec2 s;
+    if(phi<q) s=vec2(r,phi*r/q);
+    else if(phi<3*q) s=vec2(-(phi-2*q)*r/q,r);
+    else if(phi<5*q) s=vec2(-r,-(phi-4*q)*r/q);
+    else s=vec2((phi-6*q)*r/q,-r);
+    return .5*(s+1);
+}
+
+// Collapse the lattice into one row per leaving square before global scatter.
+void wide(int side, int patchId, vec3 d, vec3 w, int K) {
+    if((ray.flags&HOME)!=0 || patchId<0 || bolt_max3(w)<=0) return;
+    Patch a=patches[patchId];
+    if(a.isUniform==1 || dot(d,a.normal)<=0) {
+        int j=stateOf(patchId,d,K);
+        if(j>=0) post[side*16+j-a.first]+=w;
+        return;
+    }
+    vec2 xy=clamp(discSquare(vec2(dot(d,a.u),dot(d,a.v)))*K-.5,vec2(0),vec2(K-1));
+    ivec2 ij=ivec2(floor(xy));
+    vec2 f=fract(xy);
+    for(int v=0;v<2;v++) for(int u=0;u<2;u++) {
+        float a=(u==0?1-f.x:f.x)*(v==0?1-f.y:f.y);
+        if(a>0) post[16*side+ij.x+u+K*(ij.y+v)]+=a*w;
+    }
+}
+
+void shade(uint c, uint frag, float distance) {
+    Fragment fr=fragments[frag];
+    Piece p=pieces[fr.piece];
+    primitive=p.tri;
+    vec3 wo=-ray.dir;
+    bool back=dot(wo,p.normal)<0;
+    int front=back?fr.back:fr.front;
+    int opposite=back?fr.front:fr.back;
+    if(front<0) return;
+    Cell cell=cells[c];
+    int K=int(cell.K);
+    Patch a=patches[front];
+    GpuTriangleMeta t=tri[p.tri];
+    GpuMaterial m=materials[t.ids0.x];
+    vec3 b=barycentric(t,point);
+    vec2 uv=texcoord(t,b);
+    vec3 rho=m.rho_metallic.xyz*lookup(m.tex0.x,uv,true).rgb;
+    if(a.isUniform==1) {
+        if((ray.flags&HOME)!=0) return;
+        uint target=nodes[a.first].col;
+        if(ray.source==LAMP || (ray.flags&SHARED)!=0 || fr.pad0==0) {
+            record(ray.source,target,ray.weight*rho,ray.weight);
+            return;
+        }
+        uint i=atomicAdd(status.delayed,1);
+        if(i>=pc.maxEvents) { atomicOr(status.fault,32); return; }
+        uint piece=fr.pad0-1;
+        Receiver r=receivers[piece];
+        Face face=faces[r.face];
+        vec3 x=point-cell.origin-face.origin;
+        vec2 st=vec2(dot(x,face.u)/dot(face.u,face.u),dot(x,face.v)/dot(face.v,face.v));
+        uint quarter=uint(st.x>=r.median.x)+2*uint(st.y>=r.median.y);
+        uint h=uint(bolt_mix64(uint64_t(ray.source)<<32|uint64_t(piece)))%pc.maxEvents;
+        uint next=atomicExchange(headsByBundle[h],i+1);
+        vec2 u=vec2(bolt_keyed_uniform(pc.maxPairs,0,answerKey,100),bolt_keyed_uniform(pc.maxPairs,0,answerKey,101));
+        vec3 dir=bolt_cosine_sample(bolt_side_frame(Frame3(p.t1,p.t2,p.normal),back),u);
+        Line child=Line(point,ray.source,dir,primitive,ray.weight*rho,SHARED|(ray.flags&SECONDARY),
+                        bolt_mix64(answerKey^0x2545f4914f6cdd1dUL),ray.start,ray.depth+1);
+        landings[i]=Landing(child,ray.weight,target,piece,quarter,next,h);
+        return;
+    }
+    base[0]=a.first;
+    base[1]=opposite<0?-1:patches[opposite].first;
+    int flags=m.tex1.z;
+    bool rough=(flags&MAT_FLAG_ROUGH_LAW)!=0;
+    float coat=m.opacity_coat.z*lookup(m.tex0.w,uv,false).r;
+    float cr=m.opacity_coat.w*lookup(m.tex1.x,uv,false).g;
+    float cover=bolt_coverage(m,lookup(m.tex0.z,uv,false).a);
+    if(m.tex1.y!=0) {
+        branchRay(-wo,vec3(1-cover));
+        if(back && (t.ids0.z&TRI_FLAG_TWO_SIDED)==0 && m.normal_trans.y==0) return;
+    }
+    Frame3 f=bolt_side_frame(Frame3(p.t1,p.t2,p.normal),back);
+    vec3 geometric=f.m;
+    if((t.ids0.z&TRI_FLAG_SMOOTH)!=0 || m.tex0.y>=0) {
+        vec3 normal=p.normal;
+        if((t.ids0.z&TRI_FLAG_SMOOTH)!=0) {
+            vec3 smoothN=b.x*t.n0_u2.xyz+b.y*t.n1_v2.xyz+b.z*t.n2_area.xyz;
+            if(dot(smoothN,smoothN)>0) normal=normalize(smoothN);
+        }
+        if(m.tex0.y>=0) {
+            vec4 tan=(t.ids0.z&TRI_FLAG_HAS_TANGENT)!=0?b.x*t.t0_tw0+b.y*t.t1_tw1+b.z*t.t2_tw2:vec4(0);
+            BoltTangentFrame tf=bolt_tangent_frame(normal,tan.xyz,tan.w,t.p0_u0.xyz,t.p1_v0.xyz,t.p2_u1.xyz,
+                vec2(t.p0_u0.w,t.p1_v0.w),vec2(t.p2_u1.w,t.geo_n_v1.w),vec2(t.n0_u2.w,t.n1_v2.w));
+            normal=bolt_mapped_normal(tf,lookup(m.tex0.y,uv,false).rgb,m.normal_trans.x);
+        }
+        BoltShadingNormals sn=bolt_shading_normals(geometric,normal,wo);
+        f=bolt_frame_about_normal(rough || coat>0 || m.normal_trans.y>0 || (flags&MAT_FLAG_MIRROR)!=0 ? sn.glossy:sn.diffuse);
+    }
+    float co=dot(wo,f.m);
+    if(co<=0) return;
+    if(m.normal_trans.y>0) {
+        float ior=m.attenuation_ior.w;
+        float ni=back?ior:1,nt=back?1:ior;
+        vec3 volume=back?bolt_volume_factor(m,distance):vec3(1);
+        bool smoothGlass=(flags&MAT_FLAG_SMOOTH_GLASS)!=0;
+        uint count=smoothGlass?1:pc.lattice*pc.lattice;
+        for(uint j=0;j<count;j++) {
+            vec2 u=(vec2(j%pc.lattice,j/pc.lattice)+vec2(.61803398875,.41421356237))/pc.lattice;
+            float alpha=bolt_alpha_of(m.emitted_roughness.w);
+            vec3 h=smoothGlass?f.m:bolt_to_world(f,bolt_visible_normal(alpha,bolt_to_local(f,wo),u));
+            BoltDielectricInterface law=bolt_dielectric_interface(-wo,h,ni,nt);
+            for(int branch=0;branch<(law.total?1:2);branch++) {
+                vec3 d=branch==0?law.reflected:law.refracted;
+                float ci=(branch==0?1:-1)*dot(d,f.m);
+                if(ci<=0 || !bolt_same_side(geometric,f.m,d)) continue;
+                vec3 w=branch==0?vec3(law.fresnel):(1-law.fresnel)*bolt_refraction_weight(rho,ni,nt,false);
+                if(!smoothGlass) {
+                    float l=bolt_smith_lambda(co,alpha*alpha);
+                    w*=(1+l)/(1+l+bolt_smith_lambda(ci,alpha*alpha));
+                }
+                vec3 energy=w*volume*(cover/count);
+                if(smoothGlass) branchRay(d,energy);
+                else wide(branch,branch==0?front:opposite,d,energy,K);
+            }
+        }
+        return;
+    }
+    if((flags&MAT_FLAG_MIRROR)!=0) {
+        vec3 d=bolt_mirror_reflect(wo,f.m);
+        if(dot(d,geometric)>0) branchRay(d,rho*cover);
+        return;
+    }
+    BoltRoughPrepared law;
+    vec3 spec,scatter,diffuse;
+    if(rough) {
+        law=bolt_rough_prepare(m,rho,f,wo);
+        bolt_term_albedos(law.l,law.ao,spec,scatter,diffuse);
+    }
+    uint64_t key=uint64_t(fr.piece-cell.pieces)|(uint64_t(back)<<32);
+    for(int l=rough?0:1;l<2+int(coat>0);l++) {
+        vec3 budget=l==0?spec+scatter:(l==1?(rough?diffuse:rho):vec3(coat*bolt_coat_lobe_albedo(cr,co)));
+        if(bolt_max3(budget)<=0) continue;
+        vec3 raw[16],total=vec3(0);
+        vec3 direction[16];
+        float pdfSum=0,cosSum=0,positive=0;
+        uint count=pc.lattice*pc.lattice;
+        for(uint j=0;j<count;j++) {
+            precise vec2 u=(vec2(j%pc.lattice,j/pc.lattice)+vec2(.61803398875,.41421356237))/pc.lattice;
+            vec3 d,w;
+            float pdf;
+            if(l==0) {
+                float pick=bolt_keyed_uniform(key,floatBitsToUint(u.x),floatBitsToUint(u.y),PURPOSE_LOBE);
+                d=bolt_rough_sample_dir_prepared(law,f,wo,pick,u);
+                BoltLawResponse r=bolt_rough_response_prepared(law,f,wo,d);
+                pdf=r.pdf;
+                w=pdf>0?(dot(d,f.m)/pdf)*r.reflected:vec3(0);
+            } else if(l==1) {
+                d=bolt_cosine_sample(f,u);
+                pdf=dot(d,f.m)/BOLT_PI;
+                w=rough?BOLT_PI*bolt_rough_response_prepared(law,f,wo,d).diffuse:rho;
+            } else {
+                BoltLawSample draw=bolt_coat_lobe_sample(coat,cr,f,wo,u);
+                d=draw.dir; w=draw.weight; pdf=draw.pdf;
+            }
+            if(pdf>0) {
+                positive+=1; pdfSum+=pdf; cosSum+=pdf*abs(dot(d,a.normal));
+            }
+            total+=w;
+            // Integrate the base's directional attenuation on the same lattice.
+            if(l!=2 && coat>0) w*=bolt_coat_attenuation(coat,cr,co,dot(d,f.m));
+            raw[j]=dot(geometric,d)>0?w:vec3(0);
+            direction[j]=d;
+        }
+        float omega=positive>0?(positive/pdfSum)*(cosSum/pdfSum):0;
+        bool narrow=omega>0 && omega<BOLT_PI/(K*K);
+        vec3 scale=vec3(0);
+        for(int c=0;c<3;c++) if(total[c]>0) scale[c]=cover*budget[c]/total[c];
+        for(uint j=0;j<count;j++) {
+            if(narrow) branchRay(direction[j],raw[j]*scale);
+            else wide(0,front,direction[j],raw[j]*scale,K);
+        }
+    }
+}
+
+// Continue the strongest child with splitting. On secondary paths sample
+// one direction from the conditional distribution of the branch energy.
+void continuePath() {
+    if(branchCount==0) return;
+    int strongest=0;
+    vec3 total=vec3(0);
+    float mass=0;
+    for(int j=0;j<branchCount;j++) {
+        vec3 w=branches[j]*ray.weight;
+        total+=w;
+        mass+=bolt_max3(w);
+        if(bolt_max3(w)>bolt_max3(branches[strongest]*ray.weight)) strongest=j;
+    }
+    if((ray.flags&HOME)!=0) {
+        for(int j=0;j<3;j++) atomicAdd(initial[ray.source][j],total[j]);
+    }
+    bool single=(ray.flags&SECONDARY)!=0 && branchCount>1;
+    int pick=0;
+    if(single) {
+        float u=mass*bolt_keyed_uniform(pc.maxPairs,0,answerKey,98);
+        for(;pick+1<branchCount;pick++) {
+            u-=bolt_max3(branches[pick]*ray.weight);
+            if(u<0) break;
+        }
+    }
+    for(int j=0;j<branchCount;j++) {
+        if(single && pick!=j) continue;
+        vec3 w=single?total:ray.weight*branches[j];
+        if(bolt_max3(w)<=0) continue;
+        uint flags=(ray.flags&HOME)!=0?FIRST:ray.flags&SHARED;
+        if(j!=strongest || (ray.flags&SECONDARY)!=0) flags|=SECONDARY;
+        uint64_t key=bolt_mix64(answerKey^(0x2545f4914f6cdd1dUL*uint64_t(j+1)));
+        enqueue(Line(point,ray.source,directionsOut[j],primitive,w,flags,key,ray.start,ray.depth+1));
+    }
+}
+
+void main() {
+    uint i=index1D();
+    if(i>=schedule.groups.w) return;
+    ray=pc.phase==0?queueA[i]:queueB[i];
+    float limit=pc.gain;
+    bool home=(ray.flags&HOME)!=0;
+    if(home) {
+        Cell cell=cells[ray.aux];
+        vec3 q=ray.origin-cell.origin;
+        for(uint f=cell.faces;f<cell.faceEnd;f++) {
+            float v=dot(faces[f].normal,ray.dir);
+            if(v>0) limit=min(limit,dot(faces[f].normal,faces[f].origin-q)/v);
+        }
+        limit=max(limit,0);
+    } else if((ray.flags&PASS)!=0) {
+        ray.weight*=entry[ray.source].direct/initial[ray.source].w;
+    } else if((ray.flags&FIRST)!=0) {
+        for(int j=0;j<3;j++) {
+            float w=initial[ray.source][j];
+            ray.weight[j]=w>0 ? entry[ray.source].first[j]*(ray.weight[j]/w) : 0;
+        }
+    }
+    if(bolt_max3(ray.weight)<=pc.lossShare*ray.start || ray.depth>=pc.maxSweeps) return;
+    float distance;
+    uint c;
+    int frag=closest(ray,limit,distance,c);
+    if(home && (frag<0 || c!=ray.aux)) {
+        if(entry[ray.source].direct>0) {
+            atomicAdd(initial[ray.source].w,ray.weight.x);
+            ray.flags=PASS; ray.aux=INVALID;
+            enqueue(ray);
+        }
+        return;
+    }
+    if(frag<0 || (home && bolt_max3(entry[ray.source].first)==0)) return;
+    point=ray.origin+distance*ray.dir;
+    for(int j=0;j<32;j++) post[j]=vec3(0);
+    base[0]=-1; base[1]=-1;
+    answerKey=bolt_mix64(ray.key^0x51ed2701f3a5c2b7UL^bolt_mix64(uint64_t(c)+1));
+    shade(c,uint(frag),distance);
+    if(!home) {
+        for(int j=0;j<32;j++) {
+            if(bolt_max3(post[j])>0) record(ray.source,nodes[base[j/16]+j%16].col,ray.weight*post[j],vec3(0));
+        }
+    }
+    continuePath();
+}

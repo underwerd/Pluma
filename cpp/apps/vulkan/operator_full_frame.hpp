@@ -8,7 +8,9 @@
 #include "bolt/core/sum.hpp"
 #include "bolt/scene/named_scenes.hpp"
 #include "bolt/scene/scenes.hpp"
-#include "bolt/vulkan/operator_full_gpu.hpp"
+#include "bolt/vulkan/cold_sources_gpu.hpp"
+#include "cold_assembly.hpp"
+#include "cold_cells.hpp"
 #include "bolt/vulkan/operator_synth_gpu.hpp"
 #include "bolt/vulkan/raster_gpu.hpp"
 #include "bolt/vulkan/read_gpu.hpp"
@@ -32,10 +34,14 @@ namespace bolt::vk::frame {
     struct Options {
         int n = 8, k = 4, width = 1920, height = 1080, order = 0;
         bool audit = false, report = false, profile = false, operator_only = false;
+        bool gpu_cold = false;
         int check_interval = 1;
         std::optional<TransportGpuOptions> transport;
         GpuReadOptions read{};
         std::string out;
+    };
+    struct StageTimes {
+        Real load{}, init{}, cut{}, assembly{}, channels{}, upload{}, lamp{}, relation{}, assets{}, links{}, support{};
     };
     struct Sources {
         LampSide lamp;
@@ -71,7 +77,10 @@ namespace bolt::vk::frame {
 
     inline void sources(Sources& result, std::vector<UnifiedCell>& cells, const AssembledScene& assembled,
                         const Carrier& carrier, const Channels& channels, const Operators& ops,
-                        const FieldBuildCounts& builder) {
+                        const FieldBuildCounts& builder, StageTimes* profile = nullptr) {
+        StageTimes ignored;
+        auto& times = profile ? *profile : ignored;
+        auto begin = Clock::now();
         std::vector<char> chosen(cells.size());
         for (std::size_t i = 0; i < cells.size(); ++i) {
             auto& c = cells[i];
@@ -94,6 +103,8 @@ namespace bolt::vk::frame {
         lamp.event_share = 0;
         lamp.event_depth = 1;
         result.lamp = lamp_side(carrier, assembled, lamp, {}, &channels, &ops.spread, &ops.fine);
+        times.lamp = ms(begin);
+        begin = Clock::now();
         KeptCounts kept;
         kept.l_p = builder.l_p;
         kept.l_d = builder.l_d;
@@ -103,6 +114,7 @@ namespace bolt::vk::frame {
         kept.share = ShareSetting::NEEDED;
         result.relation = exit_relation(carrier, assembled, ops, chosen, kept, nullptr, &channels);
         result.private_first = assembled.numbering.private_first;
+        times.relation = ms(begin);
     }
 
     // Evaluate the formula callback on the GPU solver vectors for the CPU-built control.
@@ -170,31 +182,55 @@ namespace bolt::vk::frame {
         return count;
     }
 
-    // Audit the actual storage consumed by SolverGpu, including the final exit shares.
-    inline void audit(const VkContext& ctx, const GpuCellAssetTable& a) {
-        std::vector<std::array<Real, 4>> w(a.total_nnz);
-        std::vector<uint32_t> col(a.total_nnz);
-        if (a.total_nnz) {
-            ctx.download_buffer(a.val_rgb, w.data(), w.size() * sizeof(w[0]));
-            ctx.download_buffer(a.col_idx, col.data(), col.size() * sizeof(col[0]));
-        }
-        std::vector<std::array<CompensatedSum, 3>> sum(a.unknown_count);
+    // Sum the solver's actual FP32 columns after the timed read. Incident
+    // values are pre-response flux, so they do not enter the energy budget.
+    inline void audit(const VkContext& ctx, const GpuCellAssetTable& a, const GpuTransportLinks& links) {
+        using Channels3 = std::array<CompensatedSum, 3>;
+        std::vector<Channels3> sum(a.unknown_count);
         size_t bad = 0;
+        auto read = [&]<typename T>(const GpuBuffer& b, std::vector<T>& v) {
+            if (!v.empty()) {
+                ctx.download_buffer(b, v.data(), v.size() * sizeof(T));
+            }
+        };
+        auto add = [&](uint32_t count, const GpuBuffer& columns, const GpuBuffer& values) {
+            std::vector<std::array<Real, 4>> w(count);
+            std::vector<uint32_t> col(count);
+            read(columns, col);
+            read(values, w);
+            for (size_t j = 0; j < count; ++j) {
+                for (int k = 0; k < 3; ++k) {
+                    const Real value = w[j][k];
+                    bad += !std::isfinite(value) || value < 0;
+                    sum.at(col[j])[k] += value;
+                }
+            }
+            Real peak = 0;
+            for (const auto& c : sum) {
+                for (const auto& channel : c) {
+                    peak = std::max(peak, channel.value());
+                }
+            }
+            return peak;
+        };
+        const Real f = add(a.total_nnz, a.col_idx, a.val_rgb);
+        const Real fg = add(links.g_nnz, links.g_col_idx, links.g_val_rgb);
+        std::vector<CompensatedSum> h(a.entry_count);
+        std::vector<Real> w(links.h_nnz);
+        std::vector<uint32_t> col(links.h_nnz);
+        read(links.h_col_idx, col);
+        read(links.h_vals, w);
+        for (size_t i = 0; i < w.size(); ++i) {
+            bad += !std::isfinite(w[i]) || w[i] < 0;
+            h.at(col[i]) += w[i];
+        }
         Real peak = 0;
-        for (size_t j = 0; j < w.size(); j++) {
-            for (int k = 0; k < 3; k++) {
-                auto value = w[j][k];
-                bad += !std::isfinite(value) || value < 0;
-                sum.at(col[j])[k] += value;
-            }
+        for (const auto& x : h) {
+            peak = std::max(peak, x.value());
         }
-        for (const auto& c : sum) {
-            for (const auto& channel : c) {
-                peak = std::max(peak, channel.value());
-            }
-        }
-        std::printf("solver_terms=%u max_column=%.9g bad_weights=%zu\n", a.total_nnz, peak, bad);
-        require(!bad && peak <= Real(1.0001), "Packed operator passivity");
+        std::printf("solver_terms=%u max_column=%.9g max_FG=%.9g max_H=%.9g bad_weights=%zu\n", a.total_nnz, f, fg,
+                    peak, bad);
+        require(!bad && std::max({f, fg, peak}) <= Real(1.0001), "Packed operator passivity");
     }
 
     inline Result run(const VkContext& ctx, const std::string& name, const Options& o, const std::string& mode,
@@ -202,7 +238,9 @@ namespace bolt::vk::frame {
                       AssembledScene* cache = nullptr) {
         auto start = Clock::now();
         Result out;
+        StageTimes times;
         auto scene = std::make_shared<const Scene>(load_scene(name, o.width, o.height));
+        times.load = ms(start);
         Resources v(ctx);
         KindChoice kind;
         kind.lattice.l_p = kind.lattice.l_d = 1;
@@ -218,8 +256,17 @@ namespace bolt::vk::frame {
             }
             require(out.accelerated == supported, "Unexpected operator route");
         }
-        auto cells = unified_scene(scene, o.n, o.k, {}, kind).cells;
-        auto assembled = geometry ? *geometry : assemble(cells, 8, 8);
+        auto step = Clock::now();
+        times.init = ms(start) - times.load;
+        const bool cold = o.gpu_cold && mode == "full";
+        require(!cold || (out.accelerated && !reuse && !geometry && !o.operator_only),
+                "Cold mode requires an independent static FP32 formula frame");
+        auto cells = cold ? cold_cells(scene, o.n, o.k, kind) : unified_scene(scene, o.n, o.k, {}, kind).cells;
+        times.cut = ms(step);
+        step = Clock::now();
+        auto assembled = cold ? cold_assembly(cells, 8) : geometry ? *geometry : assemble(cells, 8, 8);
+        times.assembly = ms(step);
+        step = Clock::now();
         if (cache) {
             *cache = assembled;
         }
@@ -229,7 +276,32 @@ namespace bolt::vk::frame {
         }
         Carrier carrier(pointers);
         Channels channels(carrier, assembled);
+        times.channels = ms(step);
+        step = Clock::now();
         v.gpu = upload_scene(ctx, *scene, &assembled, &carrier);
+        times.upload = ms(step);
+        const auto& counts = assembled.table.counts;
+        std::printf("load_ms=%.3f init_ms=%.3f unified_cut_ms=%.3f assembly_ms=%.3f empty_setup_ms=%.3f "
+                    "empty_loop_ms=%.3f empty_merge_ms=%.3f channels_ms=%.3f upload_scene_ms=%.3f entries=%d "
+                    "empty_nodes=%ld empty_terms=%zu shared_terms=%zu cached=%d\n",
+                    times.load, times.init, times.cut, times.assembly, 1000 * counts.set_up_seconds,
+                    1000 * counts.loop_seconds, 1000 * counts.merge_seconds, times.channels, times.upload,
+                    assembled.numbering.entry_count, counts.directions, assembled.table.G.vals.size(),
+                    assembled.handover.vals.size(), geometry != nullptr);
+        std::optional<TransportBuilderGpu> transport;
+        if (cold) {
+            step = Clock::now();
+            auto options = o.transport.value_or(TransportGpuOptions{3136});
+            options.receiver_spread = true;
+            // Match the projected footprints of the high-flux primary columns.
+            for (const auto& cell : cells) {
+                options.emitting_cells.push_back(cell.callbacks.express_source || !cell.source.field.empty());
+            }
+            transport.emplace(ctx, v.gpu, assembled, options);
+            auto stats = transport->run();
+            std::printf("cold_h_ms=%.3f columns=%u samples=%u rays=%llu\n", ms(step), stats.exposed_out_count,
+                        stats.rays_per_entry, static_cast<unsigned long long>(stats.rays_traced));
+        }
         FieldBuildCounts builder;
         builder.l_p = builder.l_d = 1;
         builder.max_events = walk_cut(largest_albedo(*scene));
@@ -248,7 +320,7 @@ namespace bolt::vk::frame {
         }
         out.build = ms(begin);
         std::printf("scene=%s path=%s fallback=%d setup_ms=%.3f operator_ms=%.3f unknowns=%d\n", name.c_str(),
-                    mode.c_str(), mode == "full" && !out.accelerated, ms(start) - out.build, out.build,
+                    cold ? "cold" : mode.c_str(), mode == "full" && !out.accelerated, ms(start) - out.build, out.build,
                     assembled.numbering.unknown_count);
         if (out.accelerated) {
             auto s = full.stats();
@@ -266,22 +338,38 @@ namespace bolt::vk::frame {
             return out;
         }
         begin = Clock::now();
-        if (!reuse) {
-            sources(light, cells, assembled, carrier, channels, ops, builder);
+        std::optional<ColdSourcesGpu> device;
+        if (cold) {
+            light = {};
+            light.private_first = assembled.numbering.private_first;
+            light.relation.by_lines.assign(cells.size(), 1);
+            light.relation.entries = assembled.numbering.entry_count;
+            light.relation.unknowns = assembled.numbering.unknown_count;
+        } else if (!reuse) {
+            sources(light, cells, assembled, carrier, channels, ops, builder, &times);
         }
         require(light.private_first == assembled.numbering.private_first, "Private numbering mismatch");
+        step = Clock::now();
         const auto& r = light.relation;
         if (!out.accelerated) {
             v.cpu = upload_cell_assets(ctx, ops, assembled, &r);
         }
         const auto& assets = out.accelerated ? full.assets(r) : v.cpu;
-        if (o.transport) {
+        times.assets = ms(step);
+        step = Clock::now();
+        if (cold) {
+            v.links = transport->build_solver_links(assembled);
+            std::printf("pack_h_ms=%.3f h_terms=%u\n", ms(step), v.links.h_nnz);
+            device.emplace(ctx, v.gpu, kind, assembled);
+            device->build(carrier, ops, builder, *transport, v.links);
+        } else if (o.transport) {
             TransportBuilderGpu transport(ctx, v.gpu, assembled, *o.transport);
             transport.run();
             v.links = transport.build_solver_links(assembled, &r);
         } else {
             v.links = upload_transport_links(ctx, make_transport(assembled, ops.mode), assembled, &r);
         }
+        times.links = ms(step);
         Real source_ms = ms(begin);
         begin = Clock::now();
         // SolverGpu visits all rows. Run the same unpruned support callback on both worlds.
@@ -294,15 +382,24 @@ namespace bolt::vk::frame {
             input.dark_private.emplace_back(dark);
             cells[i].callbacks.items.at("support").run(input);
         }
-        SolverGpu solver(ctx);
+        times.support = ms(begin);
+        std::optional<SolverGpu> solver;
+        if (!cold) {
+            solver.emplace(ctx);
+        }
         GpuSolveOptions solve_options;
         solve_options.check_interval = o.check_interval;
         solve_options.keep_gpu_buffers = false;
-        auto solved = solver.solve(assets, v.links, light.lamp.S, light.lamp.laid_in, solve_options);
+        auto solved = cold ? device->solve(assets, v.links, solve_options)
+                           : solver->solve(assets, v.links, light.lamp.S, light.lamp.laid_in, solve_options);
         Real solve_ms = ms(begin);
         out.rounds = solved.rounds;
         begin = Clock::now();
-        auto products = out.accelerated ? full.flight(solved, solver.working_buffers(), r, light.lamp.incident)
+        if (cold) {
+            light.lamp.incident = device->incident();
+        }
+        auto products = out.accelerated ? full.flight(solved, cold ? device->buffers() : solver->working_buffers(), r,
+                                                      light.lamp.incident)
                                         : host_field(cells, assembled, ops, light, solved);
         v.field = upload_flight_field(ctx, *scene, carrier, assembled, products, nullptr, v.gpu);
         v.vis = v.raster.create_visibility_buffer(o.width, o.height);
@@ -312,7 +409,33 @@ namespace bolt::vk::frame {
         out.rgb = flight.read(v.gpu, camera, v.vis, v.field, o.read).rgb;
         const auto read_ms = ms(begin);
         out.wall = ms(start);
-        size_t bad = invalid(solved.u) + invalid(solved.xu) + invalid(solved.in_field);
+        if (cold) {
+            std::printf("assets_ms=%.3f links_ms=%.3f support_ms=%.3f solver_ms=%.3f g_terms=%u\n", times.assets,
+                        times.links, times.support, solve_ms - times.support, v.links.g_nnz);
+        } else {
+            std::printf("lamp_ms=%.3f relation_ms=%.3f assets_ms=%.3f links_ms=%.3f support_ms=%.3f solver_ms=%.3f "
+                        "lamp_lines=%ld lamp_pilot=%ld lamp_asked=%ld relation_lines=%ld answers=%ld "
+                        "g_terms=%u incident_terms=%zu private_g_terms=%d scaled_exits=%zu\n",
+                        times.lamp, times.relation, times.assets, times.links, times.support, solve_ms - times.support,
+                        light.lamp.ledger.lines, light.lamp.ledger.pilot_lines, light.lamp.ledger.asked_lines,
+                        r.made.lines, r.made.answers, v.links.g_nnz, r.inc_in.size(),
+                        r.row_start.empty() ? 0 : r.row_start.back() - r.row_start.at(r.entries),
+                        size_t(std::count_if(r.exit_scale.begin(), r.exit_scale.end(), [](Real x) { return x != 1; })));
+        }
+        size_t bad = invalid(light.lamp.incident) + invalid(solved.u) + invalid(solved.xu) + invalid(solved.in_field);
+        if (cold && o.audit) {
+            const auto& work = device->buffers();
+            std::vector<std::array<Real, 4>> field(work.unknown_count);
+            for (auto buffer : {device->source(), work.laid_in, work.b}) {
+                ctx.download_buffer(buffer, field.data(), field.size() * sizeof(field[0]));
+                for (auto& colour : field) {
+                    for (int k = 0; k < 3; k++)
+                        bad += !std::isfinite(colour[k]) || colour[k] < 0;
+                }
+            }
+        } else if (!cold) {
+            bad += invalid(light.lamp.S) + invalid(light.lamp.laid_in);
+        }
         for (auto& p : products.products) {
             if (p.contains("arrival_field")) {
                 bad += invalid(p.at("arrival_field"));
@@ -323,16 +446,16 @@ namespace bolt::vk::frame {
         }
         std::printf("scene=%s path=%s matched=%d sources_links_ms=%.3f solve_ms=%.3f read_ms=%.3f wall_ms=%.3f "
                     "rounds=%d patches=%u bad=%zu\n",
-                    name.c_str(), mode.c_str(), reuse, source_ms, solve_ms, read_ms, out.wall, out.rounds,
-                    v.field.total_patches, bad);
+                    name.c_str(), cold ? "cold" : mode.c_str(), reuse, source_ms, solve_ms, read_ms, out.wall,
+                    out.rounds, v.field.total_patches, bad);
         require(!bad && out.rounds < solve_options.max_rounds && out.rgb.size() == size_t(o.width) * o.height * 3,
                 "Field, image or convergence");
         if (o.audit && out.accelerated) {
-            audit(ctx, assets);
+            audit(ctx, assets, v.links);
             require(v.field.total_patches > 0, "Flight produced an empty patch table");
         }
         out.u = std::move(solved.u);
-        save(name + "_" + mode + ".ppm", o, out);
+        save(name + "_" + (cold ? "cold" : mode) + ".ppm", o, out);
         return out;
     }
 }  // namespace bolt::vk::frame

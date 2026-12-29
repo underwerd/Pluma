@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 #include "bolt/core/numerics.hpp"
+#include "bolt/unified/ray_share.hpp"
 
 namespace bolt::vk {
 
@@ -369,6 +370,14 @@ namespace bolt::vk {
             out.poly_start = poly_start;
             out.poly_count = poly_count;
             out.in_base = itf.entry(pid, SIDE_IN, 0);
+            if (!options_.emitting_cells.empty()) {
+                out.adaptive = options_.emitting_cells.at(scene.cell_of_face_cell.at(pp.cell));
+            }
+            if (options_.receiver_spread) {
+                const auto m = piece_medians(pp.polygons);
+                out.median_s = m.x;
+                out.median_t = m.y;
+            }
             pieces_host[static_cast<std::size_t>(pid)] = out;
         }
 
@@ -421,8 +430,8 @@ namespace bolt::vk {
         bucket_piece_buf_ = ctx.create_device_buffer(bucket_piece_host, kSsboUsage);
 
         ctrl_buf_ = ctx.create_buffer(16, kSsboUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
-        sink_buf_ = ctx.create_buffer(VkDeviceSize(entry_count_) * sizeof(float), kSsboUsage,
-                                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+        sink_buf_ = ctx.create_buffer(VkDeviceSize(entry_count_) * sizeof(float) * (options_.receiver_spread ? 2 : 1),
+                                      kSsboUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
         row_ptr_buf_ = ctx.create_buffer(VkDeviceSize(row_ptr_len) * sizeof(uint32_t), kSsboUsage,
                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
         const VkDeviceSize prefix = std::max<VkDeviceSize>(num_chunks_ * sizeof(uint32_t), sizeof(PackSummary));
@@ -596,7 +605,7 @@ namespace bolt::vk {
         push.tmax = options_.tmax > 0.0f ? options_.tmax : default_tmax_;
         push.entry_settle = entry_settle_;
         push.seed = options_.seed;
-        push.pad0 = 0u;
+        push.pad0 = options_.receiver_spread;
 
         const auto dispatch_mode = [&](uint32_t mode, uint32_t groups) {
             if (groups == 0u) {
@@ -604,7 +613,9 @@ namespace bolt::vk {
             }
             push.mode = mode;
             vkCmdPushConstants(cmd, pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(TransportPush), &push);
-            vkCmdDispatch(cmd, groups, 1u, 1u);
+            // Workshop has more exposed columns than the portable X limit.
+            const uint32_t y = (groups + 65534u) / 65535u;
+            vkCmdDispatch(cmd, (groups + y - 1u) / y, y, 1u);
         };
         const auto dispatch_mode_indirect = [&](uint32_t mode) {
             push.mode = mode;
@@ -783,7 +794,9 @@ namespace bolt::vk {
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pack_pipe_.layout, 0, 1, &pack_pipe_.desc_set,
                                     0, nullptr);
             vkCmdPushConstants(cmd, pack_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-            vkCmdDispatch(cmd, std::max(1u, (count + 255u) / 256u), 1u, 1u);
+            const uint32_t groups = std::max(1u, (count + 255u) / 256u);
+            const uint32_t y = (groups + 65534u) / 65535u;
+            vkCmdDispatch(cmd, (groups + y - 1u) / y, y, 1u);
         };
 
         // Split submissions at the one allowed readback so the returned allocations

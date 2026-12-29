@@ -193,7 +193,7 @@ static int program_main(int argc, char** argv) {
     bool use_complement = true;
     bool solve_fp16 = false;
     bool full_operator = false, validation = false;
-    bool gpu_transport = false;
+    bool gpu_transport = false, gpu_cold = false, explicit_samples = false;
     bool verify_transport = false;
     TransportGpuOptions transport_opts{};
     bool use_wavefront = true;
@@ -239,6 +239,8 @@ static int program_main(int argc, char** argv) {
             solve_fp16 = true;
         } else if (a == "--no-fp16") {
             solve_fp16 = false;
+        } else if (a == "--gpu-cold") {
+            gpu_cold = full_operator = true;
         } else if (a == "--operator-full") {
             full_operator = true;
         } else if (a == "--validation") {
@@ -249,6 +251,7 @@ static int program_main(int argc, char** argv) {
             gpu_transport = true;
             verify_transport = true;
         } else if (a == "--transport-samples") {
+            explicit_samples = true;
             const std::string arg = i + 1 < argc ? argv[++i] : "";
             const auto end = arg.data() + arg.size();
             const auto parsed = std::from_chars(arg.data(), end, transport_opts.samples_per_entry);
@@ -266,18 +269,20 @@ static int program_main(int argc, char** argv) {
         } else if (a == "--no-cell-mask") {
             use_cell_light_mask = false;
         } else if (a == "-h" || a == "--help") {
-            std::printf("Usage: %s [--device N] [--g G] [--reps R] [--n N] [--K K] [--out DIR] [--tag TAG] "
-                        "[--cpu-ref|--no-cpu-ref] [--1080p] [--no-complement] [--fp16] [--check-interval N] "
-                        "[--no-wavefront] [--no-shadow-cull] [--no-spot-shadow] [--no-cell-mask] "
-                        "[--gpu-transport] [--transport-samples N] [--verify-transport] "
-                        "[--operator-full] [--validation] [--glass-split N] [--bench-iters N] SCENE WIDTH HEIGHT\n"
-                        "  --operator-full uses batched FP32 formula operators and an unculled Flight read.\n"
-                        "  Defaults to n=8 K=4 with CPU operator fallback for media or K>4.\n"
-                        "  --gpu-transport builds H on device (default 256 samples per exposed entry).\n"
-                        "  --verify-transport times a separate download and re-upload for solver parity.\n"
-                        "  This check runs with the CPU reference. Use --no-cpu-ref for a resident-only solve.\n"
-                        "  --bench-iters N (N > 1) measures rebuilds with G and solver buffers retained.\n",
-                        argv[0]);
+            std::printf(
+                "Usage: %s [--device N] [--g G] [--reps R] [--n N] [--K K] [--out DIR] [--tag TAG] "
+                "[--cpu-ref|--no-cpu-ref] [--1080p] [--no-complement] [--fp16] [--check-interval N] "
+                "[--no-wavefront] [--no-shadow-cull] [--no-spot-shadow] [--no-cell-mask] "
+                "[--gpu-transport] [--transport-samples N] [--verify-transport] "
+                "[--operator-full] [--gpu-cold] [--validation] [--glass-split N] [--bench-iters N] SCENE WIDTH HEIGHT\n"
+                "  --gpu-cold uses batched operators plus device transport, sources and relations.\n"
+                "  --operator-full uses batched FP32 formula operators and an unculled Flight read.\n"
+                "  Defaults to n=8 K=4 with CPU operator fallback for media or K>4.\n"
+                "  --gpu-transport builds H on device (default 256 samples per exposed entry).\n"
+                "  --verify-transport times a separate download and re-upload for solver parity.\n"
+                "  This check runs with the CPU reference. Use --no-cpu-ref for a resident-only solve.\n"
+                "  --bench-iters N (N > 1) measures rebuilds with G and solver buffers retained.\n",
+                argv[0]);
             return 0;
         } else {
             pos.push_back(a);
@@ -331,7 +336,8 @@ static int program_main(int argc, char** argv) {
             options.k = k_bins;
         }
         options.check_interval = check_interval;
-        if (gpu_transport) {
+        options.gpu_cold = gpu_cold;
+        if (gpu_cold ? explicit_samples : gpu_transport) {
             options.transport = transport_opts;
         }
         options.read.g = g_samples;

@@ -35,7 +35,8 @@ namespace bolt::vk {
     struct alignas(16) GpuTransportPiece {
         float bbox[4];  // padded (s_lo, t_lo, s_hi, t_hi) bounding box in face (s, t) coordinates
         int32_t tri_start, tri_count, poly_start, poly_count;
-        int32_t in_base, pad0, pad1, pad2;  // in_base = itf.entry(piece, SIDE_IN, 0)
+        int32_t in_base, adaptive;  // in_base = itf.entry(piece, SIDE_IN, 0)
+        float median_s, median_t;
     };
     static_assert(sizeof(GpuTransportPiece) == 48, "GpuTransportPiece must match transport_build.comp");
 
@@ -54,6 +55,8 @@ namespace bolt::vk {
         float tmax = 0.0f;             // <= 0 -> 4 * scene_radius
         bool include_handover = true;  // fuse scene.handover into H (matches make_transport)
         uint32_t seed = 0;             // stratified jitter hash seed
+        bool receiver_spread = false;  // append face vs position statistics to the sink buffer
+        std::vector<uint8_t> emitting_cells;  // select carrier cells for adaptive direction quadrature
     };
 
     struct TransportGpuStats {
@@ -100,6 +103,8 @@ namespace bolt::vk {
         Transport download_transport();
         TransportGpuStats last_stats() const { return stats_; }
         uint32_t h_nnz() const;
+        // Borrow escape fractions and optional receiver spreads at offset entry_count().
+        const GpuBuffer& escape_fractions() const { return sink_buf_; }
 
         uint32_t exposed_out_count() const { return exposed_out_count_; }
         uint32_t entry_count() const { return entry_count_; }

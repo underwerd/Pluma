@@ -40,7 +40,8 @@ int main(int argc, char** argv) try {
     o.read.use_cell_light_mask = o.read.use_spot_shadow_cull = false;
     ContextConfig cfg;
     cfg.device_index = 0;
-    std::string mode = "compare";
+    std::string mode;
+    bool explicit_mode = false;
     std::vector<std::string> scenes;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -50,6 +51,8 @@ int main(int argc, char** argv) try {
         };
         if (a == "--device") {
             cfg.device_index = std::stoi(value());
+        } else if (a == "--gpu-cold") {
+            o.gpu_cold = true;
         } else if (a == "--validation") {
             cfg.enable_validation = true;
         } else if (a == "--operator-only") {
@@ -62,6 +65,7 @@ int main(int argc, char** argv) try {
             o.out = value();
         } else if (a == "--mode") {
             mode = value();
+            explicit_mode = true;
         } else if (a == "--n") {
             o.n = std::stoi(value());
         } else if (a == "--K") {
@@ -76,20 +80,27 @@ int main(int argc, char** argv) try {
             o.report = true;
         } else if (a == "--help") {
             std::puts("vk_operator_full_check [--mode compare|independent|full|cpu|synth] [--device N] [--validation] "
-                      "[--audit] "
+                      "[--audit] [--gpu-cold] "
                       "[--profile] [--operator-only] [--out DIR] [--n N] [--K K] [--order N] [--report] [--width W "
-                      "--height H] [scene ...]");
+                      "--height H] [scene ...]\n"
+                      "Defaults to compare. With --gpu-cold the default is full. "
+                      "Use --gpu-cold --mode independent for a fresh CPU comparison.");
             return 0;
         } else {
             require(!a.starts_with("-"), "Unknown option " + a);
             scenes.push_back(a);
         }
     }
+    if (!explicit_mode) {
+        mode = o.gpu_cold ? "full" : "compare";
+    }
     require(o.n > 0 && o.k > 0 && o.width > 0 && o.height > 0 &&
                 (mode == "compare" || mode == "independent" || mode == "cpu" || mode == "full" || mode == "synth"),
             "Invalid options");
     require(!o.operator_only || (mode != "independent" && !o.audit && o.out.empty()),
             "Operator-only timing skips exit export, the post-solve audit and image output");
+    require(!o.gpu_cold || (!o.operator_only && mode != "synth" && mode != "cpu"),
+            "Use --gpu-cold with full, compare or independent mode");
     VkContext ctx(cfg);
     std::printf("device=%d %s threads=%d n=%d K=%d size=%dx%d validation=%d\n", cfg.device_index,
                 ctx.features().device_name.c_str(), omp_get_max_threads(), o.n, o.k, o.width, o.height,
@@ -101,8 +112,9 @@ int main(int argc, char** argv) try {
         Sources light;
         if (mode == "compare" || mode == "independent") {
             AssembledScene cache;
-            auto ref = run(ctx, name, o, "cpu", light, false, nullptr, &cache);
-            auto gpu = run(ctx, name, o, "full", light, mode == "compare", &cache);
+            auto ref = run(ctx, name, o, "cpu", light, false, nullptr, o.gpu_cold ? nullptr : &cache);
+            auto gpu =
+                run(ctx, name, o, "full", light, !o.gpu_cold && mode == "compare", o.gpu_cold ? nullptr : &cache);
             if (o.operator_only) {
                 std::printf("paired_build_ms=%.3f/%.3f operator_speedup=%.3fx\n", ref.build, gpu.build,
                             ref.build / gpu.build);
