@@ -159,7 +159,7 @@ namespace {
         };
         auto start = Clock::now();
         int warm = 0;
-        while (warm < 12 || ms(start) < 1200) {
+        while (warm < 12 || ms(start) < 2000) {
             pair(warm++, false);
         }
         std::printf("steady scene=%s policy=%s warm_pairs=%d warm_ms=%.3f begin=%lld\n", name, policy.c_str(), warm,
@@ -268,10 +268,12 @@ namespace {
             matrix.assets = pack_solver_matrix(ctx, raw, MatrixCompression::U8Delta16, matrix.audit, nullptr, &v.links);
             matrix.pack_ms = ms(begin);
         };
+        // Measure the resident path immediately after GPU setup, before the
+        // CPU control downloads F and idles the device for several seconds.
+        device_pack(compact);
         start = Clock::now();
         half.assets = pack_solver_matrix(ctx, raw, MatrixCompression::FP16, half.audit, &light.relation);
         half.pack_ms = ms(start);
-        device_pack(compact);
         if (o.audit) {
             Matrix reference(ctx);
             start = Clock::now();
