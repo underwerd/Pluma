@@ -4,6 +4,7 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const bool opaque_scene = false;
+layout(constant_id = 1) const bool plain_diffuse = false;
 layout(binding = 0) uniform accelerationStructureEXT scene_tlas;
 layout(binding = 1, rgba32ui) uniform readonly uimage2D vis_img;
 layout(std430, binding = 2) readonly buffer Info { GpuSceneInfo info; };
@@ -172,7 +173,7 @@ Surface surface_at(Hit h, uvec2 pixel) {
         vec3 s = b.x * t.n0_u2.xyz + b.y * t.n1_v2.xyz + b.z * t.n2_area.xyz;
         if (dot(s, s) > 1e-12) n = normalize(s);
     }
-    if (m.tex0.y >= 0) {
+    if (!plain_diffuse && m.tex0.y >= 0) {
         vec4 tangent = b.x * t.t0_tw0 + b.y * t.t1_tw1 + b.z * t.t2_tw2;
         BoltTangentFrame tf = bolt_tangent_frame(n, tangent.xyz, tangent.w, t.p0_u0.xyz,
             t.p1_v0.xyz, t.p2_u1.xyz, uv0(t), uv1(t), uv2(t));
@@ -186,18 +187,19 @@ Surface surface_at(Hit h, uvec2 pixel) {
     s.ng = facing(h, pc.cam.eye_tanx.xyz);
     s.n = bolt_shading_normals(s.ng, n, s.wo);
     s.albedo = m.rho_metallic.rgb;
-    if (m.tex0.x >= 0) s.albedo *= texel(m.tex0.x, uv, true).rgb;
+    if (!plain_diffuse && m.tex0.x >= 0) s.albedo *= texel(m.tex0.x, uv, true).rgb;
     s.metallic = m.rho_metallic.w;
     s.roughness = m.emitted_roughness.w;
     s.glossy = (m.tex1.z & (MAT_FLAG_ROUGH_LAW | MAT_FLAG_GLTF)) != 0;
     s.coat = m.opacity_coat.z;
     s.coat_rough = m.opacity_coat.w;
-    if (m.tex0.w >= 0) s.coat *= texel(m.tex0.w, uv, false).r;
-    if (m.tex1.x >= 0) s.coat_rough *= texel(m.tex1.x, uv, false).g;
+    if (!plain_diffuse && m.tex0.w >= 0) s.coat *= texel(m.tex0.w, uv, false).r;
+    if (!plain_diffuse && m.tex1.x >= 0) s.coat_rough *= texel(m.tex1.x, uv, false).g;
     return s;
 }
 
 vec3 brdf(Surface s, vec3 wi) {
+    if (plain_diffuse) return bolt_lambert_eval(s.albedo, s.n.diffuse, wi);
     if (s.coat > 0.0)
         return bolt_coat_eval(s.coat, s.coat_rough, s.glossy, s.metallic, s.roughness, s.albedo,
                               bolt_frame_about_normal(s.n.glossy), s.wo, wi).f;

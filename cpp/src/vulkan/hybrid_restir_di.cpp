@@ -36,13 +36,20 @@ namespace bolt::vk {
         }
 
         // Only executed during setup. The scene retains host triangle metadata but no lamp/material mirrors.
-        std::vector<Light> gather_lights(const VkContext& ctx, const GpuScene& scene, VkBool32& opaque) {
+        std::vector<Light> gather_lights(const VkContext& ctx, const GpuScene& scene,
+                                         std::array<VkBool32, 2>& specialization) {
             const auto& info = scene.info;
             const auto materials = read_table<GpuMaterial>(ctx, scene.materials, info.material_count);
             // Opacity modes are immutable under relighting. Include mask and blend,
             // even if the current camera sees only opaque surfaces.
-            opaque = std::all_of(materials.begin(), materials.end(),
-                                 [](const GpuMaterial& m) { return m.opacity_mode == 0; });
+            specialization[0] = std::all_of(materials.begin(), materials.end(),
+                                            [](const GpuMaterial& m) { return m.opacity_mode == 0; });
+            // Eliminate texture and glossy BRDF temporaries from every candidate
+            // on untextured diffuse scenes. Smooth vertex normals remain active.
+            specialization[1] = std::all_of(materials.begin(), materials.end(), [](const GpuMaterial& m) {
+                constexpr int rough_or_gltf = (1 << 2) | (1 << 3);
+                return !(m.flags & rough_or_gltf) && m.coat_factor == 0 && m.normal_texture < 0 && m.base_texture < 0;
+            });
             std::vector<Light> lights;
             for (const auto& a : read_table<GpuAreaLight>(ctx, scene.area_lights, info.area_light_count)) {
                 const auto& tri = scene.host_tri_meta.at(a.tri_idx);
@@ -199,8 +206,8 @@ namespace bolt::vk {
         if (pixels > props.limits.maxStorageBufferRange / 32)
             throw std::invalid_argument("ReSTIR image exceeds maxStorageBufferRange");
         try {
-            VkBool32 opaque = VK_FALSE;
-            auto lights = gather_lights(ctx, scene, opaque);
+            std::array<VkBool32, 2> specialization{};
+            auto lights = gather_lights(ctx, scene, specialization);
             // A bright, occluded spot would otherwise win most samples below
             // a blocker. Keep the area proposal normalized on its own domain.
             // If it has no power, fall back to the original all-light proposal.
@@ -230,8 +237,8 @@ namespace bolt::vk {
                 hits_[i] = ctx.create_buffer(pixels * 16, storage, local);
                 history_res_[i] = ctx.create_buffer(pixels * 32, storage, local);
             }
-            const VkSpecializationMapEntry entry{0, 0, sizeof(opaque)};
-            const VkSpecializationInfo spec{1, &entry, sizeof(opaque), &opaque};
+            const VkSpecializationMapEntry entries[]{{0, 0, sizeof(VkBool32)}, {1, sizeof(VkBool32), sizeof(VkBool32)}};
+            const VkSpecializationInfo spec{2, entries, sizeof(specialization), specialization.data()};
             const char* names[] = {"initial", "temporal", "spatial", "shade"};
             for (size_t i = 0; i < pipes_.size(); ++i) {
                 const auto path = ctx.shader_path(std::string("hybrid_restir_") + names[i] + ".comp.spv");
