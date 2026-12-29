@@ -199,3 +199,4 @@ endif()
 target_link_libraries(vk_operator_full_check PRIVATE bolt_vulkan_operator_full bolt_vulkan_opsynth bolt_vulkan_transport
                       bolt_vulkan_read bolt_backend_pencil_fp32 bolt_backend_lamp_fp32
                       bolt_frontend_empty_fp32 bolt_frontend_handmade_fp32 bolt_io_fp32)
+include("${BOLT_ROOT}/src/vulkan/p10_w3_adaptive_k.cmake")
