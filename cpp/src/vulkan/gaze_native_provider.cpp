@@ -1,0 +1,191 @@
+#include "bolt/vulkan/gaze_native_gpu.hpp"
+
+#include <bit>
+#include <cmath>
+#include <stdexcept>
+
+#include "bolt/backend/gaze/row.hpp"
+#include "bolt/core/squares.hpp"
+
+namespace bolt::vk {
+    namespace {
+        using Words = std::vector<uint32_t>;
+
+        // Positive half precision, rounded towards zero. The representation
+        // cannot increase any coefficient of the measured passive operator.
+        uint32_t half(Real x) {
+            if (!(x >= 0 && x <= 65504)) {
+                throw std::runtime_error("native operator weight outside nonnegative half range");
+            }
+            uint32_t bits = std::bit_cast<uint32_t>(x);
+            if (bits < 0x38800000u) {
+                return static_cast<uint32_t>(std::ldexp(x, 24));
+            }
+            return (bits - 0x38000000u) >> 13;
+        }
+
+        struct Term {
+            uint32_t col;
+            Colour w;
+        };
+        using Rows = std::vector<std::vector<Term>>;
+
+        // The cell's local surface quadrature uses the same indexing for
+        // arriving and leaving states. Directional patches sum all arrivals.
+        void surface_rows(const gaze::Asset& a, const Placement& placement, NativeOperator& op, Rows& rows) {
+            auto products = a.bound.callbacks.product_names();
+            auto it = std::find(products.begin(), products.end(), "arrival_field");
+            if (it == products.end() || a.broad.sets.empty()) {
+                return;
+            }
+            int product = static_cast<int>(it - products.begin());
+            auto store = [](Real* to, Vec3 p) {
+                to[0] = p.x;
+                to[1] = p.y;
+                to[2] = p.z;
+            };
+            for (const auto& place : a.broad.sets.front().places) {
+                if (place.surface < 0 || !(place.area > 0)) {
+                    continue;
+                }
+                GpuPatchField patch{};
+                store(patch.centroid, placement.to_world(place.at));
+                store(patch.normal, placement.to_world_direction(place.normal));
+                patch.area = place.area;
+                patch.radius = std::sqrt(place.area / PI);
+                op.patches.push_back(patch);
+                auto& row = rows.emplace_back();
+                for (int i = 0; i < place.count; ++i) {
+                    Unknown query{{SetKind::PRODUCT, product}, place.first + i};
+                    for (const auto& [u, w] : gaze::row_on_unknowns(a.bound, a, {{query, {1, 1, 1}}}).on) {
+                        uint32_t col = u.index;
+                        if (u.set.kind == SetKind::PRIVATE) {
+                            col += 3 * op.entries;
+                        }
+                        row.push_back({col, w});
+                    }
+                }
+            }
+        }
+
+        // Store cell-local CSR. The low half of word 0 holds the column,
+        // the remaining three halves the RGB response. Projection rows use
+        // full precision because irradiance involves an inverse patch area.
+        void encode(const gaze::Asset& a, const Placement& placement, NativeOperator& op, Words& data) {
+            uint32_t n = op.entries;
+            if (a.broad.sets.size() > 1 || 3 * n + op.unknowns > 65536 ||
+                a.entries.in_count() != a.entries.out_count()) {
+                throw std::runtime_error("native provider needs one private set and 16-bit local indices");
+            }
+            Rows rows(2 * n + op.unknowns);
+            auto add = [&](const SparseBlock& block, uint32_t dst, uint32_t src) {
+                for (size_t i = 0; i < block.vals.size(); ++i) {
+                    rows.at(dst + block.rows[i]).push_back({src + block.cols[i], block.vals[i]});
+                }
+            };
+            for (const auto& b : a.broad.blocks) {
+                add(std::get<SparseBlock>(b.payload), b.to.kind == SetKind::OUT ? 0 : 2 * n,
+                    b.from.kind == SetKind::IN ? 0 : 3 * n);
+            }
+            add(a.through, n, 0);
+            size_t projection = rows.size();
+            surface_rows(a, placement, op, rows);
+            op.rows = data.size();
+            data.resize(data.size() + rows.size() + 1);
+            op.terms = data.size();
+            for (size_t r = 0; r < rows.size(); ++r) {
+                data[op.rows + r] = data.size() - op.terms;
+                for (const auto& [col, w] : rows[r]) {
+                    if (r >= projection) {
+                        data.insert(data.end(), {col, std::bit_cast<uint32_t>(w.x), std::bit_cast<uint32_t>(w.y),
+                                                 std::bit_cast<uint32_t>(w.z)});
+                    } else {
+                        data.push_back(col | (half(w.x) << 16));
+                        data.push_back(half(w.y) | (half(w.z) << 16));
+                    }
+                }
+            }
+            data[op.rows + rows.size()] = data.size() - op.terms;
+        }
+
+        // Each entry points to its source piece. Each face grid bucket
+        // indexes just the contact polygons intersecting that bucket.
+        void geometry(const CellGeometry& g, const CellEntries& e, NativeOperator& op, Words& data) {
+            op.pieces = data.size();
+            data.resize(data.size() + op.entries);
+            op.faces = data.size();
+            data.resize(data.size() + 3 * g.faces.size());
+            Words planes;
+            for (size_t f = 0; f < g.faces.size(); ++f) {
+                const auto& grid = g.faces[f].grid;
+                data[op.faces + 3 * f] = grid.nu;
+                data[op.faces + 3 * f + 1] = grid.nv;
+                data[op.faces + 3 * f + 2] = data.size();
+                std::vector<Words> buckets(grid.nu * grid.nv);
+                for (size_t i = 0; i < e.pieces.size(); ++i) {
+                    const EntryPiece& p = e.pieces[i];
+                    if (p.face != static_cast<int>(f)) {
+                        continue;
+                    }
+                    const EntryGroup& group = e.out_group[i];
+                    if (group.first != e.in_group[i].first || group.count != int(op.squares * op.squares)) {
+                        throw std::runtime_error("native provider requires paired directional bins");
+                    }
+                    uint32_t offset = planes.size();
+                    for (int j = 0; j < group.count; ++j) {
+                        data[op.pieces + group.first + j] = offset;
+                    }
+                    buckets.at(p.iu + p.iv * grid.nu).push_back(offset);
+                    planes.insert(planes.end(), {uint32_t(f), uint32_t(group.first), uint32_t(p.polygons.size())});
+                    Real sum = 0;
+                    for (const auto& polygon : p.polygons) {
+                        sum += area(polygon);
+                    }
+                    for (const auto& polygon : p.polygons) {
+                        planes.push_back(polygon.size());
+                        planes.push_back(std::bit_cast<uint32_t>(area(polygon) / sum));
+                        for (auto v : polygon) {
+                            planes.insert(planes.end(), {std::bit_cast<uint32_t>(v.x), std::bit_cast<uint32_t>(v.y)});
+                        }
+                    }
+                }
+                size_t base = data.size();
+                data.resize(base + buckets.size() + 1);
+                for (size_t j = 0; j < buckets.size(); ++j) {
+                    data[base + j] = data.size();
+                    data.insert(data.end(), buckets[j].begin(), buckets[j].end());
+                }
+                data[base + buckets.size()] = data.size();
+            }
+            op.planes = data.size();
+            data.insert(data.end(), planes.begin(), planes.end());
+        }
+
+        class Measured final : public CellOperatorProvider {
+        public:
+            explicit Measured(gaze::World& w) : world(w) {}
+            void prepare(std::span<const int> ids) override { world.make_assets({ids.begin(), ids.end()}); }
+            NativeOperator supply(const VkContext& ctx, int id) override {
+                const auto& a = world.asset(id);
+                const auto& c = world.cell(id);
+                NativeOperator op{};
+                op.entries = a.entries.in_count();
+                op.unknowns = a.broad.sets.empty() ? 0 : a.broad.sets.front().count;
+                op.squares = c.geometry.K;
+                op.largest_row = a.largest_row;
+                op.excess_rows = a.rows_above_one;
+                Words data;
+                encode(a, c.placement, op, data);
+                geometry(c.geometry, a.entries, op, data);
+                op.storage = ctx.create_device_buffer(data, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+                return op;
+            }
+
+        private:
+            gaze::World& world;
+        };
+    }  // namespace
+    std::unique_ptr<CellOperatorProvider> native_provider(gaze::World& world) {
+        return std::make_unique<Measured>(world);
+    }
+}  // namespace bolt::vk
