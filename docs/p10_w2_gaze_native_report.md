@@ -1,4 +1,240 @@
-# GPU-native gaze streaming at 1920 × 1080
+# Native Gaze quality and provider measurements at 1920 × 1080
+
+## Leader review decision
+
+**Keep the four-scene parity gate open.** With the GPU provider, Enclosure and Blog Spheres clear 45 dB in both views. Workshop is 3.30 and 3.26 dB below the gate. Reading Room is 7.71 and 5.06 dB below. The CPU operator control also misses those two scenes. Workshop's V1 x error dropped substantially, while its p error improved only slightly. Workshop cold V1 improved 3.73× and Reading Room 2.55× against the matching CPU provider. Both fall short of 10–20×.
+
+## 本轮进展
+
+### 第一步　修正光源路径
+
+目标是让聚光灯、灯罩和玻璃后的光照落到正确的表面。原先所有光线都先进入单元边界，窄光束会被摊开，灯罩内的第一次散射还会丢失。现在由显卡追踪反射、折射和透射损耗，在首次发生漫反射等宽角散射的位置写入表面状态。球体场景还需要追踪金属球的窄反射。两幅图的峰值信噪比从 34.17 和 33.82 分贝升至 51.19 和 51.62 分贝。
+
+### 第二步　补齐表面投影和接触面
+
+工作台下方原来有大块暗带。射线从两个区域共用的平面出发时，可能错过距离为零的相邻面。现在直接用切分时记录的邻接关系跨过共用面，并按原有读图程序重建表面入射光。工作间第一幅图从 30.74 升至 41.70 分贝。阅读室的台灯恢复了照明，书架和门口仍有明暗不均。下一步应分别核对书架各方向的入射量和相机实际需要的表面范围。
+
+### 第三步　测量首次出图和移动相机的耗时
+
+首次计算需要构造大量单元。现在可将缺失单元分批交给显卡，原有的处理器实现仍可作为对照。工作间第一幅图耗时从 12.30 秒降至 3.29 秒，阅读室从 22.50 秒降至 8.83 秒。移动相机后，已有光场覆盖新画面时可以复用光照和表面投影。两处第二幅图分别耗时 11.39 和 8.87 毫秒。首次计算仍要在主机整理稀疏数据和上传表面信息。下一步可单独测量这两项开销，再决定如何缩短首次出图时间。
+
+## Wave 2 measurements
+
+The reference is the archived unmodified GPU-hook `vk_render_gaze` pair from the Wave 1 protocol below. The first native view matches the built-in camera and the second matches legacy view index 1. Both use n=8, K=4, gather=1, order=0 and stream 11. The renderer consumes scene and camera inputs only. The comparison script reads the reference separately. Each image uses all 1920 × 1080 RGB samples. Apply the continuous IEC sRGB function to linear channels clipped to [0,1], then compute −10 log10 of RGB mean squared difference at peak 1 in FP64. Mean error uses unclipped linear means. Field norms concatenate x, y, z and p for cells present in both dumps, keyed by cell ID. Coverage counts are shown for each view. Each dB pair is V1/V2.
+
+| Scene | Wave 1 | CPU provider | P9 provider | Δ P9 vs Wave 1 | P9 mean error | P9 field relative L2 | Common / legacy / native |
+|---|---:|---:|---:|---:|---:|---:|---|
+| enclosure | 46.78/46.68 | 46.79/46.72 | 46.89/46.79 | +0.11/+0.10 | 0.128% / 0.049% | 0.16896/0.16895 | 12/12/12 · 12/12/12 |
+| blog_spheres | 34.17/33.82 | 51.17/51.44 | 51.19/51.62 | +17.02/+17.79 | 0.381% / 0.299% | 0.23039/0.23574 | 10/10/11 · 10/10/11 |
+| workshop | 30.74/30.20 | 41.32/41.30 | 41.70/41.74 | +10.96/+11.54 | 1.674% / 1.389% | 0.16320/0.16156 | 36/36/36 · 36/36/36 |
+| reading_room | 32.97/36.21 | 37.32/39.97 | 37.29/39.94 | +4.32/+3.74 | 0.093% / 0.188% | 0.90539/0.90505 | 144/144/172 · 107/108/172 |
+
+| Scene | R | Photons per batch × batches | Active V1 | H edges | First / later face hits | Private hits | Truncated source paths | Peak column CPU / P9 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| enclosure | 256 | 1048576 × 1 | 12/13 | 8,200,192 | 1,048,576 / 343 | 0 | 0 | 1 / 1 |
+| blog_spheres | 64 | 524288 × 1 | 11/12 | 2,950,126 | 479,490 / 51,816 | 44,791 | 7 | 1 / 1 |
+| workshop | 64 | 1048576 × 1 | 36/37 | 9,825,743 | 564,340 / 20,056 | 455,424 | 826 | 1.0000002 / 1.0000005 |
+| reading_room | 32 | 2097152 × 16 | 172/178 | 21,892,233 | 7,431,466 / 6,878 | 11,576,720 | 0 | 1 / 1.0000007 |
+
+| Workshop V1 | x | y | z | p | Combined |
+|---|---:|---:|---:|---:|---:|
+| Wave 1 | 1.65221 | 0.16578 | 0.84186 | 0.14534 | 1.16358 |
+| P9 only | 1.65229 | 0.16618 | 0.84226 | 0.14399 | 1.16357 |
+| Private injection | 0.17832 | 0.29830 | 0.84944 | 0.15206 | 0.18215 |
+| Full Flight | 0.17832 | 0.29831 | 0.84944 | 0.15206 | 0.18215 |
+| Contacts and path fixes | 0.16783 | 0.29564 | 0.88333 | 0.14684 | 0.17509 |
+| Final CPU | 0.14656 | 0.29559 | 0.85070 | 0.14178 | 0.16336 |
+| Final P9 | 0.14636 | 0.29592 | 0.85227 | 0.14145 | 0.16320 |
+
+The per-block numbers are relative L2 errors. Sharp-only paths can bypass a region's x and z entirely, so matching a visible reflection can still leave a large field discrepancy. In Reading Room V1 the GPU provider records 172 cells against 144 with legacy light. The early full projection probe already showed 231.67 versus 12.56 summed x in cell 1. There is substantial exterior illumination in the forward field. Matching the image mean does not establish local agreement. The remaining field error warrants a per-direction comparison of the legacy demand, sky and history masks.
+
+
+## Wave 1 → Wave 2 Exploration Decision & Ablation Log
+
+The original face-only source blurred narrow beams across angular bins, charged scalar passage on known sharp misses and stopped at glass. A single surface row omitted part of the reciprocal arrival and the reader's support grouping. At the bench, even a full projection could not recover links lost at a coincident boundary.
+
+Each row gives the actual before and after values of a diagnostic pair. The first four rows compare the archived validated Wave 1 CPU probe with the first P9 probe. Those include different load and validation conditions. Use the separate three-run matrix for provider performance. Other rows use intermediate builds, including controls on alternative settings. The displayed cost covers the named stage in V1 unless labeled V2. Build means miss preparation, H means active transport, lamp means the source queues, solve includes the resident atlas pass, and Flight here means the additional host-timed reciprocal projection and upload. Its prior incremental cost was zero. Stage sums mix device timestamps only with other device timestamps. Dumps and validation perturb clocks. These single-probe deltas document the runs and cannot isolate a causal slowdown or speedup. Deltas use unrounded values.
+
+| Decision and change | Scene | Before dB | After dB | Δ dB | Stage | Before → after ms | Δ ms |
+|---|---|---:|---:|---:|---|---:|---:|
+| Accept P9 | enclosure | 46.777/46.684 | 46.857/46.735 | +0.080/+0.051 | build | 2343.023 → 2403.763 | +60.740 |
+| Accept P9 | blog_spheres | 34.166/33.823 | 34.270/33.922 | +0.104/+0.099 | build | 6584.807 → 838.322 | -5746.484 |
+| Accept P9 | workshop | 30.743/30.199 | 30.698/30.220 | -0.045/+0.021 | build | 56880.289 → 3576.544 | -53303.745 |
+| Accept P9 | reading_room | 32.968/36.205 | 29.889/32.051 | -3.079/-4.154 | build | 65748.641 → 7095.288 | -58653.353 |
+| Accept analytic landing | enclosure | 46.857/46.735 | 46.855/46.725 | -0.002/-0.009 | lamp | 0.603 → 0.611 | +0.008 |
+| Accept analytic landing | blog_spheres | 34.270/33.922 | 34.267/33.922 | -0.003/+0.000 | lamp | 0.625 → 1.377 | +0.752 |
+| Accept analytic landing | workshop | 30.698/30.220 | 31.513/30.980 | +0.815/+0.760 | lamp | 3.520 → 2.226 | -1.294 |
+| Accept analytic landing | reading_room | 29.889/32.051 | 29.798/32.194 | -0.091/+0.143 | lamp | 1.376 → 4.158 | +2.782 |
+| Accept full Flight | enclosure | 46.855/46.725 | 46.857/46.732 | +0.002/+0.007 | Flight | 0.000 → 206.130 | +206.130 |
+| Accept full Flight | blog_spheres | 34.267/33.922 | 34.330/33.975 | +0.063/+0.052 | Flight | 0.000 → 286.937 | +286.937 |
+| Accept full Flight | workshop | 31.513/30.980 | 35.472/35.034 | +3.959/+4.054 | Flight | 0.000 → 890.242 | +890.242 |
+| Accept full Flight | reading_room | 29.798/32.194 | 30.316/32.359 | +0.518/+0.165 | Flight | 0.000 → 1796.521 | +1796.521 |
+| Accept internal landing | workshop | 35.472/35.034 | 35.468/35.034 | -0.004/+0.000 | lamp | 12.149 → 3.221 | -8.928 |
+| Accept internal landing | reading_room | 30.316/32.359 | 33.593/36.683 | +3.278/+4.323 | lamp | 3.773 → 4.289 | +0.516 |
+| Accept bent lines | enclosure | 46.857/46.732 | 46.855/46.727 | -0.002/-0.005 | lamp | 0.606 → 1.757 | +1.151 |
+| Accept bent lines | blog_spheres | 34.330/33.975 | 35.756/35.356 | +1.426/+1.381 | lamp | 0.627 → 0.735 | +0.108 |
+| Accept bent lines | workshop | 35.468/35.034 | 35.399/34.981 | -0.068/-0.054 | lamp | 3.221 → 4.185 | +0.964 |
+| Accept bent lines | reading_room | 33.593/36.683 | 33.594/36.685 | +0.000/+0.002 | lamp | 4.289 → 3.192 | -1.097 |
+| Accept resident support V2 | reading_room | 33.594/36.685 | 33.594/36.685 | -0.000/+0.000 | Flight | 1959.748 → 0.000 | -1959.748 |
+| Accept sharp H | blog_spheres | 35.756/35.356 | 44.058/43.061 | +8.302/+7.705 | H | 1.113 → 12.653 | +11.540 |
+| Accept sharp H | workshop | 35.399/34.981 | 35.707/35.289 | +0.308/+0.308 | H | 7.995 → 14.845 | +6.851 |
+| Accept turned landing | blog_spheres | 44.058/43.061 | 44.794/43.768 | +0.736/+0.708 | lamp | 0.739 → 0.908 | +0.168 |
+| Combined sharp H and landing | reading_room | 33.594/36.685 | 33.604/36.713 | +0.010/+0.027 | H + lamp | 19.612 → 332.709 | +313.097 |
+| Reject 4× rays and photons | blog_spheres | 44.794/43.768 | 44.793/43.751 | -0.001/-0.017 | H + lamp + solve | 39.611 → 108.540 | +68.929 |
+| Accept narrow conductor | blog_spheres | 44.794/43.768 | 48.954/49.320 | +4.160/+5.551 | H + lamp | 13.554 → 16.437 | +2.883 |
+| Reject all metals | workshop | 35.707/35.289 | 34.196/33.614 | -1.511/-1.674 | H + lamp | 16.703 → 29.912 | +13.209 |
+| Accept narrow restriction | workshop | 34.196/33.614 | 35.949/35.582 | +1.753/+1.968 | H + lamp | 29.912 → 38.072 | +8.160 |
+| Accept exact contact | enclosure | 46.855/46.727 | 46.889/46.786 | +0.034/+0.059 | H | 8.980 → 1.831 | -7.150 |
+| Accept exact contact | blog_spheres | 48.954/49.320 | 51.191/51.617 | +2.237/+2.297 | H | 15.454 → 21.357 | +5.902 |
+| Accept exact contact | workshop | 35.949/35.582 | 40.001/41.178 | +4.052/+5.596 | H | 33.955 → 25.938 | -8.017 |
+| Contact and narrow rule | reading_room | 33.604/36.713 | 33.884/37.078 | +0.280/+0.365 | H + lamp | 332.709 → 145.322 | -187.387 |
+| Accept 4× rays and photons | workshop | 40.001/41.178 | 41.700/41.741 | +1.698/+0.562 | H + lamp + solve | 83.098 → 206.723 | +123.625 |
+| Accept 4× rays and photons | reading_room | 33.884/37.078 | 37.264/39.897 | +3.381/+2.819 | H + lamp + solve | 212.546 → 295.892 | +83.346 |
+| Reject 16 batches | workshop | 41.700/41.741 | 41.726/41.786 | +0.026/+0.046 | lamp | 7.792 → 111.449 | +103.657 |
+| Accept 16 × 2M photons | reading_room | 37.264/39.897 | 37.288/39.942 | +0.024/+0.045 | lamp | 4.593 → 53.120 | +48.527 |
+| Accept static reuse V2 | workshop | 41.700/41.741 | 41.726/41.786 | +0.026/+0.046 | lamp | 4.068 → 0.000 | -4.068 |
+| Accept static reuse V2 | reading_room | 37.264/39.897 | 37.288/39.942 | +0.024/+0.045 | lamp | 7.111 → 0.000 | -7.111 |
+| Reject R128 | workshop | 41.700/41.741 | 41.870/42.151 | +0.170/+0.411 | H + lamp + solve | 206.723 → 303.368 | +96.645 |
+| Reject R128 | reading_room | 37.264/39.897 | 38.798/40.915 | +1.533/+1.019 | H + lamp + solve | 295.892 → 522.137 | +226.245 |
+| Reject R512 | workshop | 41.700/41.741 | 42.194/42.396 | +0.494/+0.655 | H + lamp + solve | 206.723 → 830.012 | +623.289 |
+| Reject R512 | reading_room | 37.288/39.942 | 40.860/41.830 | +3.571/+1.888 | H + lamp + solve | 353.195 → 1551.595 | +1198.400 |
+| Reject inclusive threshold | workshop | 41.700/41.741 | 42.157/42.323 | +0.457/+0.583 | H + lamp | 55.242 → 28.726 | -26.517 |
+| Reject shifted sequence | workshop | 41.700/41.741 | 41.670/42.114 | -0.030/+0.374 | H | 47.451 → 23.378 | -24.073 |
+| Reject shifted sequence | reading_room | 37.264/39.897 | 36.696/40.261 | -0.568/+0.365 | H | 155.256 → 154.563 | -0.693 |
+| Reject zero as open | workshop | 41.699/41.740 | 38.275/39.675 | -3.425/-2.064 | Flight | 493.956 → 813.457 | +319.501 |
+| Reject zero as open | reading_room | 37.289/39.941 | 34.531/39.111 | -2.758/-0.830 | Flight | 1538.458 → 1792.948 | +254.490 |
+
+* **Accepted path changes.** The P9-only adapter initially lost the emitting cell's internal glow. Local deposition restored it. Direct private injection substantially reduced Workshop x error, with a small initial increase in p error. Bending the source alone improved Blog Spheres and cost about 0.07 dB on Workshop V1. Passing indirect rays through sharp regions made the larger difference. The metal rule uses the same line treatment only when every interaction in the region qualifies and the uncoated, fully metallic roughness satisfies `roughness × K < 1`. The all-metal probe already satisfied this narrower condition on the gold sphere. The exact-contact rows include intervening cache housekeeping on unchanged sets. The Reading Room rows explicitly combine changes where a stand-alone intermediate pair was unavailable.
+* **Rejected material and support shortcuts.** Sending all rough metals down the line path lost broad response in Workshop. Including equality in the roughness test improved that scene by about half a dB, but would discard the broad operator at a resolved bin width. The implementation keeps the strict boundary. Marking every zero-arrival state open removed legitimate black supports and hurt both difficult scenes. The native solve has no legacy per-face demand certificate for deciding which dark states were unasked.
+* **Sampling.** The original budgets were R/P = 256/1048576, 64/524288, 16/262144 and 8/1048576 in table order. R counts outgoing samples per bin and P counts source paths. Four times both budgets barely changed Blog Spheres before the metal correction. The same increase helped after contact repair in Workshop and Reading Room. The R128 probes used 1,048,576 and 2,097,152 photons respectively. Reading Room used half as many photons as its 4× probe. Its 87.57 million total edges at R128 still left both views below 45 dB. At the maximum R=512, keeping the final photon budgets produced 78,606,772 and 350,271,026 edges in Workshop and Reading Room. Even that probe missed the quality target. Its V2 solve alone took 22.16 and 64.31 ms in the dump runs. We kept smaller edge buffers. A shifted low-discrepancy position/direction sequence traded a loss on V1 for a gain on V2. The final kernel keeps the original random sampler. That Reading Room trial used one 2,097,152-path batch.
+* **Static source cache.** The multi-batch probes combined the new queue reuse and sampling option. V1 measures accumulated sampling and V2 measures the eliminated launch. We kept one 1,048,576-path batch in Workshop. Reading Room retained sixteen 2,097,152-path batches to reduce rare-hit sampling noise at a fixed queue size. The measured image improvement was small. Queue allocations scale with photons per batch. The CPU and GPU provider matrix uses identical budgets. A camera move only reuses sources while the exact resident graph is unchanged.
+
+## Cold and warm frame timing
+
+All Vulkan invocations used `--device 2` on a GeForce RTX 3090. `--provider cpu` changes the constructor of the local operators. Both providers use GPU visibility, transport, sources, solve and Flight. Each context loads and cuts the scene once. Each of three repetitions constructs a fresh world, asset store, provider and engine. Timed frames exclude initial scene cutting, upload and engine construction, start before visibility, and end after the reader returns. They include cold measurement and projection. There is no RGB or diagnostic field readback in the timed sequence. The initial P9 adapter downloads and repacks sparse coefficients and the reciprocal handoff brings arrivals through the host. Neither cost is hidden in setup.
+
+Each column below is an independent median in ms. Miss preparation and projection are components of V1. The first matrix ran sequentially without other experiments from this worktree running in parallel. GPU load gives `nvidia-smi` utilization and memory just before and after each process. A sample can include work just submitted by the preceding process. These endpoints cannot reconstruct instantaneous contention or GPU frequency.
+
+| Scene | Provider | Cold V1 | Miss preparation | Projection | Warm V2 | Warm V3 | Warm V4 | GPU load before → after |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| enclosure | cpu | 1303.78 | 1006.25 | 133.78 | 4.75 | 4.70 | 4.66 | 0% / 9 MiB → 100% / 9 MiB |
+| enclosure | gpu | 547.64 | 305.22 | 133.87 | 4.97 | 4.91 | 4.78 | 0% / 9 MiB → 1% / 9 MiB |
+| blog_spheres | cpu | 1782.74 | 1306.73 | 251.37 | 6.48 | 9.62 | 8.94 | 100% / 9 MiB → 23% / 9 MiB |
+| blog_spheres | gpu | 850.94 | 523.21 | 205.13 | 6.55 | 6.84 | 6.75 | 1% / 9 MiB → 10% / 9 MiB |
+| workshop | cpu | 12301.04 | 11153.37 | 605.17 | 11.17 | 11.07 | 11.26 | 23% / 9 MiB → 6% / 9 MiB |
+| workshop | gpu | 3294.33 | 2630.76 | 469.66 | 11.39 | 11.48 | 11.52 | 10% / 9 MiB → 50% / 9 MiB |
+| reading_room | cpu | 22496.61 | 20156.71 | 1800.55 | 17.42 | 17.64 | 17.50 | 6% / 9 MiB → 0% / 9 MiB |
+| reading_room | gpu | 8825.22 | 7070.41 | 1449.40 | 8.87 | 8.84 | 8.81 | 50% / 9 MiB → 0% / 9 MiB |
+
+| Scene | CPU → P9 V1 change (ms) | Cold speedup | P9 V1 range (ms) | P9 V2 solve (ms) | P9 V2 Flight read (ms) |
+|---|---:|---:|---:|---:|---:|
+| enclosure | -756.15 | 2.38× | 490.37–712.23 | 1.30 | 0.81 |
+| blog_spheres | -931.80 | 2.10× | 758.67–1048.41 | 0.90 | 2.68 |
+| workshop | -9006.71 | 3.73× | 3197.24–4496.78 | 3.06 | 5.27 |
+| reading_room | -13671.39 | 2.55× | 8799.88–10835.52 | 3.26 | 2.64 |
+
+All GPU-provider warm medians were below 12 ms. Individual frames exceeded 30 ms. The first GPU repetition reached 33.07 ms on Workshop V3 and 47.36/47.86/47.52 ms on Reading Room V2/V3/V4. The first Reading Room CPU repetition reached 42.07/42.69/42.72 ms on those views. The median is a steady-state summary, with no worst-case guarantee.
+
+The earlier matrix overlapped some CPU tests, ablations and the eviction check. Both passes used 16 OpenMP threads with passive waits. The variation in the two controls is a reason to use the matching CPU provider run for a speedup calculation. The earlier 39.64 s Workshop figure came from the Wave 1 measurement conditions.
+
+| Scene | Provider | Cold V1 | Miss preparation | Projection | Warm V2 | Warm V3 | Warm V4 | GPU load before → after |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| enclosure | cpu | 1446.49 | 1029.59 | 167.43 | 4.99 | 4.89 | 4.97 | 0% / 7 MiB → 6% / 7 MiB |
+| enclosure | gpu | 542.21 | 297.62 | 140.89 | 4.75 | 4.40 | 4.29 | 0% / 501 MiB → 22% / 2815 MiB |
+| blog_spheres | cpu | 2258.88 | 1714.69 | 258.95 | 9.09 | 6.72 | 6.78 | 6% / 7 MiB → 4% / 7 MiB |
+| blog_spheres | gpu | 1099.66 | 732.87 | 229.48 | 9.50 | 9.67 | 9.31 | 22% / 2841 MiB → 6% / 8 MiB |
+| workshop | cpu | 13552.56 | 12327.06 | 742.19 | 11.24 | 11.15 | 11.05 | 4% / 7 MiB → 0% / 61 MiB |
+| workshop | gpu | 4013.76 | 3205.30 | 554.57 | 11.21 | 11.14 | 11.00 | 6% / 8 MiB → 4% / 8 MiB |
+| reading_room | cpu | 35351.89 | 32980.21 | 2097.14 | 26.63 | 26.97 | 33.59 | 0% / 61 MiB → 0% / 501 MiB |
+| reading_room | gpu | 9410.80 | 7471.33 | 1421.92 | 10.14 | 11.14 | 10.96 | 4% / 8 MiB → 62% / 8 MiB |
+
+### Warm-round decision
+
+Retain two rounds. The GPU-provider V2 PSNR values below come from separate dumps. The two-round time is the three-run median and four and eight rounds each have one additional undumped timing probe. A cached projection can be reused across all three settings. In this camera sequence V2 is fully covered by V1 in every scene. The Reading Room frontier originally fell to 164 cells. Keeping 172 preserves indirect links and removes the projection rebuild. These probes do not demonstrate two-round convergence on fresh misses. New misses request the cold budget. The independent re-entry check below exercises that path.
+
+| Scene | V2 dB at 2 / 4 / 8 | V2 solve ms at 2 / 4 / 8 | V2 frame ms at 2 / 4 / 8 | Δ dB at 4 / 8 vs 2 | Δ frame ms at 4 / 8 vs 2 |
+|---|---:|---:|---:|---:|---:|
+| enclosure | 46.78799/46.77875/46.78585 | 1.298/2.581/5.090 | 4.97/6.33/8.85 | -0.00924/-0.00214 | +1.36/+3.88 |
+| blog_spheres | 51.61659/51.61661/51.61662 | 0.895/3.177/3.445 | 6.55/13.29/9.31 | +0.00002/+0.00002 | +6.74/+2.76 |
+| workshop | 41.73979/41.73970/41.74022 | 3.058/5.900/17.128 | 11.39/13.65/28.33 | -0.00009/+0.00043 | +2.26/+16.95 |
+| reading_room | 39.94104/39.94104/39.94213 | 3.256/6.219/12.397 | 8.87/11.84/17.96 | +0.00000/+0.00109 | +2.97/+9.10 |
+
+## Implementation for integration review
+
+* **Provider selection.** The driver defaults to the measured CPU provider. `--provider gpu` requests `native_batch` before scene unification. `OperatorFullGpu::attach` rejects media, K above four, nonzero order and unsupported formula settings. The driver also checks cell kinds. The log records `provider` and `fallback`. Unsupported shapes that exceed the native packing or slot limits still fail explicitly. A validated `--provider gpu --n 3 --K 5` probe on Enclosure at 320 × 180 selected `provider=cpu fallback=1`.
+* **Miss handling.** `CellOperatorProvider::prepare(std::span<const int>)` receives sorted misses. The P9 adapter cuts contact entries with the existing world geometry helpers, numbers in/out and private states for the subset and calls `OperatorFullGpu::build` with exported passage. The full-scene TLAS and original triangle indices remain in use. `assets` exposes response CSR. `FullBatch::rows` remaps the P9 targets into local rows and extracts KEPT passage. The same encoder rounds nonnegative transfer coefficients down to FP16 and accumulates in FP32. `supply` hands one device buffer to the cache. The CPU control calls `World::make_assets`. Batched GPU construction does not invoke a recursive host lamp walk. P9 measurement, host packing, per-cell uploads and per-view readout remain separate costs.
+* **Histories and conservation.** Lines run on the GPU. The source pass tests alpha coverage, samples mirror and Fresnel branches with flux-mode refraction and path-length absorption, and traces qualifying metal events with the existing BSDF. A direct analytic or turned hit and a first local hit with no supplied scattered emission can feed a private RHS b. The support search uses chart orientation, plane distance and centroid distance. It approximates placement on curved or textured surfaces. Rough specular energy is assigned to a peak square. Other straight deposits feed a on the face queues. Once a broad cell has received the line only scalar passage continues. A physical miss through a line-only region keeps its power. The default crossing and turn bounds are both 12. A bound can discard nonzero energy. The source truncation counter includes the bounded turns, while H drops exhausted paths without incrementing that counter.
+* **Transport.** Each contact polygon carries its exact facing cell and face. Exposed samples still query the region TLAS. The indirect pass follows sharp-only regions to the next broad cell and stores a slot and bin in the first edge word and bounded RGB10 throughput in the second. Each outgoing sample has at most one recipient with channel weight ≤ 1/R. Clamping a high-variance sample to one and quantizing it down can bias the result low. This forward approximation does not reproduce all the backward look, turned-line and demand masks of legacy Gaze. The native variables solve `d = H(y + z + scattered_emission)`, `x = d + a`, `p' = Sx + Mp + b`, `y' = Ox + Ep`, `z' = Kd`. The local lamp glow in the GPU provider is carried inside p. The measured provider can carry that term separately in its supplied emission.
+* **Projection.** `CellOperatorProvider::project` receives active `NativeField` buffers. The GPU adapter copies d and p by global index to P9 work storage, calls `OperatorFullGpu::flight`, and sends pre-material arrivals through `upload_flight_field` with the existing carrier. The measured adapter uses the bound arrival callback and adds the cell's own solved emission. Both preserve absorbing-patch incidence, surface chart grouping, the slope vectors available at order zero and the reader's uncovered-triangle logic. Order zero has no independent higher-order fit. The directional GPU handoff supplies a zero landed-leaving vector for the missing relation. A fully matched legacy open-state mask is still unavailable. The original resident atlas remains available as a fallback for providers without a projected field.
+* **Lifetime and refresh.** `evict(int)` releases the slot's relation to its batch. A surviving member keeps the full P9 batch and its patch shapes alive, including members since rebound. Memory use can thus exceed the sum of active slots. The slot arrays hold 6n + 4m vec4 values for n face bins and m private states, including a snapshot of the last projected d and p. With static inputs a subset can reuse the prior solved support. After an unchanged graph's warm rounds the device compares squared change with `solve_stop² × squared norm` of the current input, with `solve_stop = 0.000345266977`. Drift or a graph change refreshes the projection. This is a global update test. It can hide changes in dim states. Recreate the engine if the scene, material or light changes.
+
+## Visual and validation receipt
+
+Compared the four V1 reference/native PNG pairs and amplified absolute differences, then inspected paired full-resolution crops. All coordinates below are pixel origins from the upper left. Crops were 320 × 270 unless otherwise indicated.
+
+| Scene | Inspection | Observed result |
+|---|---|---|
+| enclosure | Ball at (770,420) and floor | Silhouette and contact shadow agree closely. Broad shading on the ball differs slightly. |
+| blog_spheres | Glass at (887,504), adjacent mirror and gold in the full view | The earlier dark surrounding floor is largely corrected. The highlight and refracted horizon line up. A faint residual remains around reflections. |
+| workshop | Legs at (720,605), worktop at (835,480) | The broad dark area under the bench is gone. Thin legs remain continuous. Reflected light on tools, stools, shelf jars and right-hand crates still differs. |
+| reading_room | Window at (635,276), shelf at (1320,386), doorway at (720,235) sized 500 × 340 and V2 overview | Lamp glow returns. Grain appears on both doorway walls. The native rendering has uneven bands above the opening and mismatched lighting on book spines. |
+
+GCC 11 Release and the full build completed with zero warnings under the project flags `-Wall -Wextra -Wpedantic -Wno-missing-field-initializers`. All nine native shaders also passed a separate optimized Vulkan 1.3 compile and `spirv-val` run. The backend include check followed 8,535 includes across 368 files with zero violations. CTest passed 61/61 in 287.31 s on the repeat run. These are the existing repository tests. The standalone scene matrix exercises this module.
+
+For each provider and each scene the loader recorded `Inserted device layer "VK_LAYER_KHRONOS_validation"`, `Current Enables: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT` and the RTX 3090 driver. All eight processes exited cleanly. The logs contain zero validation errors, synchronization hazards, VUID failures or leaked-object reports. The loader also reports the implicit Mesa device-selection layer's older API level. The first attempted eviction probe used a stale manifest directory and failed at instance creation. Setting the SDK's actual layer path enabled the verified rerun. Across 16 frames per provider, the RGB and x/y/z/p dumps contained 145,212,900 scalar values per provider, with zero NaN, infinity or negative values. Every logged column maximum was ≤ 1.0001. The worst packed column was 1.0000007. Row sums are a separate quantity. The measured provider reports rows above one in Workshop and Reading Room. The GPU adapter does not collect that legacy row statistic and its zero fields have no diagnostic meaning.
+
+A separate GPU validation run with capacity 172, R=8, 524288 photons and the three eviction cameras in the archive below produced the following trace. No errors, synchronization hazards or object leaks appeared.
+
+| View | Active | Hits | Misses | Edges | Rounds |
+|---|---:|---:|---:|---:|---:|
+| Initial | 172 | 0 | 172 | 5472958 | 64 |
+| Other room | 104 | 99 | 5 | 2964615 | 64 |
+| Empty sky | 0 | 0 | 0 | 0 | 2 |
+| Return | 172 | 167 | 5 | 5472958 | 64 |
+
+## Reproduction
+
+Use the Wave 1 build, validation settings, camera list, reference-generation and FP64 comparison blocks below with the stated SDK and toolchain. Preserve all reference and diagnostic outputs outside version control. Set the Vulkan driver to the installed NVIDIA ICD. From the repository root, with the archive's `B` and `D` variables and camera list set, the following Bash loop reproduces the Wave 2 budgets and controls. The four- and eight-round timings were single runs with the same arguments and no dump. Use separate timing processes. The validation scan checks shutdown too.
+
+```bash
+set -eu
+export VK_LAYER_PATH="$VULKAN_SDK/share/vulkan/explicit_layer.d"
+export OMP_NUM_THREADS=16 OMP_WAIT_POLICY=PASSIVE OPENBLAS_NUM_THREADS=1
+for provider in cpu gpu
+do
+  while read -r scene rays photons a b c
+  do
+    batches=1
+    case "$scene" in
+      workshop) rays=64; photons=1048576 ;;
+      reading_room) rays=32; photons=2097152; batches=16 ;;
+    esac
+    args=(--device 2 --provider "$provider" --transport "$rays" --photons "$photons"
+          --source-batches "$batches" --then-cam "$a" --then-cam "$b" --then-cam "$c")
+    key="$D/wave2-$provider-$scene"
+    mkdir -p "$key"
+    nvidia-smi -i 2 --query-gpu=utilization.gpu,memory.used --format=csv
+    "$B/vk_gaze_native" "${args[@]}" --repeat 3 "$scene" 1920 1080 >"$key/time.log" 2>&1
+    nvidia-smi -i 2 --query-gpu=utilization.gpu,memory.used --format=csv
+    VK_LOADER_DEBUG=layer VK_LAYER_SETTINGS_PATH="$PWD/$D/sync" \
+      VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
+      "$B/vk_gaze_native" "${args[@]}" --validation --dump "$key" "$scene" 1920 1080 >"$key/check.log" 2>&1
+    grep 'Inserted device layer "VK_LAYER_KHRONOS_validation"' "$key/check.log"
+    grep 'Current Enables: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT' "$key/check.log"
+    if grep -Ei 'Validation Error|Validation Warning|SYNC-HAZARD|VUID-|leak|has not been destroyed' "$key/check.log"
+    then exit 1
+    fi
+  done < "$D/views"
+done
+```
+
+The next quality comparison should split exterior sky and interior scattered flux by receiving face and compare demand-weighted open states before projection. The next cold optimization should time the P9 build, downloads, local row conversion and support upload separately. The current measurements cannot assign the entire cold gap to GPU operator construction.
+
+---
+
+# Wave 1 archive at 1920 × 1080
+
+The following sections preserve the original implementation, controls and reproduction procedure at the Wave 1 checkpoint. Use the Wave 2 commands above for the current driver and sample budgets.
 
 This is the standalone Option 2 implementation on `vk-p10-w2`. Its integration point is `bolt_vulkan_gaze_native`. Existing Gaze, operator, hybrid, backend and Flight sources are unchanged. All Vulkan runs used device 2.
 
