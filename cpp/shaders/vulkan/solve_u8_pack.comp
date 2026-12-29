@@ -1,0 +1,144 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x=128) in;
+layout(std430,binding=0) readonly buffer Offsets { uint ptr[]; };
+layout(std430,binding=1) readonly buffer Targets { uint target[]; };
+layout(std430,binding=4) readonly buffer Permutation { uvec2 sorted[]; };
+layout(std430,binding=6) readonly buffer Metadata { uvec4 meta[]; };
+layout(std430,binding=7) buffer Stats {
+    uint fault, words, escapes, peak, combined, shortTerms, mediumTerms, longTerms;
+    uint shortRows, mediumRows, longRows;
+    uint coveredRows;
+    uvec2 bins[160];
+} stat;
+layout(std430,binding=8) readonly buffer Weights { vec4 weights[]; };
+layout(std430,binding=9) writeonly buffer Stream { uint data[]; };
+layout(std430,binding=10) writeonly buffer Records { uvec4 records[]; };
+layout(std430,binding=11) buffer Ledger { uvec2 sums[]; };
+layout(std430,binding=12) readonly buffer GColumns { uint sources[]; };
+layout(std430,binding=13) readonly buffer GWeights { vec4 relation[]; };
+layout(push_constant) uniform Push { uint rows, terms, cells, unknowns, step, gTerms; } pc;
+
+void prefix() {
+    uvec2 offset=uvec2(0);
+    for (uint j=1; j<160; ++j) {
+        uvec2 size=stat.bins[j];
+        stat.bins[j]=offset;
+        offset+=size;
+        if (j==16) stat.shortRows=offset.x;
+        if (j==128) stat.mediumRows=offset.x-stat.shortRows;
+    }
+    stat.longRows=offset.x-stat.shortRows-stat.mediumRows;
+}
+
+// Nonnegative Q16.48. Carry propagation uses the old low word returned
+// by atomicAdd. No dependence on floating-point atomic execution order.
+void addColumn(uint column, vec3 v) {
+    if (column>=pc.unknowns || any(isnan(v)) || any(lessThan(v,vec3(0))) ||
+        any(greaterThan(v,vec3(1.0001)))) {
+        atomicOr(stat.fault,8);
+        return;
+    }
+    for (uint c=0; c<3; ++c) {
+        float a=v[c]*65536.0;
+        uint lo=uint(fract(a)*4294967296.0);
+        uint j=column*3+c;
+        uint old=atomicAdd(sums[j].x,lo);
+        uint hi=uint(a)+uint(old>~lo);
+        if (atomicAdd(sums[j].y,hi)>65543) atomicOr(stat.fault,16);
+    }
+}
+
+// Divide the binary32 significand by 255 with exact nearest rounding.
+// An odd denominator cannot tie. A reciprocal multiply can miss by one ulp.
+uint scaleDown(uint bits) {
+    uint e=bits>>23, m=(bits&0x7fffff) | (e==0 ? 0 : 0x800000);
+    uint shift=min(max(e,1u)-1,m>=0xff0000 ? 7u : 8u);
+    uint q=((m<<shift)+127)/255;
+    uint code=((max(e,1u)-1-shift)<<23)+q;
+    // Work in units of 2^-149 for subnormal scales. Vulkan arithmetic
+    // can flush a subnormal operand even when the product is normal.
+    if (code<0x800000) return code-uint(float(code)*255.0>float(m<<shift));
+    precise float decoded=uintBitsToFloat(code)*255.0;
+    return code-uint(decoded>uintBitsToFloat(bits));
+}
+
+uint quantize(uint bits, uint code) {
+    if (code==0) return 0;
+    float value=uintBitsToFloat(bits), scale=uintBitsToFloat(code);
+    if (code<0x800000) {
+        uint e=bits>>23, m=(bits&0x7fffff) | (e==0 ? 0 : 0x800000);
+        value=float(m<<(max(e,1u)-1));
+        scale=float(code);
+    }
+    uint q=uint(min(value/scale,255.0));
+    if (float(q)*scale>value) --q;
+    if (q<255 && float(q+1)*scale<=value) ++q;
+    if (float(q)*scale>value) atomicOr(stat.fault,64);
+    return q;
+}
+
+void encode(uint r) {
+    if (r>=pc.rows || ptr[r]==ptr[r+1]) return;
+    uint lane=gl_SubgroupInvocationID;
+    uvec4 m=meta[r];
+    uvec2 index=stat.bins[m.z]+m.xy;
+    uint p=index.y;
+    if (lane==0) records[index.x]=uvec4(p,p+ptr[r+1]-ptr[r],target[r],m.w);
+    for (uint first=ptr[r]; first<ptr[r+1]; first+=16) {
+        uint n=min(ptr[r+1]-first,16u);
+        uvec2 item=lane<n ? sorted[first+lane] : uvec2(0);
+        vec3 w=lane<n ? weights[item.y].xyz : vec3(0);
+        if (any(isnan(w)) || any(lessThan(w,vec3(0))) || any(greaterThan(w,vec3(1.0001)))) {
+            atomicOr(stat.fault,32);
+            w=vec3(0);
+        }
+        uvec3 bits=floatBitsToUint(w)&0x7fffffffu;
+        uvec3 hi=subgroupMax(bits);
+        uvec3 scale=uvec3(scaleDown(hi.x),scaleDown(hi.y),scaleDown(hi.z));
+        uvec3 codes=uvec3(quantize(bits.x,scale.x),quantize(bits.y,scale.y),quantize(bits.z,scale.z));
+        vec3 decoded=vec3(codes)*uintBitsToFloat(scale);
+        if (lane<n) addColumn(item.x,decoded);
+        uint rgb=p+4+(n+1)/2;
+        uint extra=rgb+(3*n+3)/4;
+        if (lane==0) data[p]=item.x;
+        if (lane>=1 && lane<=3) data[p+lane]=scale[lane-1];
+        uint previous=subgroupShuffle(item.x,max(lane,1u)-1);
+        uint gap=lane<n ? item.x-previous : 0;
+        uvec4 wide=subgroupBallot(gap>=65535);
+        uint rank=subgroupBallotExclusiveBitCount(wide);
+        if (gap>=65535) data[extra+rank]=gap;
+        uint d=min(gap,65535u);
+        uint next=subgroupShuffleXor(d,1);
+        if (lane<n && lane%2==0) data[p+4+lane/2]=d | (next<<16);
+        uint color=codes.r | (codes.g<<8) | (codes.b<<16);
+        uint i=4*lane/3, shift=8*(lane%3);
+        uint a=subgroupShuffle(color,min(i,15u));
+        uint b=subgroupShuffle(color,min(i+1,15u));
+        if (rgb+lane<extra) data[rgb+lane]=(a>>shift) | (b<<(24-shift));
+        p=extra+subgroupBallotBitCount(wide);
+    }
+}
+
+void main() {
+    uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    uint i=group*128+gl_LocalInvocationIndex;
+    if (pc.step==0) {
+        if (i==0) prefix();
+    } else if (pc.step==1) {
+        encode(group*gl_NumSubgroups+gl_SubgroupID);
+    } else if (pc.step==2) {
+        if (i<pc.gTerms) addColumn(sources[i],relation[i].xyz);
+    } else {
+        uvec2 v=i<3*pc.unknowns ? sums[i] : uvec2(0);
+        uint maximum=subgroupMax(floatBitsToUint(float(v.y)*exp2(-16.0)+float(v.x)*exp2(-48.0)));
+        if (gl_SubgroupInvocationID==0) {
+            if (pc.step==3) atomicMax(stat.peak,maximum);
+            else atomicMax(stat.combined,maximum);
+        }
+    }
+}
