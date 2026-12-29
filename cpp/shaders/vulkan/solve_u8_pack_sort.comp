@@ -1,0 +1,129 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// One workgroup owns a disjoint CSR slice. Keep the source position as
+// tie-breaker so equal columns with different weights survive block splits.
+layout(local_size_x=128) in;
+layout(std430,binding=0) readonly buffer Offsets { uint ptr[]; };
+layout(std430,binding=1) readonly buffer Targets { uint target[]; };
+layout(std430,binding=2) readonly buffer Cells { uvec4 desc[]; };
+layout(std430,binding=3) readonly buffer Columns { uint col[]; };
+layout(std430,binding=4) buffer Permutation { uvec2 sorted[]; };
+layout(std430,binding=5) buffer Scratch { uvec2 temp[]; };
+layout(std430,binding=6) buffer Metadata { uvec4 meta[]; };
+layout(std430,binding=7) buffer Stats {
+    uint fault, words, escapes, peak, combined, shortTerms, mediumTerms, longTerms;
+    uint shortRows, mediumRows, longRows;
+    uint coveredRows;
+    uvec2 bins[160];
+} stat;
+layout(push_constant) uniform Push { uint rows, terms, cells, unknowns, step, gTerms; } pc;
+
+bool lessKey(uvec2 a, uvec2 b) {
+    return a.x < b.x || (a.x == b.x && a.y < b.y);
+}
+
+uvec2 loadKey(bool flip, uint j) {
+    return flip ? temp[j] : sorted[j];
+}
+
+void storeKey(bool flip, uint j, uvec2 v) {
+    if (flip) temp[j] = v;
+    else sorted[j] = v;
+}
+
+// First sort register tiles. Merge adjacent runs by ranking each key
+// against the opposite run, alternating two linear scratch arrays.
+void order(uint start, uint n) {
+    uint lane = gl_SubgroupInvocationID;
+    uint width = gl_SubgroupSize;
+    bool flip = ((findMSB(n-1) + 1 - findMSB(width)) & 1) != 0 && n > width;
+    for (uint j=gl_SubgroupID*width; j<n; j+=128) {
+        uint i = j+lane;
+        uvec2 v = i<n ? uvec2(col[start+i],start+i) : uvec2(~0u);
+        for (uint k=2; k<=min(width,2*n-1); k*=2) {
+            for (uint d=k/2; d>0; d/=2) {
+                uvec2 other = subgroupShuffleXor(v,d);
+                bool takeMax = ((lane & k)!=0) != ((lane & d)!=0);
+                if (lessKey(v,other) == takeMax) v = other;
+            }
+        }
+        if (i<n) storeKey(flip,start+i,v);
+    }
+    for (uint run=width; run<n; run*=2) {
+        memoryBarrierBuffer();
+        barrier();
+        for (uint i=gl_LocalInvocationIndex; i<n; i+=128) {
+            uvec2 v = loadKey(flip,start+i);
+            uint opposite = (i ^ run) & ~(run-1);
+            uint lo = opposite, hi = min(n,opposite+run);
+            while (lo<hi) {
+                uint m = (lo+hi)/2;
+                if (lessKey(loadKey(flip,start+m),v)) lo=m+1;
+                else hi=m;
+            }
+            uint dest = (i & ~(2*run-1)) + (i & (run-1)) + lo-opposite;
+            storeKey(!flip,start+dest,v);
+        }
+        flip = !flip;
+    }
+    memoryBarrierBuffer();
+    barrier();
+}
+
+shared uint totals[128];
+
+void main() {
+    uint r = gl_WorkGroupID.x + gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    if (pc.step==1) {
+        // Empty ownership slots may carry a zero begin even after nonempty cells.
+        if (r>=pc.cells) return;
+        uvec2 cell=desc[4*r].xy;
+        if (cell.y==0) return;
+        uint previous=r;
+        while (previous>0 && desc[4*(previous-1)].y==0) --previous;
+        uint first=previous==0 ? 0 : desc[4*(previous-1)].x+desc[4*(previous-1)].y;
+        if (cell.x!=first || cell.x>pc.rows || cell.y>pc.rows-cell.x) {
+            atomicOr(stat.fault,4);
+            return;
+        }
+        if (gl_LocalInvocationIndex==0) atomicAdd(stat.coveredRows,cell.y);
+        for (uint i=gl_LocalInvocationIndex;i<cell.y;i+=128) meta[cell.x+i].w=r;
+        return;
+    }
+    if (r>=pc.rows) return;
+    uint start = ptr[r], end = ptr[r+1], n = end-start;
+    if (start>end || end>pc.terms || (r==0 && start!=0) ||
+        (r+1==pc.rows && end!=pc.terms) || target[r]>=pc.unknowns) {
+        atomicOr(stat.fault,1);
+        return;
+    }
+    if (n==0) return;
+    order(start,n);
+    uint wide = 0;
+    for (uint i=gl_LocalInvocationIndex; i<n; i+=128) {
+        uint c = sorted[start+i].x;
+        if (c>=pc.unknowns) atomicOr(stat.fault,2);
+        if (i%16!=0 && c-sorted[start+i-1].x>=65535) ++wide;
+    }
+    wide = subgroupAdd(wide);
+    if (gl_SubgroupInvocationID==0) totals[gl_SubgroupID] = wide;
+    barrier();
+    if (gl_LocalInvocationIndex!=0) return;
+    wide = 0;
+    for (uint j=0; j<gl_NumSubgroups; ++j) wide+=totals[j];
+    uint tail=n%16;
+    uint count=(n/16)*24 + (tail==0 ? 0 : 4+(tail+1)/2+(3*tail+3)/4) + wide;
+    uint bin=n<=128 ? n : 122+findMSB(n-1);
+    // Prefix each length class separately for contiguous traversal in SpMV.
+    uint record=atomicAdd(stat.bins[bin].x,1);
+    uint word=atomicAdd(stat.bins[bin].y,count);
+    meta[r].xyz=uvec3(record,word,bin);
+    atomicAdd(stat.words,count);
+    atomicAdd(stat.escapes,wide);
+    if (n<=16) atomicAdd(stat.shortTerms,n);
+    else if (n<=128) atomicAdd(stat.mediumTerms,n);
+    else atomicAdd(stat.longTerms,n);
+}
