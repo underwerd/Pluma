@@ -157,13 +157,13 @@ namespace {
                 std::printf(
                     "frame run=%d view=%zu visible=%u active_cells=%u/%d hits=%u misses=%u edges=%u direct=%u "
                     "continued=%u "
-                    "truncated=%u k=%u largest_row=%.7g excess=%u raster_vis=%.4f bfs_region=%.4f "
+                    "truncated=%u k=%u column=%.8g largest_row=%.7g excess=%u raster_vis=%.4f bfs_region=%.4f "
                     "cache_miss_measure=%.4f "
                     "transport=%.4f gpu_sources=%.4f warm_solve=%.4f readout=%.4f total_frame_ms=%.4f download=%d\n",
                     run, i + 1, f.visible, f.active, carrier.count(), f.active - f.misses, f.misses, f.edges, f.direct,
-                    f.continued, f.truncated, f.rounds, f.largest_row, f.excess_rows, f.raster_vis, f.bfs_region,
-                    f.cache_miss_measure, f.transport, f.gpu_sources, f.warm_solve, f.readout, f.total_frame_ms,
-                    !out.empty());
+                    f.continued, f.truncated, f.rounds, f.largest_column, f.largest_row, f.excess_rows, f.raster_vis,
+                    f.bfs_region, f.cache_miss_measure, f.transport, f.gpu_sources, f.warm_solve, f.readout,
+                    f.total_frame_ms, !out.empty());
                 std::fflush(stdout);
                 if (!out.empty()) {
                     dump(out + "/" + std::filesystem::path(pos[0]).stem().string() + "_v" + std::to_string(i + 1),

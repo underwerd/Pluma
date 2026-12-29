@@ -263,6 +263,7 @@ namespace bolt::vk {
                     active_slots.push_back(k);
                     entries += a.op.entries;
                     f.excess_rows += a.op.excess_rows;
+                    f.largest_column = std::max(f.largest_column, a.op.largest_column);
                     f.largest_row = std::max(f.largest_row, a.op.largest_row);
                 }
             }

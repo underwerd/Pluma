@@ -109,8 +109,10 @@ void main() {
         for(uint k=0;k<3;++k) atomicAdd(c.field.x[dst][k],ray.fluxSkip[k]);
         if(pc.iteration==0) atomicAdd(frame.openHits,1);
         else atomicAdd(frame.continued,1);
+        // Never re-spend the fraction captured by this cell. K is scalar.
+        ray.fluxSkip.rgb*=uintBitsToFloat(c.data.words[c.base.z-c.shape.x+entry]);
     }
-    if (t<bound*(1-pc.planeTolerance)) {
+    if (t<bound*(1-pc.planeTolerance) && any(greaterThan(ray.fluxSkip.rgb,vec3(0)))) {
         if(pc.iteration+1>=pc.limit) {
             atomicAdd(frame.truncated,1);
             return;

@@ -24,6 +24,13 @@ namespace bolt::vk {
             return (bits - 0x38000000u) >> 13;
         }
 
+        Real decoded(uint32_t h) {
+            if (h < 1024) {
+                return std::ldexp(Real(h), -24);
+            }
+            return std::bit_cast<Real>((h << 13) + 0x38000000u);
+        }
+
         struct Term {
             uint32_t col;
             Colour w;
@@ -90,6 +97,10 @@ namespace bolt::vk {
             add(a.through, n, 0);
             size_t projection = rows.size();
             surface_rows(a, placement, op, rows);
+            // The transfer column of an incident bin includes free passage.
+            // Only this share may be spent again at a later line crossing.
+            std::vector<std::array<StoredWide, 3>> columns(3 * n + op.unknowns);
+            std::vector<Real> onward(n);
             op.rows = data.size();
             data.resize(data.size() + rows.size() + 1);
             op.terms = data.size();
@@ -100,12 +111,24 @@ namespace bolt::vk {
                         data.insert(data.end(), {col, std::bit_cast<uint32_t>(w.x), std::bit_cast<uint32_t>(w.y),
                                                  std::bit_cast<uint32_t>(w.z)});
                     } else {
+                        for (int k = 0; k < 3; ++k) {
+                            columns.at(col)[k] += decoded(half(w[k]));
+                        }
+                        if (r >= n && r < 2 * n) {
+                            onward.at(col) += decoded(half(w.x));
+                        }
                         data.push_back(col | (half(w.x) << 16));
                         data.push_back(half(w.y) | (half(w.z) << 16));
                     }
                 }
             }
             data[op.rows + rows.size()] = data.size() - op.terms;
+            for (auto& col : columns) {
+                op.largest_column = std::max(op.largest_column, Real(*std::max_element(col.begin(), col.end())));
+            }
+            for (Real share : onward) {
+                data.push_back(std::bit_cast<uint32_t>(share));
+            }
         }
 
         // Each entry points to its source piece. Each face grid bucket

@@ -21,7 +21,7 @@ namespace bolt::vk {
         GpuBuffer storage;
         uint32_t entries, unknowns, squares, rows, terms, faces, pieces, planes;
         std::vector<GpuPatchField> patches;
-        Real largest_row;
+        Real largest_column, largest_row;
         uint32_t excess_rows;
     };
 
@@ -38,8 +38,8 @@ namespace bolt::vk {
 
     struct NativeFrame {
         uint32_t visible, active, misses, edges, direct, continued, truncated, rounds, excess_rows;
-        Real largest_row, raster_vis, bfs_region, cache_miss_measure, transport, gpu_sources, warm_solve, readout,
-            total_frame_ms;
+        Real largest_column, largest_row, raster_vis, bfs_region, cache_miss_measure, transport, gpu_sources,
+            warm_solve, readout, total_frame_ms;
         std::vector<Real> rgb;
     };
 
