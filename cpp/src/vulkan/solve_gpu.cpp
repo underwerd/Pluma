@@ -271,7 +271,7 @@ namespace bolt::vk {
 
     struct SolverGpu::Impl {
         const VkContext* ctx_ptr = nullptr;
-        ComputePipeline pipe_t{}, pipe_c{}, pipe_g{}, pipe_r{};
+        ComputePipeline pipe_t{}, pipe_c{}, pipe_u8{}, pipe_g{}, pipe_r{};
         CmdRunner runner;
         TimestampProfiler profiler;
 
@@ -372,6 +372,7 @@ namespace bolt::vk {
 
             ctx.destroy_compute_pipeline(pipe_t);
             ctx.destroy_compute_pipeline(pipe_c);
+            ctx.destroy_compute_pipeline(pipe_u8);
             ctx.destroy_compute_pipeline(pipe_g);
             ctx.destroy_compute_pipeline(pipe_r);
             profiler = TimestampProfiler();
@@ -625,6 +626,14 @@ namespace bolt::vk {
             const uint32_t n_groups = (n + kSpmvLocalSize - 1u) / kSpmvLocalSize;
             const uint32_t wg_count = std::max(1u, std::min((n + 255u) / 256u, 128u));
             const uint32_t sg_size = ctx.features().subgroup_size > 0u ? ctx.features().subgroup_size : 32u;
+            // Compact rows store both columns and weights in one stream. The two
+            // ordinary weight buffers are absent only for this layout.
+            const bool compact = assets.col_idx && !assets.val_rgb && !assets.val_rgb_f16;
+            if (compact && !pipe_u8.pipeline) {
+                pipe_u8 = ctx.create_compute_pipeline(VkContext::shader_path("solve_u8_delta.comp.spv"),
+                                                      ssbo_bindings(9), sizeof(CsrPush));
+            }
+            const auto& cell_pipeline = compact ? pipe_u8 : pipe_c;
             const uint32_t cell_flags = assets.fp16_weights ? 1u : 0u;
             const uint32_t rel_flags = links.fp16_weights ? 1u : 0u;
             const VkDeviceSize slot_bytes = static_cast<VkDeviceSize>(wg_count) * sizeof(ReduceSlot);
@@ -748,7 +757,7 @@ namespace bolt::vk {
                         vkCmdCopyBuffer(cmd, work.b.handle, next_u.handle, 1, &b2n);
                         barrier_all(cmd);
 
-                        dispatch_csr_pass(cmd, pipe_c, sets_c[init_set_idx], round_rb, round_c_flags, sg_size,
+                        dispatch_csr_pass(cmd, cell_pipeline, sets_c[init_set_idx], round_rb, round_c_flags, sg_size,
                                           kCellLocalSize);
                         barrier_compute(cmd);
                         if (links.has_relation && links.g_buckets.non_empty_rows > 0u) {
@@ -787,8 +796,8 @@ namespace bolt::vk {
 
                         barrier_compute(cmd);
                         s = profiler.begin(cmd, "cell_apply", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-                        dispatch_csr_pass(cmd, pipe_c, sets_c[cell_set_base + parity], round_rb, round_c_flags, sg_size,
-                                          kCellLocalSize);
+                        dispatch_csr_pass(cmd, cell_pipeline, sets_c[cell_set_base + parity], round_rb, round_c_flags,
+                                          sg_size, kCellLocalSize);
                         profiler.end(cmd, s, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
                         barrier_compute(cmd);

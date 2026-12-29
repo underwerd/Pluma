@@ -435,6 +435,24 @@ namespace bolt::vk {
         return a.table;
     }
 
+    void OperatorFullGpu::release_build_storage() {
+        auto& a = *impl_;
+        if (!a.scaled || !a.table.val_rgb) {
+            throw std::logic_error("Expected live, scaled FP32 assets");
+        }
+        // ARRIVAL reads nodes, rows and edges and writes the pre-response flux.
+        // Keep the small stats buffer as the descriptor fallback for unused bindings.
+        for (U j = 8; j < COUNT; ++j) {
+            if (j != 9 && j != 19 && j != 20 && j != 22 && j != 36) {
+                a.bytes -= a.buffer[j].size;
+                a.ctx.destroy_buffer(a.buffer[j]);
+            }
+        }
+        auto& t = a.table;
+        t.cell_descs = t.row_target = t.row_ptr = t.col_idx = t.val_rgb = t.bucket_info = {};
+        t.vram_bytes = 0;
+    }
+
     FieldSolution OperatorFullGpu::flight(const GpuSolveResult& solved, const GpuSolveBuffers& buffers,
                                           const EntryRelation& r, const std::vector<Colour>& incident) {
         auto& a = *impl_;
@@ -475,6 +493,39 @@ namespace bolt::vk {
         }
         return out;
     }
+    std::vector<Colour> OperatorFullGpu::lift_flux(const std::vector<Colour>& u, int grid) const {
+        const auto& a = *impl_;
+        if (grid < 1 || grid > 4 || !a.table.total_rows || u.size() != a.table.unknown_count) {
+            throw std::invalid_argument("Invalid flux grid or solution");
+        }
+        std::vector<Colour> out;
+        const auto& h = *a.layout;
+        for (const auto& cell : h.cells) {
+            if (grid % cell.k) {
+                throw std::invalid_argument("Flux grids must be nested");
+            }
+            const int side = grid / cell.k;
+            for (U j = cell.first; j < cell.end;) {
+                const auto& node = h.nodes[j];
+                if (node.patch >= 0 && h.patches[node.patch].uniform) {
+                    out.push_back(u.at(node.target));
+                    ++j;
+                    continue;
+                }
+                // Entry nodes already enumerate OUT in reversed-square order.
+                // Reversal commutes with subdivision on these nested grids.
+                for (int y = 0; y < grid; ++y) {
+                    for (int x = 0; x < grid; ++x) {
+                        auto id = h.nodes.at(j + (y / side) * cell.k + x / side).target;
+                        out.push_back((Real(1) / (side * side)) * u.at(id));
+                    }
+                }
+                j += cell.k * cell.k;
+            }
+        }
+        return out;
+    }
+
     OperatorFullStats OperatorFullGpu::stats() const {
         return impl_->stats;
     }
