@@ -11,6 +11,7 @@
 #include "bolt/vulkan/operator_synth_gpu.hpp"
 #include "bolt/vulkan/raster_gpu.hpp"
 #include "bolt/vulkan/read_gpu.hpp"
+#include "bolt/vulkan/transport_gpu.hpp"
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -30,6 +31,8 @@ namespace bolt::vk::frame {
     struct Options {
         int n = 8, k = 4, width = 1920, height = 1080, order = 0;
         bool audit = false, report = false, profile = false;
+        int check_interval = 1;
+        std::optional<TransportGpuOptions> transport;
         GpuReadOptions read{};
         std::string out;
     };
@@ -255,7 +258,13 @@ namespace bolt::vk::frame {
             v.cpu = upload_cell_assets(ctx, ops, assembled, &r);
         }
         const auto& assets = out.accelerated ? full.assets(r) : v.cpu;
-        v.links = upload_transport_links(ctx, make_transport(assembled, ops.mode), assembled, &r);
+        if (o.transport) {
+            TransportBuilderGpu transport(ctx, v.gpu, assembled, *o.transport);
+            transport.run();
+            v.links = transport.build_solver_links(assembled, &r);
+        } else {
+            v.links = upload_transport_links(ctx, make_transport(assembled, ops.mode), assembled, &r);
+        }
         Real source_ms = ms(begin);
         begin = Clock::now();
         // SolverGpu visits all rows. Run the same unpruned support callback on both worlds.
@@ -270,6 +279,7 @@ namespace bolt::vk::frame {
         }
         SolverGpu solver(ctx);
         GpuSolveOptions solve_options;
+        solve_options.check_interval = o.check_interval;
         solve_options.keep_gpu_buffers = false;
         auto solved = solver.solve(assets, v.links, light.lamp.S, light.lamp.laid_in, solve_options);
         Real solve_ms = ms(begin);
@@ -283,6 +293,7 @@ namespace bolt::vk::frame {
         v.raster.render_camera_visibility(v.gpu, camera, v.vis);
         FlightReaderGpu flight(ctx);
         out.rgb = flight.read(v.gpu, camera, v.vis, v.field, o.read).rgb;
+        const auto read_ms = ms(begin);
         out.wall = ms(start);
         size_t bad = invalid(solved.u) + invalid(solved.xu) + invalid(solved.in_field);
         for (auto& p : products.products) {
@@ -295,7 +306,7 @@ namespace bolt::vk::frame {
         }
         std::printf("scene=%s path=%s matched=%d sources_links_ms=%.3f solve_ms=%.3f read_ms=%.3f wall_ms=%.3f "
                     "rounds=%d patches=%u bad=%zu\n",
-                    name.c_str(), mode.c_str(), reuse, source_ms, solve_ms, ms(begin), out.wall, out.rounds,
+                    name.c_str(), mode.c_str(), reuse, source_ms, solve_ms, read_ms, out.wall, out.rounds,
                     v.field.total_patches, bad);
         require(!bad && out.rounds < solve_options.max_rounds && out.rgb.size() == size_t(o.width) * o.height * 3,
                 "Field, image or convergence");
