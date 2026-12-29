@@ -200,3 +200,4 @@ target_link_libraries(vk_operator_full_check PRIVATE bolt_vulkan_operator_full b
                       bolt_frontend_empty_fp32 bolt_frontend_handmade_fp32 bolt_io_fp32)
 include("${BOLT_ROOT}/src/vulkan/p10_w3_adaptive_k.cmake")
 include("${BOLT_ROOT}/src/vulkan/p10_w2_gaze_native.cmake")
+include("${BOLT_ROOT}/src/vulkan/p12_w1_cold_e2e.cmake")
