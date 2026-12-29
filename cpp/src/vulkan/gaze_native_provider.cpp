@@ -6,6 +6,7 @@
 
 #include "bolt/backend/gaze/row.hpp"
 #include "bolt/core/squares.hpp"
+#include "bolt/core/numerics.hpp"
 
 namespace bolt::vk {
     namespace {
@@ -90,9 +91,23 @@ namespace bolt::vk {
                     rows.at(dst + block.rows[i]).push_back({src + block.cols[i], block.vals[i]});
                 }
             };
-            for (const auto& b : a.broad.blocks) {
-                add(std::get<SparseBlock>(b.payload), b.to.kind == SetKind::OUT ? 0 : 2 * n,
-                    b.from.kind == SetKind::IN ? 0 : 3 * n);
+            // A closed-form ring stores many revisits in one coefficient.
+            // Recover the one-event blocks so every GPU step is passive.
+            auto append = [&](const std::vector<Block>& blocks) {
+                for (const auto& b : blocks) {
+                    if (b.arrival == Arrival::KEPT || b.from.kind == SetKind::PRODUCT ||
+                        b.to.kind == SetKind::PRODUCT) {
+                        continue;
+                    }
+                    add(std::get<SparseBlock>(b.payload), b.to.kind == SetKind::OUT ? 0 : 2 * n,
+                        b.from.kind == SetKind::IN ? 0 : 3 * n);
+                }
+            };
+            if (a.rings.empty()) {
+                append(a.broad.blocks);
+            } else {
+                append(a.bound.field.blocks);
+                append(a.turned);
             }
             add(a.through, n, 0);
             size_t projection = rows.size();
@@ -125,6 +140,9 @@ namespace bolt::vk {
             data[op.rows + rows.size()] = data.size() - op.terms;
             for (auto& col : columns) {
                 op.largest_column = std::max(op.largest_column, Real(*std::max_element(col.begin(), col.end())));
+            }
+            if (op.largest_column > 1 + numerics().check_table_sum) {
+                throw std::runtime_error("non-passive native transfer column");
             }
             for (Real share : onward) {
                 data.push_back(std::bit_cast<uint32_t>(share));
