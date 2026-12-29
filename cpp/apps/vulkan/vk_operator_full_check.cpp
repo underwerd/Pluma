@@ -2,29 +2,31 @@
 #include <omp.h>
 
 namespace {
+    using namespace bolt;
     using namespace bolt::vk::frame;
     void compare(const Result& a, const Result& b) {
         require(a.u.size() == b.u.size() && a.rgb.size() == b.rgb.size(), "Shape mismatch");
-        long double diff = 0, norm = 0, mse = 0, sum = 0, other = 0;
+        CompensatedSum diff, norm, mse, sum, other;
         for (size_t i = 0; i < a.u.size(); i++) {
             for (int k = 0; k < 3; k++) {
-                long double x = a.u[i][k], d = x - b.u[i][k];
+                Real x = a.u[i][k], d = x - b.u[i][k];
                 diff += d * d;
                 norm += x * x;
             }
         }
         for (size_t i = 0; i < a.rgb.size(); i++) {
-            long double d = srgb(a.rgb[i]) - srgb(b.rgb[i]);
+            Real d = srgb(a.rgb[i]) - srgb(b.rgb[i]);
             mse += d * d;
             sum += a.rgb[i];
             other += b.rgb[i];
         }
-        long double rel = norm > 0 ? std::sqrt(diff / norm) : std::sqrt(diff);
-        long double psnr = mse > 0 ? 10 * std::log10(a.rgb.size() / mse) : INFINITY;
-        long double mean = sum > 0 ? std::abs(sum - other) / sum : other;
-        std::printf("rounds=%d/%d u_rel_L2=%.9Lg srgb_psnr=%.6Lg rel_mean_err=%.9Lg operator_speedup=%.3fx\n", a.rounds,
+        require(norm.value() > 0 && sum.value() > 0, "Empty reference field or image");
+        Real rel = std::sqrt(diff.value() / norm.value());
+        Real psnr = mse.value() > 0 ? 10 * std::log10(Real(a.rgb.size()) / mse.value()) : INFINITY;
+        Real mean = std::abs(sum.value() - other.value()) / sum.value();
+        std::printf("rounds=%d/%d u_rel_L2=%.9g srgb_psnr=%.6g rel_mean_err=%.9g operator_speedup=%.3fx\n", a.rounds,
                     b.rounds, rel, psnr, mean, a.build / b.build);
-        require(rel < .01L && psnr >= 45 && mean <= .005L, "Physics or image parity");
+        require(rel < Real(.01) && psnr >= 45 && mean <= Real(.005), "Physics or image parity");
     }
 }  // namespace
 
@@ -72,7 +74,8 @@ int main(int argc, char** argv) try {
             o.report = true;
         } else if (a == "--help") {
             std::puts(
-                "vk_operator_full_check [--mode compare|full|cpu|synth] [--device N] [--validation] [--audit] "
+                "vk_operator_full_check [--mode compare|independent|full|cpu|synth] [--device N] [--validation] "
+                "[--audit] "
                 "[--profile] [--out DIR] [--n N] [--K K] [--order N] [--report] [--width W --height H] [scene ...]");
             return 0;
         } else {
@@ -81,7 +84,7 @@ int main(int argc, char** argv) try {
         }
     }
     require(o.n > 0 && o.k > 0 && o.width > 0 && o.height > 0 &&
-                (mode == "compare" || mode == "cpu" || mode == "full" || mode == "synth"),
+                (mode == "compare" || mode == "independent" || mode == "cpu" || mode == "full" || mode == "synth"),
             "Invalid options");
     VkContext ctx(cfg);
     std::printf("device=%d %s threads=%d n=%d K=%d size=%dx%d validation=%d\n", cfg.device_index,
@@ -92,10 +95,10 @@ int main(int argc, char** argv) try {
     }
     for (auto& name : scenes) {
         Sources light;
-        if (mode == "compare") {
+        if (mode == "compare" || mode == "independent") {
             AssembledScene cache;
             auto ref = run(ctx, name, o, "cpu", light, false, nullptr, &cache);
-            auto gpu = run(ctx, name, o, "full", light, true, &cache);
+            auto gpu = run(ctx, name, o, "full", light, mode == "compare", &cache);
             compare(ref, gpu);
         } else {
             run(ctx, name, o, mode, light);

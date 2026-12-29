@@ -5,6 +5,7 @@
 #include "bolt/backend/lamp/lamp_pencil.hpp"
 #include "bolt/backend/lamp/lamp_side.hpp"
 #include "bolt/core/numerics.hpp"
+#include "bolt/core/sum.hpp"
 #include "bolt/scene/named_scenes.hpp"
 #include "bolt/scene/scenes.hpp"
 #include "bolt/vulkan/operator_full_gpu.hpp"
@@ -177,18 +178,23 @@ namespace bolt::vk::frame {
             ctx.download_buffer(a.val_rgb, w.data(), w.size() * sizeof(w[0]));
             ctx.download_buffer(a.col_idx, col.data(), col.size() * sizeof(col[0]));
         }
-        std::vector<std::array<long double, 3>> sum(a.unknown_count);
+        std::vector<std::array<CompensatedSum, 3>> sum(a.unknown_count);
         size_t bad = 0;
-        long double peak = 0;
+        Real peak = 0;
         for (size_t j = 0; j < w.size(); j++) {
             for (int k = 0; k < 3; k++) {
                 auto value = w[j][k];
                 bad += !std::isfinite(value) || value < 0;
-                peak = std::max(peak, sum.at(col[j])[k] += value);
+                sum.at(col[j])[k] += value;
             }
         }
-        std::printf("solver_terms=%u max_column=%.9Lg bad_weights=%zu\n", a.total_nnz, peak, bad);
-        require(!bad && peak <= 1.0001L, "Packed operator passivity");
+        for (const auto& c : sum) {
+            for (const auto& channel : c) {
+                peak = std::max(peak, channel.value());
+            }
+        }
+        std::printf("solver_terms=%u max_column=%.9g bad_weights=%zu\n", a.total_nnz, peak, bad);
+        require(!bad && peak <= Real(1.0001), "Packed operator passivity");
     }
 
     inline Result run(const VkContext& ctx, const std::string& name, const Options& o, const std::string& mode,
@@ -205,6 +211,13 @@ namespace bolt::vk::frame {
         kind.lattice.report = o.report;
         OperatorFullGpu full(ctx, *scene, v.gpu);
         out.accelerated = mode == "full" && full.attach(kind, o.k);
+        if (mode == "full") {
+            bool supported = scene->media.empty() && o.k <= 4 && !o.order && !o.report;
+            for (const auto& r : scene->regions) {
+                supported = supported && r.K <= 4;
+            }
+            require(out.accelerated == supported, "Unexpected operator route");
+        }
         auto cells = unified_scene(scene, o.n, o.k, {}, kind).cells;
         auto assembled = geometry ? *geometry : assemble(cells, 8, 8);
         if (cache) {
@@ -312,8 +325,6 @@ namespace bolt::vk::frame {
                 "Field, image or convergence");
         if (o.audit && out.accelerated) {
             audit(ctx, assets);
-        }
-        if (o.audit && out.accelerated) {
             require(v.field.total_patches > 0, "Flight produced an empty patch table");
         }
         out.u = std::move(solved.u);
