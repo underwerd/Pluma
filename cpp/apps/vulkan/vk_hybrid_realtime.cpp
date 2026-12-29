@@ -9,8 +9,9 @@
 // Usage:
 //   vk_hybrid_realtime [--device N] [--n N] [--K K] [--frames N] [--k-rounds K] [--g 1|2]
 //                      [--width W] [--height H] [--snapshot PATH] [--out DIR] [--validation]
-//                      [--with-restir] [scene]
+//                      [--with-restir] [--async-min-nnz N] [--no-actor] [scene]
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -43,6 +44,8 @@ namespace {
         int width = 1920, height = 1080;
         int frames = 60;
         int k_rounds = 2;
+        // At 40M nonzeros per frame, queue contention still outweighed overlap on RTX 3090.
+        uint64_t async_min_nnz = 50'000'000;
         int g = 1;
         bool validation = false;
         bool with_restir = false;
@@ -77,10 +80,19 @@ namespace {
             else if (a == "--validation") c.validation = true;
             else if (a == "--with-restir") c.with_restir = true;
             else if (a == "--no-actor") c.actor_enabled = false;
-            else if (a == "--help") {
+            else if (a == "--async-min-nnz") {
+                const auto value = next_s();
+                const auto end = value.data() + value.size();
+                const auto result = std::from_chars(value.data(), end, c.async_min_nnz);
+                if (result.ec != std::errc{} || result.ptr != end) {
+                    throw std::invalid_argument("expected an unsigned integer for " + a);
+                }
+            } else if (a == "--help") {
                 std::puts("vk_hybrid_realtime [--device N] [--n N] [--K K] [--frames N] [--k-rounds K] "
                           "[--g 1|2] [--width W] [--height H] [--snapshot PATH] [--out DIR] [--validation] "
-                          "[--with-restir] [--no-actor] [scene]");
+                          "[--with-restir] [--async-min-nnz N] [--no-actor] [scene]\n"
+                          "  --async-min-nnz counts F, G and H nonzeros across all rounds per frame.\n"
+                          "  Zero requests overlap for every solve with a separate compute family.");
                 std::exit(0);
             } else if (!a.starts_with('-')) {
                 c.scene = a;
@@ -165,10 +177,6 @@ int main(int argc, char** argv) try {
     cfg.enable_validation = cli.validation;
     cfg.request_async_compute = true;
     VkContext ctx(cfg);
-    const bool overlap = ctx.async_queue() && ctx.async_queue_family() != ctx.queue_family();
-    std::printf("[vk_hybrid_realtime] async_solve=%d graphics_family=%u compute_family=%u timestamp_ns=%g\n",
-                int(overlap), ctx.queue_family(), overlap ? ctx.async_queue_family() : ctx.queue_family(),
-                ctx.features().timestamp_period_ns);
     std::printf("[vk_hybrid_realtime] GPU=%s (device %d) validation=%d source=%s %dx%d frames=%d k=%d g=%d\n",
                 ctx.features().device_name.c_str(), cli.device, cli.validation ? 1 : 0,
                 cli.snapshot.empty() ? cli.scene.c_str() : "snapshot",
@@ -274,6 +282,16 @@ int main(int argc, char** argv) try {
     const bool use_actor = cli.actor_enabled && (scene_name == "workshop" || scene_name == "enclosure");
 
     // 1. Runtime U8 Operator Packing + Amortized Multi-Frame GI Solver
+    const auto rounds = static_cast<uint32_t>(cli.k_rounds);
+    const uint64_t nnz = uint64_t(base_assets->total_nnz) + base_links->g_nnz + base_links->h_nnz;
+    // Compare per round to avoid overflowing the workload estimate on large inputs.
+    const uint64_t min_per_round = cli.async_min_nnz / rounds + (cli.async_min_nnz % rounds != 0);
+    const bool overlap = nnz >= min_per_round && ctx.async_queue() && ctx.async_queue_family() != ctx.queue_family();
+    std::printf("[vk_hybrid_realtime] async_solve=%d nnz_per_round=%llu async_min_nnz=%llu "
+                "graphics_family=%u compute_family=%u timestamp_ns=%g\n",
+                int(overlap), static_cast<unsigned long long>(nnz), static_cast<unsigned long long>(cli.async_min_nnz),
+                ctx.queue_family(), overlap ? ctx.async_queue_family() : ctx.queue_family(),
+                ctx.features().timestamp_period_ns);
     GpuU8OperatorAssets u8_assets(ctx, *base_assets, *base_links);
     AmortizedSolverGpu amortized(u8_assets, /*group_count=*/1, dyn_sources, /*response_rounds=*/0);
     amortized.step_frame(64, DynamicLightScale{{Colour{1, 1, 1}}, false}, /*restart=*/true);
@@ -358,7 +376,7 @@ int main(int argc, char** argv) try {
         const GpuCamera ray_cam = jitter_flight_camera(cam, j);
 
         double vis_ms = 0.0, restir_ms = 0.0;
-        amortized.step_with_graphics(static_cast<uint32_t>(cli.k_rounds), DynamicLightScale{{gain}, false}, [&] {
+        auto draw_room = [&] {
             // Room visibility reads static geometry. Standalone DI uses the
             // fixed proposal table and material reflectance, independent of GI.
             vis_ms = raster.render_camera_visibility(live_view, clip_cam, ro.vis);
@@ -373,7 +391,14 @@ int main(int argc, char** argv) try {
                 ropt.download_rgb = false;
                 restir_ms = restir->render(clip_cam, ropt).total_ms;
             }
-        });
+        };
+        const DynamicLightScale lights{{gain}, false};
+        if (overlap) {
+            amortized.step_with_graphics(rounds, lights, draw_room);
+        } else {
+            amortized.step_frame(rounds, lights);
+            draw_room();
+        }
 
         fopt.stream = 11ull + static_cast<uint64_t>(f) * 131ull;
         const auto fres = flight_reader.read(live_view, ray_cam, ro.vis, amortized.flight_field(), fopt);
