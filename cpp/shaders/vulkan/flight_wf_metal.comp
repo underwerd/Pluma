@@ -1,7 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_query : require
-#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 // Pass 2 Q1: Narrow Metallic Glossy queue (is_rough, roughness <= 0.30, metallic > 0.25).
@@ -132,6 +131,12 @@ void main() {
     vec3 accum = L_hit;
 
     float g1_co = max(1e-6, bolt_smith_g1(co, rp.l.a2));
+    vec3 d0, w0, d1, w1, d2, w2, d3, w3;
+    compute_vndf_ray(rp, f_gloss, wo0, facing0, co, coat_keep, g1_co, ev, 0u, d0, w0);
+    compute_vndf_ray(rp, f_gloss, wo0, facing0, co, coat_keep, g1_co, ev, 1u, d1, w1);
+    compute_vndf_ray(rp, f_gloss, wo0, facing0, co, coat_keep, g1_co, ev, 2u, d2, w2);
+    compute_vndf_ray(rp, f_gloss, wo0, facing0, co, coat_keep, g1_co, ev, 3u, d3, w3);
+
     uint pass_draw = 0u;
     uint task_id = 1u;
     bool forward_q2 = false;
@@ -140,15 +145,17 @@ void main() {
     int skip_tri = int(vis.y);
     int skip_plane = tm0.ids1.y;
 
-    // Draw in pop order. The stratum key depends only on gs, so only one
-    // direction/weight pair needs to survive traversal and secondary NEE.
-    [[dont_unroll]] for (int gs = 3; gs >= 0 && !forward_q2; --gs) {
-        vec3 dir, weight;
-        compute_vndf_ray(rp, f_gloss, wo0, facing0, co, coat_keep, g1_co, ev, uint(gs), dir, weight);
-        if (bolt_max3(weight) > 1e-4) {
-            trace_vndf_ray(task_id++, weight, dir, orig0, skip_tri, skip_plane, path_hash, t_min,
-                           pass_draw, accum, forward_q2);
-        }
+    if (bolt_max3(w3) > 1e-4) {
+        trace_vndf_ray(task_id++, w3, d3, orig0, skip_tri, skip_plane, path_hash, t_min, pass_draw, accum, forward_q2);
+    }
+    if (!forward_q2 && bolt_max3(w2) > 1e-4) {
+        trace_vndf_ray(task_id++, w2, d2, orig0, skip_tri, skip_plane, path_hash, t_min, pass_draw, accum, forward_q2);
+    }
+    if (!forward_q2 && bolt_max3(w1) > 1e-4) {
+        trace_vndf_ray(task_id++, w1, d1, orig0, skip_tri, skip_plane, path_hash, t_min, pass_draw, accum, forward_q2);
+    }
+    if (!forward_q2 && bolt_max3(w0) > 1e-4) {
+        trace_vndf_ray(task_id++, w0, d0, orig0, skip_tri, skip_plane, path_hash, t_min, pass_draw, accum, forward_q2);
     }
 
     if (forward_q2) {
