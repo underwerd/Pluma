@@ -40,18 +40,21 @@ namespace bolt::vk::native {
             if (!f.unknowns || !cell.callbacks.items.contains("arrival")) {
                 continue;
             }
-            auto read = [&](uint32_t offset, uint32_t length) {
+            std::vector<char> open;
+            auto read = [&](uint32_t offset, uint32_t length, bool with_mask = false) {
                 std::vector<full::Quad> data(length);
                 ctx.download_buffer(f.field, data.data(), 16ull * length, 16ull * offset);
                 std::vector<Colour> x;
                 x.reserve(length);
                 for (auto c : data) {
                     x.push_back({c[0], c[1], c[2]});
+                    if (with_mask)
+                        open.push_back(c[3] != 0);
                 }
                 return x;
             };
             auto x = read(4 * f.entries + 2 * f.unknowns, f.entries);
-            auto p = read(3 * f.entries, f.unknowns);
+            auto p = read(3 * f.entries, f.unknowns, true);
             std::vector<Colour> zero(p.size());
             for (size_t i = 0; i < p.size(); ++i) {
                 p[i] = p[i] + a.emitted_again.at(0).at(i);
@@ -67,6 +70,7 @@ namespace bolt::vk::native {
             v.products = &products;
             cell.callbacks.items.at("arrival").run(v);
             light.cells[f.id] = complement(products);
+            light.cells[f.id].open = std::move(open);
         }
         Carrier carrier(std::move(refs));
         return upload_flight_field(ctx, scene, carrier, {}, {}, &light, gpu);

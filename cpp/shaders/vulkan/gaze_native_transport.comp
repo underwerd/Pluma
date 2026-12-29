@@ -153,6 +153,14 @@ float clearance(vec3 o,vec3 d,float reach,uint skip) {
 }
 bool connected(uint id,GpuPatchField p) {
     if(p.irradiance_pad.w==0) return true;
+    // Measured patches lack a material ID. A wholly perforated cell
+    // cannot certify occlusion on either side of a contact.
+    if(p.irradiance_pad.w==2) {
+        bool perforated=true;
+        for(uint j=first[id];perforated && j<first[id+1];++j)
+            perforated=materials[tris[j].ids0.x].tex1.y!=0;
+        if(perforated) return true;
+    }
     vec3 o=p.centroid_radius.xyz, n=p.normal_area.xyz;
     float epsilon=pc.planeTolerance*info.aabb_min_radius.w;
     vec3 dir=pc.camera.eye_tanx.xyz-o;
@@ -182,11 +190,13 @@ void main() {
             sharp=byLine(materials[tris[j].ids0.x],c.shape.z);
         ranges[id].pad0=uint(sharp);
     }
-    if(pc.phase==0 && c.shape.w!=0) {
+    if(pc.phase==0) {
         for(uint j=gl_GlobalInvocationID.x;j<c.atlas.y;j+=gl_NumWorkGroups.x*128) {
             GpuPatchField p=patches[c.atlas.x+j];
             bool known=connected(id,p);
-            uint base=6*c.shape.x+4*c.shape.y+uint(p.u_axis_pad.w);
+            // Measured projection already downloads p. Its padding
+            // carries the mask without a second readback.
+            uint base=(c.shape.w==0 ? 3*c.shape.x : 6*c.shape.x+4*c.shape.y)+uint(p.u_axis_pad.w);
             for(uint k=0;k<uint(p.v_axis_pad.w);k++) c.field.x[base+k].w=known?0:1;
         }
     }

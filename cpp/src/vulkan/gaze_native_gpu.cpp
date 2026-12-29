@@ -456,13 +456,17 @@ namespace bolt::vk {
             for (auto row : data) {
                 l.values.insert(l.values.end(), row.begin(), row.begin() + 3);
             }
+            l.open.resize(l.unknowns);
+            if (!a.op.rows) {
+                for (size_t i = 0; i < l.unknowns; ++i)
+                    l.open[i] = data[3 * l.entries + i][3] != 0;
+            }
             data.resize(l.entries);
             impl_->ctx.download_buffer(a.field, data.data(), data.size() * 16,
                                        16ull * (4 * l.entries + 2 * l.unknowns));
             for (auto row : data) {
                 l.scattered.insert(l.scattered.end(), row.begin(), row.begin() + 3);
             }
-            l.open.resize(l.unknowns);
             if (a.op.rows && l.unknowns) {
                 data.resize(l.unknowns);
                 impl_->ctx.download_buffer(a.field, data.data(), data.size() * 16,

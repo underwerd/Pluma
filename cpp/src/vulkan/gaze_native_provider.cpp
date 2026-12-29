@@ -62,6 +62,18 @@ namespace bolt::vk {
                 store(patch.normal, placement.to_world_direction(place.normal));
                 store(patch.u_axis, placement.to_world_direction(place.u));
                 store(patch.v_axis, placement.to_world_direction(place.v));
+                // Measured supports have no face index. Recover boundary
+                // membership from the local plane and oriented normal.
+                for (const auto& face : a.bound.geometry.faces) {
+                    Vec3 n = face.normal();
+                    Real tolerance = numerics().plane_group_distance;
+                    if (dot(n, place.normal) > 1 - tolerance &&
+                        std::abs(dot(n, place.at - face.origin)) <=
+                            tolerance * std::max(length(face.eu), length(face.ev))) {
+                        patch.pad2 = 2;
+                        break;
+                    }
+                }
                 patch.pad0 = place.first;
                 patch.pad1 = place.count;
                 patch.area = place.area;
