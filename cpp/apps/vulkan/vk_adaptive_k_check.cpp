@@ -114,6 +114,12 @@ namespace {
             light.lamp.incident = mapping.restrict_flux(ref.light.lamp.incident);
             light.relation = mapping.project(ref.light.relation);
         } else if (trial == 0) {
+            // Private departures already have their conservative quadrature in F.
+            // Do not trace an independent one-sample private exit in G. Its
+            // contribution need not equal the mass removed from the F column.
+            for (auto& cell : cells) {
+                cell.rays.leaving = {};
+            }
             sources(light, cells, assembled, carrier, channels, ops, builder);
         }
         require(light.relation.unknowns == assembled.numbering.unknown_count, "Repeated numbering mismatch");
@@ -184,6 +190,7 @@ namespace {
                 static_cast<Result&>(ref) = out;
             }
             auto m = compare(ref, out);
+            const bool ok = m.pass() && audit.max_with_relation <= Real(1.0001);
             std::printf(
                 "result scene=%s policy=%s fmt=%s k=%d/%d/%d n=%u nnz=%u h=%u g=%u build=%.4f pack=%.4f "
                 "builder=%llu matrix=%llu links=%llu payload=%llu escapes=%u sent=%.9g peak=%.9g peak_h=%.9g "
@@ -194,8 +201,8 @@ namespace {
                 static_cast<unsigned long long>(v.cpu.vram_bytes), static_cast<unsigned long long>(v.links.vram_bytes),
                 static_cast<unsigned long long>(audit.payload_bytes), audit.escapes, s.max_column, audit.max_column,
                 peak_h, audit.max_with_relation, solved.rounds, solved.last_change, solved.total_gpu_ms,
-                solved.cell_apply_gpu_ms, solved.wall_ms, bad, m.l2, m.psnr, m.mean, m.pass());
-            passed &= m.pass();
+                solved.cell_apply_gpu_ms, solved.wall_ms, bad, m.l2, m.psnr, m.mean, ok);
+            passed &= ok;
             destroy_flight_field(ctx, v.field);
             destroy_cell_assets(ctx, v.cpu);
         }
