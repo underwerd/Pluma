@@ -1,5 +1,4 @@
 #include "adaptive_k_probe.hpp"
-#include "bolt/vulkan/adaptive_k_sources.hpp"
 #include "bolt/vulkan/adaptive_k_transport.hpp"
 #include "operator_full_frame.hpp"
 #include "bolt/vulkan/adaptive_k_counts.hpp"
@@ -8,6 +7,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <omp.h>
+#include <optional>
 
 namespace {
     using namespace bolt;
@@ -107,12 +107,15 @@ namespace {
         std::printf("built scene=%s policy=%s nnz=%u build=%.4f bytes=%llu sent=%.9g\n", name, policy.c_str(), s.terms,
                     build, static_cast<unsigned long long>(full.bytes()), s.max_column);
         auto& light = policy == "uniform" ? ref.light : cache.light;
+        std::optional<AdaptiveKProjection> mapping;
+        if (policy == "projected" || policy == "matched") {
+            mapping.emplace(ref.numbering, assembled.numbering, counts);
+        }
         if (trial == 0 && policy == "matched") {
-            AdaptiveKSources mapping(ref.numbering, assembled.numbering, counts);
-            light.lamp.S = mapping.restrict_flux(ref.light.lamp.S);
-            light.lamp.laid_in = mapping.restrict_flux(ref.light.lamp.laid_in);
-            light.lamp.incident = mapping.restrict_flux(ref.light.lamp.incident);
-            light.relation = mapping.project(ref.light.relation);
+            light.lamp.S = mapping->restrict_flux(ref.light.lamp.S);
+            light.lamp.laid_in = mapping->restrict_flux(ref.light.lamp.laid_in);
+            light.lamp.incident = mapping->restrict_flux(ref.light.lamp.incident);
+            light.relation = mapping->project(ref.light.relation);
         } else if (trial == 0) {
             // Private departures already have their conservative quadrature in F.
             // Do not trace an independent one-sample private exit in G. Its
@@ -127,8 +130,9 @@ namespace {
         Real peak_h;
         {
             Transport transport;
-            if (policy == "projected" || policy == "matched") {
-                transport.H = adaptive_k_transport(ref.h, ref.numbering, assembled.numbering, counts);
+            if (mapping) {
+                transport.H = mapping->project(ref.h);
+                mapping.reset();
             } else {
                 transport = make_transport(assembled, ops.mode);
             }
