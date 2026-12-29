@@ -3,7 +3,11 @@
 #include "common.glsl"
 const uint CAP = 256u;
 const uint HASH = 2u * CAP;
-layout(std430,binding=0) buffer Frame {
+layout(std430,binding=0)
+#ifdef VERTEX
+readonly
+#endif
+buffer Frame {
     uint count, visible, misses, faults;
     uint ids[CAP];
     uvec2 requests[CAP]; // cell, cache slot
@@ -21,9 +25,11 @@ layout(std430,binding=1) readonly buffer Metadata { GpuTriangleMeta tris[]; };
 layout(std430,binding=2) readonly buffer Offsets { uint first[]; };
 layout(push_constant) uniform Options {
     GpuCamera camera;
+#ifndef VERTEX
     uint phase, epoch, capacity, rays;
     uint samples, iteration, limit;
     float planeTolerance;
+#endif
 } pc;
 
 #ifndef VERTEX
