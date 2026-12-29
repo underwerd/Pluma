@@ -65,7 +65,7 @@ struct Edge { uint dest; float weight; };
 struct Event {
     vec3 point; uint fragment;
     vec3 viewer; uint node;
-    float weight; uint fromEntry;
+    float weight; uint fromEntry; float distance;
 };
 struct Bin { uint row; float r,g,b; };
 struct Response { float x,z,r,g,b; };

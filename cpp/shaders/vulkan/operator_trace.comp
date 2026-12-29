@@ -37,11 +37,11 @@ int locate(Face f,vec3 point, out int frag) {
     }
     return id;
 }
-void post(int s,int other,int frag,vec3 x,vec3 wo,float w) {
+void post(int s,int other,int frag,vec3 x,vec3 wo,float w,float len) {
     if(pc.phase==0 || nodes[s].patchId<0) return;
     uint j=atomicAdd(stat.arrivals,1);
     if(j>=pc.maxEvents) { atomicOr(stat.fault,2); return; }
-    events[j]=Event(x,frag,wo,s,w,uint(nodes[other].patchId<0));
+    events[j]=Event(x,frag,wo,s,w,uint(nodes[other].patchId<0),len);
 }
 void gap(int s,int t,int a,int b,vec3 p,vec3 q,vec3 d,float origin,bool first) {
     if(s<0 && t<0) return;
@@ -52,8 +52,8 @@ void gap(int s,int t,int a,int b,vec3 p,vec3 q,vec3 d,float origin,bool first) {
     pairs[j]=uvec3(s,t,floatBitsToUint(w));
     atomicAdd(rows[s].count,1);
     atomicAdd(rows[t].count,1);
-    post(s,t,a,p,d,w);
-    post(t,s,b,q,-d,w);
+    post(s,t,a,p,d,w,length(q-p));
+    post(t,s,b,q,-d,w,length(q-p));
 }
 
 const int CAP=32;
@@ -151,11 +151,11 @@ void main() {
             }
         }
     }
-    bool through=false;
+
     if(last>=0 && covers(last,end,cell)) {
         if((fragments[last].flags&1)!=0) {
             if(count==CAP) { atomicOr(stat.fault,4); return; }
-            through=true; hits[count]=last; distances[count++]=limit;
+            hits[count]=last; distances[count++]=limit;
         } else outNode=-1;
     }
     int depth=0, previous=int(source);
