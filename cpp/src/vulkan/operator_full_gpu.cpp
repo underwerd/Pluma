@@ -475,6 +475,39 @@ namespace bolt::vk {
         }
         return out;
     }
+    std::vector<Colour> OperatorFullGpu::lift_flux(const std::vector<Colour>& u, int grid) const {
+        const auto& a = *impl_;
+        if (grid < 1 || grid > 4 || !a.table.total_rows || u.size() != a.table.unknown_count) {
+            throw std::invalid_argument("Invalid flux grid or solution");
+        }
+        std::vector<Colour> out;
+        const auto& h = *a.layout;
+        for (const auto& cell : h.cells) {
+            if (grid % cell.k) {
+                throw std::invalid_argument("Flux grids must be nested");
+            }
+            const int side = grid / cell.k;
+            for (U j = cell.first; j < cell.end;) {
+                const auto& node = h.nodes[j];
+                if (node.patch >= 0 && h.patches[node.patch].uniform) {
+                    out.push_back(u.at(node.target));
+                    ++j;
+                    continue;
+                }
+                // Entry nodes already enumerate OUT in reversed-square order.
+                // Reversal commutes with subdivision on these nested grids.
+                for (int y = 0; y < grid; ++y) {
+                    for (int x = 0; x < grid; ++x) {
+                        auto id = h.nodes.at(j + (y / side) * cell.k + x / side).target;
+                        out.push_back((Real(1) / (side * side)) * u.at(id));
+                    }
+                }
+                j += cell.k * cell.k;
+            }
+        }
+        return out;
+    }
+
     OperatorFullStats OperatorFullGpu::stats() const {
         return impl_->stats;
     }

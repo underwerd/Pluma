@@ -26,6 +26,9 @@ namespace bolt::vk {
         const GpuCellAssetTable& assets(const EntryRelation&);
         FieldSolution flight(const GpuSolveResult&, const GpuSolveBuffers&, const EntryRelation&,
                              const std::vector<Colour>& incident);
+        // In cell order, lift OUT and private flux to the same square grid, retaining
+        // a single state for each Lambertian patch. IN is zero in published u.
+        std::vector<Colour> lift_flux(const std::vector<Colour>& u, int grid) const;
         OperatorFullStats stats() const;
         uint64_t bytes() const;
         const std::vector<TimestampScope>& timings() const;
