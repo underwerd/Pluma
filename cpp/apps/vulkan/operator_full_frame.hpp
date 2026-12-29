@@ -10,6 +10,7 @@
 #include "bolt/scene/scenes.hpp"
 #include "bolt/vulkan/cold_sources_gpu.hpp"
 #include "cold_assembly.hpp"
+#include "cold_cells.hpp"
 #include "bolt/vulkan/operator_synth_gpu.hpp"
 #include "bolt/vulkan/raster_gpu.hpp"
 #include "bolt/vulkan/read_gpu.hpp"
@@ -257,12 +258,12 @@ namespace bolt::vk::frame {
         }
         auto step = Clock::now();
         times.init = ms(start) - times.load;
-        auto cells = unified_scene(scene, o.n, o.k, {}, kind).cells;
-        times.cut = ms(step);
-        step = Clock::now();
         const bool cold = o.gpu_cold && mode == "full";
         require(!cold || (out.accelerated && !reuse && !geometry && !o.operator_only),
                 "Cold mode requires an independent static FP32 formula frame");
+        auto cells = cold ? cold_cells(scene, o.n, o.k, kind) : unified_scene(scene, o.n, o.k, {}, kind).cells;
+        times.cut = ms(step);
+        step = Clock::now();
         auto assembled = cold ? cold_assembly(cells, 8) : geometry ? *geometry : assemble(cells, 8, 8);
         times.assembly = ms(step);
         step = Clock::now();
