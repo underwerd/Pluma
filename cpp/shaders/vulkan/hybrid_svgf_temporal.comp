@@ -34,18 +34,14 @@ void main() {
     if (any(greaterThanEqual(p, pc.size))) return;
     int i = index_of(p);
     uvec4 g = geom[i];
-    // Keep the dense diagnostic output valid, including bypass pixels.
-    vec2 delta;
-    if (pc.packed_actor != 0u) {
-        delta = unpackHalf2x16(actor_motion[i]);
-        motion[i] = delta;
-    } else {
-        delta = motion[i];
-    }
+    // Keep motion in registers for reprojection. Publish the dense diagnostic
+    // alongside the other stores on both the bypass and filtered paths.
+    vec2 delta = pc.packed_actor != 0u ? unpackHalf2x16(actor_motion[i]) : motion[i];
     vec4 signal = irradiance[i];
     float lum = dot(signal.rgb, luma);
     vec2 m = vec2(lum, lum * lum);
     if (g.w == 0xffffffffu) {
+        if (pc.packed_actor != 0u) motion[i] = delta;
         color_var[i] = vec4(signal.rgb, 0.0);
         stats[i] = vec4(m, 1.0, 0.0);
         taps[i] = uvec2(0);
@@ -133,6 +129,7 @@ void main() {
     float variance = max(m.y - m.x * m.x, 0.0);
     if (len < 4.0) variance = max(variance, local_var * (4.0 / len));
     color_var[i] = vec4(color, variance);
+    if (pc.packed_actor != 0u) motion[i] = delta;
     stats[i] = vec4(m, len, weight);
     taps[i] = len > 1.0 ? footprint : uvec2(0);
 }
