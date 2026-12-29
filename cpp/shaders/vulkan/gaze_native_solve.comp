@@ -1,6 +1,8 @@
 #version 460
 #extension GL_EXT_ray_query : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_atomic_float : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #include "gaze_native_asset.glsl"
 layout(local_size_x=128) in;
 
@@ -19,6 +21,28 @@ void main() {
     Light field = c.field;
     uint n = c.shape.x, m = c.shape.y;
     uint src = 3*n+2*m, diffuse = src+n;
+    // Check the two inputs of the last uploaded reciprocal projection.
+    // Measure accumulated drift, including changes over many warm frames.
+    if (pc.phase>=3) {
+        vec2 sums=vec2(0);
+        for(uint i=gl_GlobalInvocationID.x;i<n+m;i+=gl_NumWorkGroups.x*128) {
+            uint at=5*n+3*m+i;
+            vec4 value=field.x[i<n ? diffuse+i : 3*n+(i-n)];
+            if (pc.phase==4) field.x[at]=value;
+            else {
+                vec3 delta=value.rgb-field.x[at].rgb;
+                sums+=vec2(dot(delta,delta),dot(value.rgb,value.rgb));
+            }
+        }
+        if(pc.phase==3) {
+            sums=subgroupAdd(sums);
+            if(subgroupElect()) {
+                atomicAdd(frame.change,sums.x);
+                atomicAdd(frame.energy,sums.y);
+            }
+        }
+        return;
+    }
     uint count = pc.phase==0 ? n : pc.phase==1 ? 2*n+m : c.atlas.y;
     if (pc.phase==2 && gl_GlobalInvocationID.x==0)
         ranges[id]=GpuCellFieldRange(c.atlas.x,c.atlas.y,1,0);

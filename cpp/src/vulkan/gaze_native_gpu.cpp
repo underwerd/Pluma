@@ -331,6 +331,7 @@ namespace bolt::vk {
                 dispatch(cmd, SOLVE, 1, 64, f.active);
             }
             dispatch(cmd, SOLVE, 2, 8, f.active);
+            dispatch(cmd, SOLVE, update == GraphUpdate::Keep ? 3 : 4, 8, f.active);
             timer.end(cmd, scope);
             read_state(cmd, false);
         }
@@ -353,7 +354,7 @@ namespace bolt::vk {
             f.bfs_region = stages[1].milliseconds;
             auto update = populate(s, f);
             f.cache_miss_measure = elapsed(begin);
-            f.rounds = pc.epoch == 1 ? counts.cold_rounds : counts.warm_rounds;
+            f.rounds = pc.epoch == 1 || f.misses ? counts.cold_rounds : counts.warm_rounds;
             ctx.immediate_submit([&](auto cmd) { lighting(cmd, f, update); });
             stages = timer.resolve();
             if (s.faults) {
@@ -370,8 +371,18 @@ namespace bolt::vk {
             f.transport = stages[0].milliseconds;
             f.gpu_sources = stages[1].milliseconds;
             f.warm_solve = stages[2].milliseconds;
-            if (update != GraphUpdate::Keep) {
+            const auto tolerance = numerics().solve_stop;
+            if (!std::isfinite(s.change + s.energy)) {
+                throw std::runtime_error("nonfinite projection residual");
+            }
+            if (update != GraphUpdate::Keep || s.change > tolerance * tolerance * s.energy) {
                 begin = Clock::now();
+                if (update == GraphUpdate::Keep) {
+                    ctx.immediate_submit([&](auto cmd) {
+                        barrier(cmd);
+                        dispatch(cmd, SOLVE, 4, 8, f.active);
+                    });
+                }
                 destroy_flight_field(ctx, projected);
                 std::vector<NativeField> fields;
                 for (auto slot : active_slots) {
