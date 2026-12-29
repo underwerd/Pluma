@@ -124,7 +124,7 @@ namespace bolt::vk {
     }  // namespace
 
     GpuCellAssetTable pack_solver_matrix(const VkContext& ctx, const GpuCellAssetTable& src, MatrixCompression format,
-                                         MatrixAudit& audit) {
+                                         MatrixAudit& audit, const EntryRelation* relation) {
         if (src.fp16_weights || !src.val_rgb || !src.unknown_count) {
             throw std::invalid_argument("Expected an FP32 operator");
         }
@@ -224,6 +224,25 @@ namespace bolt::vk {
                     throw std::runtime_error("Packed F column exceeds passivity bound");
                 }
                 audit.max_column = std::max(audit.max_column, c.value());
+            }
+        }
+        if (relation) {
+            if (relation->row_start.size() != sum.size() + 1) {
+                throw std::invalid_argument("Mismatched relation columns");
+            }
+            for (size_t i = 0; i < sum.size(); ++i) {
+                for (int j = relation->row_start[i]; j < relation->row_start[i + 1]; ++j) {
+                    for (int c = 0; c < 3; ++c) {
+                        Real value = relation->row_weight.at(j)[c];
+                        if (!(value >= 0 && std::isfinite(value))) {
+                            throw std::invalid_argument("Invalid relation weight");
+                        }
+                        sum[i][c] += value;
+                    }
+                }
+                for (auto& c : sum[i]) {
+                    audit.max_with_relation = std::max(audit.max_with_relation, c.value());
+                }
             }
         }
         buckets.total_rows = src.total_rows;
