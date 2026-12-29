@@ -39,11 +39,16 @@ void prefix() {
     stat.longRows=offset.x-stat.shortRows-stat.mediumRows;
 }
 
+bool invalidWeight(vec3 v) {
+    // Test the sign in storage even if a negative denormal would flush to -0.
+    return any(greaterThan(floatBitsToUint(v),uvec3(0x80000000u))) ||
+           any(isnan(v)) || any(greaterThan(v,vec3(1.0001)));
+}
+
 // Nonnegative Q16.48. Carry propagation uses the old low word returned
 // by atomicAdd. No dependence on floating-point atomic execution order.
 void addColumn(uint column, vec3 v) {
-    if (column>=pc.unknowns || any(isnan(v)) || any(lessThan(v,vec3(0))) ||
-        any(greaterThan(v,vec3(1.0001)))) {
+    if (column>=pc.unknowns || invalidWeight(v)) {
         atomicOr(stat.fault,8);
         return;
     }
@@ -97,7 +102,7 @@ void encode(uint r) {
         uint n=min(ptr[r+1]-first,16u);
         uvec2 item=lane<n ? sorted[first+lane] : uvec2(0);
         vec3 w=lane<n ? weights[item.y].xyz : vec3(0);
-        if (any(isnan(w)) || any(lessThan(w,vec3(0))) || any(greaterThan(w,vec3(1.0001)))) {
+        if (invalidWeight(w)) {
             atomicOr(stat.fault,32);
             w=vec3(0);
         }
