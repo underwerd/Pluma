@@ -4,6 +4,7 @@
 #include "gaze_native_asset.glsl"
 #include "gaze_native_lamps.glsl"
 #include "gaze_native_deposit.glsl"
+#include "gaze_native_path.glsl"
 layout(local_size_x=128) in;
 struct Path { vec4 originLo, directionHi, fluxSkip; };
 layout(std430,binding=24) buffer Paths { Path paths[]; };
@@ -64,25 +65,28 @@ Path launch(uint index) {
         o=(info.aabb_min_radius.xyz+info.aabb_max_pad.xyz)*0.5+
           info.aabb_min_radius.w*(sqrt(a)*about(d,0,2*BOLT_PI*b)-d);
     }
-    // Trace the entire physical line once. Crossings keep this same origin
-    // and endpoint, skipping only the region just entered.
-    rayQueryEXT rq;
-    float hi=pc.camera.up_zfar.w;
-    rayQueryInitializeEXT(rq,scene,gl_RayFlagsNoOpaqueEXT,255,o,0,d,hi);
-    while(rayQueryProceedEXT(rq)) {
-        uint cell=rayQueryGetIntersectionInstanceCustomIndexEXT(rq,false);
-        uint tri=first[cell]+rayQueryGetIntersectionPrimitiveIndexEXT(rq,false);
-        if(tri!=emitter) rayQueryConfirmIntersectionEXT(rq);
+    vec3 flux=power/pdf;
+    for(uint depth=0;depth<pc.limit;++depth) {
+        vec2 bary;
+        float hi;
+        uint tri=endpoint(o,d,emitter,hi,bary,seed);
+        if(tri!=BOLT_INVALID_ID) {
+            uint id=tris[tri].ids0.y;
+            vec3 hit=o+hi*d;
+            if(turn(tri,bary,hi,d,flux,seed)) {
+                o=hit;
+                emitter=tri;
+                skip=id;
+                continue;
+            }
+            bool local=id==skip && demanded(id) && assets[slotOf(id)].atlas.z==0;
+            if ((analytic || local) && land(tri,hit,d,bary,flux))
+                return Path(vec4(0),vec4(0),vec4(0));
+        }
+        return Path(vec4(o,0),vec4(d,hi),vec4(flux,uintBitsToFloat(skip)));
     }
-    if (rayQueryGetIntersectionTypeEXT(rq,true)!=gl_RayQueryCommittedIntersectionNoneEXT)
-    {
-        hi=rayQueryGetIntersectionTEXT(rq,true);
-        uint id=rayQueryGetIntersectionInstanceCustomIndexEXT(rq,true);
-        uint tri=first[id]+rayQueryGetIntersectionPrimitiveIndexEXT(rq,true);
-        if ((analytic || (id==skip && demanded(id) && assets[slotOf(id)].atlas.z==0)) && land(tri,o+hi*d,d,rayQueryGetIntersectionBarycentricsEXT(rq,true),power/pdf))
-            return Path(vec4(0),vec4(0),vec4(0));
-    }
-    return Path(vec4(o,0),vec4(d,hi),vec4(power/pdf,uintBitsToFloat(skip)));
+    atomicAdd(frame.truncated,1);
+    return Path(vec4(0),vec4(0),vec4(0));
 }
 
 void main() {
