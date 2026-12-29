@@ -63,15 +63,20 @@ namespace bolt::vk {
                 patch.radius = std::sqrt(place.area / PI);
                 op.patches.push_back(patch);
                 auto& row = rows.emplace_back();
+                Colour own{};
                 for (int i = 0; i < place.count; ++i) {
                     Unknown query{{SetKind::PRODUCT, product}, place.first + i};
                     for (const auto& [u, w] : gaze::row_on_unknowns(a.bound, a, {{query, {1, 1, 1}}}).on) {
                         uint32_t col = u.index;
                         if (u.set.kind == SetKind::PRIVATE) {
+                            own = own + w * a.emitted_again.at(u.set.index).at(u.index);
                             col += 3 * op.entries;
                         }
                         row.push_back({col, w});
                     }
+                }
+                if (own.x > 0 || own.y > 0 || own.z > 0) {
+                    row.push_back({UINT32_MAX, own});
                 }
             }
         }
@@ -218,6 +223,16 @@ namespace bolt::vk {
                 Words data;
                 encode(a, c.placement, op, data);
                 geometry(c.geometry, a.entries, op, data);
+                // Direct light leaves via the photon queue. Only light with
+                // an event inside the emitting cell enters diffuse transport.
+                const auto& again = a.emitted_apart[gaze::SCATTERED];
+                if (!again.empty()) {
+                    op.emission = data.size();
+                    for (Colour w : again) {
+                        data.insert(data.end(), {std::bit_cast<uint32_t>(w.x), std::bit_cast<uint32_t>(w.y),
+                                                 std::bit_cast<uint32_t>(w.z)});
+                    }
+                }
                 op.storage = ctx.create_device_buffer(data, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
                 return op;
             }

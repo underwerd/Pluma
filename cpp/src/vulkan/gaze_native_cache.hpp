@@ -169,7 +169,7 @@ namespace bolt::vk::native {
                              a.scratch.address,
                              {n, op.unknowns, op.squares, op.rows},
                              {op.terms, op.faces, op.pieces, op.planes},
-                             {slot * PATCHES, uint32_t(op.patches.size()), 0, 0}};
+                             {slot * PATCHES, uint32_t(op.patches.size()), op.emission, 0}};
                 ctx.upload_buffer(records, &gpu, sizeof(gpu), slot * sizeof(gpu));
                 op.patches.clear();
             }
