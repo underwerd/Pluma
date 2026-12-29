@@ -10,6 +10,7 @@ struct Line {
     vec3 origin; uint source;
     vec3 dir; uint aux;
     vec3 weight; uint flags;
+    uint64_t key; float start; uint depth;
 };
 struct Entry {
     vec3 first; uint begin;

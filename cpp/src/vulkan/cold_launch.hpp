@@ -17,6 +17,9 @@ namespace bolt::vk::cold {
         U aux;
         Colour weight;
         U flags;
+        uint64_t key;
+        Real start;
+        U events;
     };
     struct alignas(16) Exit {
         Colour first;
@@ -24,7 +27,7 @@ namespace bolt::vk::cold {
         Real direct;
         U end;
     };
-    static_assert(sizeof(Ray) == 48 && sizeof(Exit) == 32);
+    static_assert(sizeof(Ray) == 64 && sizeof(Exit) == 32);
 
     // At l_p=l_d=1 the builder uses two strata. A rectangular
     // piece has one per triangle. Otherwise bisect the fan by area.
@@ -132,7 +135,8 @@ namespace bolt::vk::cold {
                             Vec2 sq{(b % k + uniform(13)) / k, (b / k + uniform(14)) / k};
                             auto d = face_square_direction(face.frame(), sq, false);
                             Real w = fan.equal ? fan.triangles[i].area / fan.total : Real(.5);
-                            rays[start[g] + i] = {cell.origin + face.point(st), g, d, U(c), {w, w, w}, 1};
+                            rays[start[g] + i] = {
+                                cell.origin + face.point(st), g, d, U(c), {w, w, w}, 1, mix64(key ^ i), w, 0};
                         }
                     }
                 }
@@ -211,8 +215,9 @@ namespace bolt::vk::cold {
                 for (long k = 0; k < plan.of; k++) {
                     auto r = lamp_detail::source_line(cell, plan, k, 16, stream);
                     auto x = r.start == Line::Start::ENTER ? cell.geometry.faces[r.face].point(r.st) : r.origin;
-                    rays.push_back(
-                        {pose.to_world(x), UINT32_MAX, pose.to_world_direction(r.direction), UINT32_MAX, r.weight, 0});
+                    rays.push_back({pose.to_world(x), UINT32_MAX, pose.to_world_direction(r.direction), UINT32_MAX,
+                                    r.weight, 0, mix64(mix64(stream ^ plan.cell) ^ k),
+                                    std::max({r.weight.x, r.weight.y, r.weight.z}), 0});
                 }
             }
             return rays;

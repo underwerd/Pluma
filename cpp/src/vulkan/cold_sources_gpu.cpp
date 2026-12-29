@@ -10,7 +10,7 @@ namespace bolt::vk {
     using namespace cold;
     namespace {
         struct Push {
-            U n, jobs, reserved, capacity, terms, phase, step, cells;
+            U n, jobs, stream, capacity, terms, phase, step, cells;
             Real cutoff, limit;
             U lattice, depth;
         };
@@ -257,8 +257,11 @@ namespace bolt::vk {
         Lamps lamps(carrier, a.scene);
         a.prepare(d, lamps, transport);
         Real prep = elapsed();
+        a.pc.depth = builder.max_events;
+        a.pc.stream = builder.stream;
         a.illuminate(carrier, ops, builder, lamps);
         Real lamp = elapsed();
+        a.pc.stream = builder.stream + 2000;
         a.walk(d.rays, builder.max_events + 1);
         Real relation = elapsed();
         a.assemble(links);

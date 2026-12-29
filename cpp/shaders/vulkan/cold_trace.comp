@@ -3,6 +3,7 @@
 #include "cold_paths.glsl"
 
 Line ray;
+uint64_t answerKey;
 uint primitive;
 vec3 point;
 vec3 post[32];
@@ -200,7 +201,7 @@ void continuePath() {
     bool single=(ray.flags&SECONDARY)!=0 && branchCount>1;
     int pick=0;
     if(single) {
-        float u=mass*bolt_keyed_uniform(2011UL,ray.source,pc.step,floatBitsToUint(ray.dir.x));
+        float u=mass*bolt_keyed_uniform(pc.maxPairs,0,answerKey,98);
         for(;pick+1<branchCount;pick++) {
             u-=bolt_max3(branches[pick]*ray.weight);
             if(u<0) break;
@@ -212,7 +213,8 @@ void continuePath() {
         if(bolt_max3(w)<=0) continue;
         uint flags=(ray.flags&HOME)!=0?FIRST:0;
         if(j!=strongest || (ray.flags&SECONDARY)!=0) flags|=SECONDARY;
-        enqueue(Line(point,ray.source,directionsOut[j],primitive,w,flags));
+        uint64_t key=bolt_mix64(answerKey^(0x2545f4914f6cdd1dUL*uint64_t(j+1)));
+        enqueue(Line(point,ray.source,directionsOut[j],primitive,w,flags,key,ray.start,ray.depth+1));
     }
 }
 
@@ -238,14 +240,15 @@ void main() {
             ray.weight[j]=w>0 ? entry[ray.source].first[j]*(ray.weight[j]/w) : 0;
         }
     }
-    if(bolt_max3(ray.weight)<=0) return;
+    if(bolt_max3(ray.weight)<=pc.lossShare*ray.start || ray.depth>=pc.maxSweeps) return;
     float distance;
     uint c;
     int frag=closest(ray,limit,distance,c);
     if(home && (frag<0 || c!=ray.aux)) {
         if(entry[ray.source].direct>0) {
             atomicAdd(initial[ray.source].w,ray.weight.x);
-            enqueue(Line(ray.origin,ray.source,ray.dir,INVALID,ray.weight,PASS));
+            ray.flags=PASS; ray.aux=INVALID;
+            enqueue(ray);
         }
         return;
     }
@@ -253,6 +256,7 @@ void main() {
     point=ray.origin+distance*ray.dir;
     for(int j=0;j<32;j++) post[j]=vec3(0);
     base[0]=-1; base[1]=-1;
+    answerKey=bolt_mix64(ray.key^0x51ed2701f3a5c2b7UL^bolt_mix64(uint64_t(c)+1));
     shade(c,uint(frag),distance);
     if(!home) {
         for(int j=0;j<32;j++) {
