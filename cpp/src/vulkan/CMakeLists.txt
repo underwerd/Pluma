@@ -190,3 +190,9 @@ add_library(bolt_vulkan_operator_full STATIC
 bolt_vk_configure(bolt_vulkan_operator_full)
 target_link_libraries(bolt_vulkan_operator_full PUBLIC bolt_vulkan_scene bolt_vulkan_solve
                       bolt_frontend_formula_fp32)
+
+add_executable(vk_operator_full_check "${BOLT_ROOT}/apps/vulkan/vk_operator_full_check.cpp")
+bolt_vk_configure(vk_operator_full_check)
+target_link_libraries(vk_operator_full_check PRIVATE bolt_vulkan_operator_full bolt_vulkan_opsynth
+                      bolt_vulkan_read bolt_backend_pencil_fp32 bolt_backend_lamp_fp32
+                      bolt_frontend_empty_fp32 bolt_frontend_handmade_fp32 bolt_io_fp32)
