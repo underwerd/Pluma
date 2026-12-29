@@ -100,6 +100,8 @@ namespace bolt::vk {
         Transport download_transport();
         TransportGpuStats last_stats() const { return stats_; }
         uint32_t h_nnz() const;
+        // Borrow the geometric escape fractions until the next run or destruction.
+        const GpuBuffer& escape_fractions() const { return sink_buf_; }
 
         uint32_t exposed_out_count() const { return exposed_out_count_; }
         uint32_t entry_count() const { return entry_count_; }
