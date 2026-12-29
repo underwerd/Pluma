@@ -88,8 +88,8 @@ int main(int argc, char** argv) try {
     require(o.n > 0 && o.k > 0 && o.width > 0 && o.height > 0 &&
                 (mode == "compare" || mode == "independent" || mode == "cpu" || mode == "full" || mode == "synth"),
             "Invalid options");
-    require(!o.operator_only || ((mode == "full" || mode == "synth" || mode == "cpu") && !o.audit && o.out.empty()),
-            "Use --operator-only with a single build mode and no image or post-solve audit");
+    require(!o.operator_only || (mode != "independent" && !o.audit && o.out.empty()),
+            "Operator-only timing skips exit export, the post-solve audit and image output");
     VkContext ctx(cfg);
     std::printf("device=%d %s threads=%d n=%d K=%d size=%dx%d validation=%d\n", cfg.device_index,
                 ctx.features().device_name.c_str(), omp_get_max_threads(), o.n, o.k, o.width, o.height,
@@ -103,7 +103,12 @@ int main(int argc, char** argv) try {
             AssembledScene cache;
             auto ref = run(ctx, name, o, "cpu", light, false, nullptr, &cache);
             auto gpu = run(ctx, name, o, "full", light, mode == "compare", &cache);
-            compare(ref, gpu);
+            if (o.operator_only) {
+                std::printf("paired_build_ms=%.3f/%.3f operator_speedup=%.3fx\n", ref.build, gpu.build,
+                            ref.build / gpu.build);
+            } else {
+                compare(ref, gpu);
+            }
         } else {
             run(ctx, name, o, mode, light);
         }
