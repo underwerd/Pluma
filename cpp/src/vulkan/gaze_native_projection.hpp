@@ -80,8 +80,19 @@ namespace bolt::vk::native {
             states += f.unknowns;
         if (!states)
             return;
-        auto host = ctx.create_buffer(16ull * states, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        // Readback is sequential. Prefer cached memory to a write-combined
+        // upload heap when a coherent cached type is available.
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties(ctx.physical_device(), &memory);
+        constexpr VkMemoryPropertyFlags required =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        constexpr auto preferred = required | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        VkMemoryPropertyFlags flags = required;
+        for (uint32_t j = 0; j < memory.memoryTypeCount; ++j) {
+            if ((memory.memoryTypes[j].propertyFlags & preferred) == preferred)
+                flags = preferred;
+        }
+        auto host = ctx.create_buffer(16ull * states, VK_BUFFER_USAGE_TRANSFER_DST_BIT, flags);
         try {
             ctx.immediate_submit([&](VkCommandBuffer cmd) {
                 storage_barrier(cmd);
@@ -101,6 +112,7 @@ namespace bolt::vk::native {
                 auto& r = light.cells[f.id];
                 r.given = f.unknowns != 0;
                 r.arriving.reserve(f.unknowns);
+                r.open.reserve(f.unknowns);
                 for (uint32_t i = 0; i < f.unknowns; ++i) {
                     auto a = flux[j++];
                     Colour x = f.op->inverse_area.at(i) * Colour{a[0], a[1], a[2]};
