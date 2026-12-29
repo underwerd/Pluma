@@ -1,0 +1,63 @@
+#version 460
+#include "operator_full.glsl"
+
+// Expand columns of B S directly into solver rows. The relation replaces
+// E_x and first-ray packets on chosen cells. Keep their masses in the audit.
+void emitTerm(uint src,uint dest,vec3 w) {
+    if(any(isnan(w)) || any(isinf(w)) || any(lessThan(w,vec3(0)))) {
+        atomicOr(stat.fault,64);
+        return;
+    }
+    if(pc.step==0) atomicAdd(ptr[dest],1);
+    else {
+        uint j=atomicAdd(rows[dest].cursor,1);
+        if(j>=pc.maxTerms) { atomicOr(stat.fault,8); return; }
+        column[j]=nodes[src].col;
+        value[j]=vec4(w,0);
+    }
+}
+void main() {
+    uint s=index1D();
+    if(s>=pc.nodes) return;
+    Node n=nodes[s];
+    bool entry=n.patchId<0;
+    vec3 sum=vec3(0),rays=vec3(0);
+    uint begin=rows[s].first,end=begin+rows[s].count;
+    for(uint j=begin;j<end;j++) {
+        Edge e=edges[j];
+        uint t=e.dest;
+        Node dst=nodes[t];
+        if(dst.patchId<0) {
+            sum+=e.weight;
+            if(entry) {
+                if(pc.step==0 && (pc.phase&2)!=0) {
+                    uint k=atomicAdd(stat.exits,1);
+                    if(k<pc.maxPairs*2) passage[k]=uvec4(s,t,floatBitsToUint(e.weight),0);
+                }
+                if((pc.phase&1)!=0) continue;
+            }
+            emitTerm(s,t,vec3(e.weight*exitScale[t]));
+            continue;
+        }
+        Response r=response[t];
+        bool plain=patches[dst.patchId].isUniform==1;
+        float mass=(entry || plain)?r.x:r.z;
+        if(mass<=0) continue;
+        float factor=e.weight/mass;
+        if(entry) rays+=factor*vec3(r.r,r.g,r.b);
+        uint start=dst.materialRow+((!plain && !entry)?32:0);
+        for(uint k=start;k<start+(plain?1:32);k++) {
+            Bin b=bins[k];
+            if(b.row==0) break;
+            vec3 w=vec3(b.r,b.g,b.b)*factor;
+            emitTerm(s,b.row-1,w);
+            sum+=w;
+        }
+    }
+    if(pc.step==0) {
+        if((pc.phase&2)!=0) departure[s]=vec4(rays,0);
+        sum+=rays;
+        if(any(isnan(sum)) || any(isinf(sum))) atomicOr(stat.fault,64);
+        atomicMax(stat.maxColumn,floatBitsToUint(max(max(sum.r,sum.g),sum.b)));
+    }
+}

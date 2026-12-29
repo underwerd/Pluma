@@ -52,6 +52,18 @@
 
 namespace bolt {
 
+    namespace detail {
+        class PatchSet;
+        struct Operator;
+
+        // Bind the geometry and source declaration now, then form all cells' sparse tables together.
+        struct FormulaBatch {
+            virtual ~FormulaBatch() = default;
+            virtual std::shared_ptr<Operator> bind(const CellEntries&, const CellGeometry&, Vec3 origin,
+                                                   const std::vector<Piece>&, const PatchSet&) = 0;
+        };
+    }  // namespace detail
+
     // The lattice of the tables' regular lines: l_p x l_p positions on a piece or a patch of
     // average shape and l_d x l_d directions in each direction square (the builder's counts of
     // build_field.hpp, with the same meaning).
@@ -116,6 +128,7 @@ namespace bolt {
         // key `certify`): 1 sets the flag and the callback where the cell is made with an `EventPlaceFn`, 0 leaves
         // both unset, the cell as it was.
         bool certify = true;
+        std::weak_ptr<detail::FormulaBatch> batch{};
     };
 
     // Why the formula kind does not take this region's content ("" when it does): only a

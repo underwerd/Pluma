@@ -39,6 +39,7 @@
 #include "../common/entry.hpp"
 #include "../common/read_frame.hpp"
 #include "../common/read_keys.hpp"
+#include "operator_full_frame.hpp"
 
 using namespace bolt;
 using namespace bolt::vk;
@@ -191,6 +192,7 @@ static int program_main(int argc, char** argv) {
     bool bench_1080p = false;
     bool use_complement = true;
     bool solve_fp16 = false;
+    bool full_operator = false, validation = false;
     bool gpu_transport = false;
     bool verify_transport = false;
     TransportGpuOptions transport_opts{};
@@ -237,6 +239,10 @@ static int program_main(int argc, char** argv) {
             solve_fp16 = true;
         } else if (a == "--no-fp16") {
             solve_fp16 = false;
+        } else if (a == "--operator-full") {
+            full_operator = true;
+        } else if (a == "--validation") {
+            validation = true;
         } else if (a == "--gpu-transport") {
             gpu_transport = true;
         } else if (a == "--verify-transport") {
@@ -264,7 +270,9 @@ static int program_main(int argc, char** argv) {
                         "[--cpu-ref|--no-cpu-ref] [--1080p] [--no-complement] [--fp16] [--check-interval N] "
                         "[--no-wavefront] [--no-shadow-cull] [--no-spot-shadow] [--no-cell-mask] "
                         "[--gpu-transport] [--transport-samples N] [--verify-transport] "
-                        "[--glass-split N] [--bench-iters N] SCENE WIDTH HEIGHT\n"
+                        "[--operator-full] [--validation] [--glass-split N] [--bench-iters N] SCENE WIDTH HEIGHT\n"
+                        "  --operator-full uses batched FP32 formula operators and an unculled Flight read.\n"
+                        "  Defaults to n=8 K=4 with CPU operator fallback for media or K>4.\n"
                         "  --gpu-transport builds H on device (default 256 samples per exposed entry).\n"
                         "  --verify-transport times a separate download and re-upload for solver parity.\n"
                         "  This check runs with the CPU reference. Use --no-cpu-ref for a resident-only solve.\n"
@@ -290,6 +298,13 @@ static int program_main(int argc, char** argv) {
     if (!explicit_cpu_ref && width * height > 480 * 270) {
         run_cpu_ref = false;
     }
+    if (full_operator) {
+        if ((run_cpu_ref && explicit_cpu_ref) || solve_fp16 || verify_transport || bench_1080p || bench_iters != 1) {
+            throw std::invalid_argument(
+                "--operator-full supports one FP32 frame. Use vk_operator_full_check for parity.");
+        }
+        run_cpu_ref = false;
+    }
     verify_transport = gpu_transport && (verify_transport || run_cpu_ref);
 
     std::filesystem::create_directories(out_dir);
@@ -297,12 +312,40 @@ static int program_main(int argc, char** argv) {
     // 1. Initialize Vulkan 1.3 Context.
     ContextConfig cfg{};
     cfg.device_index = device_index;
+    cfg.enable_validation = validation;
     VkContext ctx(cfg);
     std::printf("[vk_read_scene] GPU: %s | Vulkan %u.%u.%u | VRAM %.2f GiB | ray_query=%d\n",
                 ctx.features().device_name.c_str(), VK_API_VERSION_MAJOR(ctx.features().api_version),
                 VK_API_VERSION_MINOR(ctx.features().api_version), VK_API_VERSION_PATCH(ctx.features().api_version),
                 static_cast<double>(ctx.features().device_local_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
                 ctx.features().ray_query ? 1 : 0);
+
+    if (full_operator) {
+        bolt::vk::frame::Options options;
+        options.width = width;
+        options.height = height;
+        if (n_bins > 0) {
+            options.n = n_bins;
+        }
+        if (k_bins > 0) {
+            options.k = k_bins;
+        }
+        options.check_interval = check_interval;
+        if (gpu_transport) {
+            options.transport = transport_opts;
+        }
+        options.read.g = g_samples;
+        options.read.reps = reps;
+        options.read.glass_split_depth = glass_split_depth;
+        options.read.use_complement = use_complement;
+        options.read.use_wavefront = use_wavefront;
+        options.read.use_cell_light_mask = options.read.use_spot_shadow_cull = false;
+        bolt::vk::frame::Sources light;
+        auto picture = bolt::vk::frame::run(ctx, scene_name, options, "full", light);
+        const std::string suffix = tag.empty() ? "_vk_flight" : ("_" + tag + "_vk_flight");
+        write_picture(out_dir + "/" + scene_name + suffix, width, height, picture.rgb);
+        return 0;
+    }
 
     // 2. Build Pluma CPU Frame (Option 1: Full Solve + Flight complement).
     std::map<std::string, std::string> keys;

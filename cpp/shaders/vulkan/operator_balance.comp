@@ -1,0 +1,30 @@
+#version 460
+#include "operator_full.glsl"
+
+// Work in base two. logSum omits the common source factor, which cancels
+// both in the conditional probabilities and in the reciprocal handout.
+float scaleAt(uint i) { return (pc.step&1)==0 ? rows[i].scale0 : rows[i].scale1; }
+void main() {
+    uint i=index1D();
+    if(i>=pc.nodes) return;
+    uint cell=nodes[i].cell;
+    if(account[cell].stop!=0) return;
+    float sink=rows[i].sink;
+    uint begin=rows[i].first,end=begin+rows[i].count;
+    if(begin==end && sink==0) return;
+    // Online log-sum-exp visits the sparse row once. Every exponential has
+    // a nonpositive argument, even for severely unbalanced components.
+    float m=sink>0?log2(sink):-3.402823e38, sum=sink>0?1:0;
+    for(uint j=begin;j<end;j++) {
+        Edge e=edges[j];
+        float z=e.weight+scaleAt(e.dest);
+        float r=exp2(-abs(m-z));
+        sum=z>m ? sum*r+1 : sum+r;
+        m=max(m,z);
+    }
+    float total=m+log2(sum);
+    float next=0.5*(scaleAt(i)+(log2(nodes[i].measure)-total));
+    rows[i].logSum=total;
+    if((pc.step&1)==0) rows[i].scale1=next;
+    else rows[i].scale0=next;
+}

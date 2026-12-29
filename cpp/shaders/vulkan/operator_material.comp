@@ -1,0 +1,166 @@
+#version 460
+#include "operator_full.glsl"
+#include "operator_surface.glsl"
+
+// Store each occupied outgoing square once per arrival state and family.
+// Zero tags terminate the list. A patch can have a different reverse patch
+// on different facets, so use the actual node as the tag.
+void deposit(Event e, int target, vec3 w, bool ray) {
+    if(any(isnan(w)) || any(isinf(w)) || any(lessThan(w,vec3(0)))) { atomicOr(stat.fault,16); return; }
+    if(bolt_max3(w)<=0) return;
+    vec3 v=e.weight*w;
+    if(ray && e.fromEntry!=0) {
+        atomicAdd(response[e.node].r,v.x);
+        atomicAdd(response[e.node].g,v.y);
+        atomicAdd(response[e.node].b,v.z);
+        return;
+    }
+    if(target<0) return;
+    Node n=nodes[e.node];
+    bool plain=patches[n.patchId].isUniform==1;
+    uint start=n.materialRow+((!plain && e.fromEntry==0)?32:0);
+    for(uint i=start;i<start+(plain?1:32);i++) {
+        uint prev=atomicCompSwap(bins[i].row,0,uint(target+1));
+        if(prev!=0 && prev!=target+1) continue;
+        atomicAdd(bins[i].r,v.x);
+        atomicAdd(bins[i].g,v.y);
+        atomicAdd(bins[i].b,v.z);
+        return;
+    }
+    atomicOr(stat.fault,32);
+}
+void main() {
+    uint i=index1D();
+    if(i>=min(stat.arrivals,pc.maxEvents)) return;
+    Event e=events[i];
+    Node n=nodes[e.node];
+    Cell cell=cells[n.cell];
+    int K=int(cell.K);
+    Fragment fr=fragments[e.fragment];
+    Piece p=pieces[fr.piece];
+    GpuTriangleMeta t=tri[p.tri];
+    GpuMaterial m=materials[t.ids0.x];
+    vec3 b=barycentric(t,e.point+cell.origin);
+    vec2 uv=texcoord(t,b);
+    vec3 rho=m.rho_metallic.xyz*lookup(m.tex0.x,uv,true).rgb;
+    Patch a=patches[n.patchId];
+    if(a.isUniform==1) {
+        atomicAdd(response[e.node].x,e.weight);
+        deposit(e,int(e.node),rho,false);
+        return;
+    }
+    if(e.fromEntry!=0) atomicAdd(response[e.node].x,e.weight);
+    else atomicAdd(response[e.node].z,e.weight);
+    bool back=a.side<0;
+    int opposite=back?fr.front:fr.back;
+    vec3 wo=e.viewer;
+    int flags=m.tex1.z;
+    bool rough=(flags&MAT_FLAG_ROUGH_LAW)!=0;
+    float coat=m.opacity_coat.z*lookup(m.tex0.w,uv,false).r;
+    float cr=m.opacity_coat.w*lookup(m.tex1.x,uv,false).g;
+    float cover=bolt_coverage(m,lookup(m.tex0.z,uv,false).a);
+    if(m.tex1.y!=0) {
+        atomicAdd(stat.alpha,1);
+        deposit(e,stateOf(opposite,-wo,K),vec3(1-cover),true);
+        if(back && (t.ids0.z&TRI_FLAG_TWO_SIDED)==0 && m.normal_trans.y==0) return;
+    }
+    Frame3 f=bolt_side_frame(Frame3(p.t1,p.t2,p.normal),back);
+    vec3 geometric=f.m;
+    if((t.ids0.z&TRI_FLAG_SMOOTH)!=0 || m.tex0.y>=0) {
+        vec3 normal=p.normal;
+        if((t.ids0.z&TRI_FLAG_SMOOTH)!=0) {
+            vec3 smoothN=b.x*t.n0_u2.xyz+b.y*t.n1_v2.xyz+b.z*t.n2_area.xyz;
+            if(dot(smoothN,smoothN)>0) normal=normalize(smoothN);
+        }
+        if(m.tex0.y>=0) {
+            atomicAdd(stat.mapped,1);
+            vec4 tan=(t.ids0.z&TRI_FLAG_HAS_TANGENT)!=0?b.x*t.t0_tw0+b.y*t.t1_tw1+b.z*t.t2_tw2:vec4(0);
+            BoltTangentFrame tf=bolt_tangent_frame(normal,tan.xyz,tan.w,t.p0_u0.xyz,t.p1_v0.xyz,t.p2_u1.xyz,
+                vec2(t.p0_u0.w,t.p1_v0.w),vec2(t.p2_u1.w,t.geo_n_v1.w),vec2(t.n0_u2.w,t.n1_v2.w));
+            normal=bolt_mapped_normal(tf,lookup(m.tex0.y,uv,false).rgb,m.normal_trans.x);
+        }
+        BoltShadingNormals sn=bolt_shading_normals(geometric,normal,wo);
+        f=bolt_frame_about_normal(rough || coat>0 || m.normal_trans.y>0 || (flags&MAT_FLAG_MIRROR)!=0 ? sn.glossy:sn.diffuse);
+    }
+    float co=dot(wo,f.m);
+    if(co<=0) return;
+    if(m.normal_trans.y>0) {
+        atomicAdd(stat.glass,1);
+        float ior=m.attenuation_ior.w;
+        float ni=back?ior:1,nt=back?1:ior;
+        vec3 volume=back?bolt_volume_factor(m,e.distance):vec3(1);
+        bool smoothGlass=(flags&MAT_FLAG_SMOOTH_GLASS)!=0;
+        uint count=smoothGlass?1:pc.lattice*pc.lattice;
+        for(uint j=0;j<count;j++) {
+            vec2 u=(vec2(j%pc.lattice,j/pc.lattice)+vec2(.61803398875,.41421356237))/pc.lattice;
+            float alpha=bolt_alpha_of(m.emitted_roughness.w);
+            vec3 h=smoothGlass?f.m:bolt_to_world(f,bolt_visible_normal(alpha,bolt_to_local(f,wo),u));
+            BoltDielectricInterface law=bolt_dielectric_interface(-wo,h,ni,nt);
+            for(int branch=0;branch<(law.total?1:2);branch++) {
+                vec3 d=branch==0?law.reflected:law.refracted;
+                float ci=(branch==0?1:-1)*dot(d,f.m);
+                if(ci<=0 || !bolt_same_side(geometric,f.m,d)) continue;
+                vec3 w=branch==0?vec3(law.fresnel):(1-law.fresnel)*bolt_refraction_weight(rho,ni,nt,false);
+                if(!smoothGlass) {
+                    float l=bolt_smith_lambda(co,alpha*alpha);
+                    w*=(1+l)/(1+l+bolt_smith_lambda(ci,alpha*alpha));
+                }
+                deposit(e,stateOf(branch==0?n.patchId:opposite,d,K),w*volume*(cover/count),smoothGlass);
+            }
+        }
+        return;
+    }
+    if((flags&MAT_FLAG_MIRROR)!=0) {
+        vec3 d=bolt_mirror_reflect(wo,f.m);
+        if(dot(d,geometric)>0) deposit(e,stateOf(n.patchId,d,K),rho*cover,true);
+        return;
+    }
+    if(coat>0) atomicAdd(stat.coat,1);
+    BoltRoughPrepared law;
+    vec3 spec,scatter,diffuse;
+    if(rough) {
+        law=bolt_rough_prepare(m,rho,f,wo);
+        bolt_term_albedos(law.l,law.ao,spec,scatter,diffuse);
+    }
+    uint64_t key=uint64_t(fr.piece-cell.pieces)|(uint64_t(back)<<32);
+    for(int l=rough?0:1;l<2+int(coat>0);l++) {
+        vec3 budget=l==0?spec+scatter:(l==1?(rough?diffuse:rho):vec3(coat*bolt_coat_lobe_albedo(cr,co)));
+        if(bolt_max3(budget)<=0) continue;
+        vec3 raw[16],total=vec3(0);
+        int bin[16];
+        float pdfSum=0,cosSum=0,positive=0;
+        uint count=pc.lattice*pc.lattice;
+        for(uint j=0;j<count;j++) {
+            precise vec2 u=(vec2(j%pc.lattice,j/pc.lattice)+vec2(.61803398875,.41421356237))/pc.lattice;
+            vec3 d,w;
+            float pdf;
+            if(l==0) {
+                float pick=bolt_keyed_uniform(key,floatBitsToUint(u.x),floatBitsToUint(u.y),PURPOSE_LOBE);
+                d=bolt_rough_sample_dir_prepared(law,f,wo,pick,u);
+                BoltLawResponse r=bolt_rough_response_prepared(law,f,wo,d);
+                pdf=r.pdf;
+                w=pdf>0?(dot(d,f.m)/pdf)*r.reflected:vec3(0);
+            } else if(l==1) {
+                d=bolt_cosine_sample(f,u);
+                pdf=dot(d,f.m)/BOLT_PI;
+                w=rough?BOLT_PI*bolt_rough_response_prepared(law,f,wo,d).diffuse:rho;
+            } else {
+                BoltLawSample draw=bolt_coat_lobe_sample(coat,cr,f,wo,u);
+                d=draw.dir; w=draw.weight; pdf=draw.pdf;
+            }
+            if(pdf>0) {
+                positive+=1; pdfSum+=pdf; cosSum+=pdf*abs(dot(d,a.normal));
+            }
+            total+=w;
+            // Integrate the base's directional attenuation on the same lattice.
+            if(l!=2 && coat>0) w*=bolt_coat_attenuation(coat,cr,co,dot(d,f.m));
+            raw[j]=dot(geometric,d)>0?w:vec3(0);
+            bin[j]=stateOf(n.patchId,d,K);
+        }
+        float omega=positive>0?(positive/pdfSum)*(cosSum/pdfSum):0;
+        bool narrow=omega>0 && omega<BOLT_PI/(K*K);
+        vec3 scale=vec3(0);
+        for(int c=0;c<3;c++) if(total[c]>0) scale[c]=cover*budget[c]/total[c];
+        for(uint j=0;j<count;j++) deposit(e,bin[j],raw[j]*scale,narrow);
+    }
+}

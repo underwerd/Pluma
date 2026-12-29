@@ -944,13 +944,37 @@ namespace bolt {
                         groups[key].push_back(static_cast<int>(i));
                     }
                 }
+                // The two sides have the same crease and edge tests. In each pass, a back
+                // group precedes its front group. Reuse the sweep only for identical ordered
+                // fragment lists, so that union order and the handling of one-sided pieces stay fixed.
+                using Pairs = std::vector<std::pair<std::size_t, std::size_t>>;
+                std::map<std::vector<int>, Pairs> back_edges;
+                const auto edges = [&](int side, const std::vector<int>& members, const auto& together) {
+                    if (members.size() < 2) {
+                        return Pairs{};
+                    }
+                    if (side > 0) {
+                        const auto it = back_edges.find(members);
+                        if (it != back_edges.end()) {
+                            Pairs result = std::move(it->second);
+                            back_edges.erase(it);
+                            return result;
+                        }
+                    }
+                    std::vector<const Poly3*> polygons;
+                    polygons.reserve(members.size());
+                    for (int f : members) {
+                        polygons.push_back(&S.fragments[static_cast<std::size_t>(f)].poly);
+                    }
+                    auto result = pairs_with_an_edge(polygons, edge_share, together);
+                    if (side < 0) {
+                        back_edges.emplace(members, result);
+                    }
+                    return result;
+                };
                 for (const auto& [key, members] : groups) {
                     const int side = key[2];
                     const std::size_t n = members.size();
-                    std::vector<const Poly3*> polygons;
-                    for (const int f : members) {
-                        polygons.push_back(&S.fragments[static_cast<std::size_t>(f)].poly);
-                    }
                     const auto together = [&](std::size_t ia, std::size_t ib) {
                         const std::size_t a = static_cast<std::size_t>(members[ia]),
                                           b = static_cast<std::size_t>(members[ib]);
@@ -958,7 +982,7 @@ namespace bolt {
                                looks[a] == looks[b];
                     };
                     UnionFind uf(n);
-                    for (const auto& [ia, ib] : pairs_with_an_edge(polygons, edge_share, together)) {
+                    for (const auto& [ia, ib] : edges(side, members, together)) {
                         uf.join(static_cast<int>(ia), static_cast<int>(ib));
                     }
                     std::map<int, int> patch_of_root;
@@ -986,27 +1010,25 @@ namespace bolt {
                 // The graph of the patches that share an edge of their fragments (one side, one
                 // material, the crease rule): what the supports follow, never nearness.
                 S.adjacent.assign(S.patches.size(), {});
-                std::map<std::vector<int>, std::vector<std::pair<int, int>>> classes;  // key -> (fragment, side)
+                back_edges.clear();
+                std::map<std::vector<int>, std::vector<int>> classes;
                 for (std::size_t i = 0; i < S.fragments.size(); ++i) {
                     const Piece& pc = pieces[static_cast<std::size_t>(S.fragments[i].piece)];
                     for (const int side : {1, -1}) {
                         if (S.fragments[i].patch[side > 0 ? 0 : 1] >= 0) {
-                            classes[{pc.face, pc.material, side}].push_back({static_cast<int>(i), side});
+                            classes[{pc.face, pc.material, side}].push_back(static_cast<int>(i));
                         }
                     }
                 }
                 for (const auto& [key, members] : classes) {
-                    std::vector<const Poly3*> polygons;
-                    for (const auto& [f, side] : members) {
-                        polygons.push_back(&S.fragments[static_cast<std::size_t>(f)].poly);
-                    }
+                    const int side = key[2];
                     const auto together = [&](std::size_t ia, std::size_t ib) {
-                        return !(dot(S.fragments[static_cast<std::size_t>(members[ia].first)].normal,
-                                     S.fragments[static_cast<std::size_t>(members[ib].first)].normal) < crease_cosine);
+                        return !(dot(S.fragments[static_cast<std::size_t>(members[ia])].normal,
+                                     S.fragments[static_cast<std::size_t>(members[ib])].normal) < crease_cosine);
                     };
-                    for (const auto& [ia, ib] : pairs_with_an_edge(polygons, edge_share, together)) {
+                    for (const auto& [ia, ib] : edges(side, members, together)) {
                         const auto patch_of = [&](std::size_t m) {
-                            const auto& [fragment, side] = members[m];
+                            const int fragment = members[m];
                             return S.fragments[static_cast<std::size_t>(fragment)].patch[side > 0 ? 0 : 1];
                         };
                         const int pa = patch_of(ia), pb = patch_of(ib);

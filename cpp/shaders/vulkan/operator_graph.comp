@@ -1,0 +1,144 @@
+#version 460
+#include "operator_full.glsl"
+
+// Count the two orientations of every gap into a single radix of source nodes.
+// The same exclusive scan allocates the final rows of the sparse product.
+shared uint block[128];
+uint prefix(uint x) {
+    uint lane=gl_LocalInvocationIndex;
+    block[lane]=x;
+    barrier();
+    for(uint stride=1;stride<128;stride*=2) {
+        uint plus=lane>=stride ? block[lane-stride] : 0;
+        barrier();
+        block[lane]+=plus;
+        barrier();
+    }
+    return block[lane]-x;
+}
+void scan(uint i,uint stage,bool product) {
+    uint lane=gl_LocalInvocationIndex,tile=i/128;
+    // The histogram follows the tile totals. Bin 129 holds all subgroup rows.
+    uint histogram=(pc.nodes+127)/128;
+    if(stage==0) {
+        uint x=i<pc.nodes ? (product?ptr[i]:rows[i].count) : 0;
+        if(product && x!=0) {
+            atomicAdd(offsets[histogram+min(x,129)],1);
+            atomicAdd(stat.bucketTerms[x<=16?0:x<=128?1:2],x);
+        }
+        uint p=prefix(x);
+        if(i<pc.nodes) rows[i].cursor=p;
+        if(lane==127 && tile<(pc.nodes+127)/128) offsets[tile]=p+x;
+    } else if(stage==1) {
+        uint n=(pc.nodes+127)/128;
+        uint sum=0;
+        for(uint j=0;j<n;j+=128) {
+            uint x=j+lane<n ? offsets[j+lane] : 0;
+            uint p=prefix(x);
+            if(j+lane<n) offsets[j+lane]=sum+p;
+            sum+=block[127];
+            barrier();
+        }
+        if(product && lane==0) {
+            if(sum>pc.maxTerms) atomicOr(stat.fault,8);
+            uint start=0;
+            for(uint k=1;k<=129;k++) {
+                uint count=offsets[histogram+k];
+                offsets[histogram+k]=start;
+                start+=count;
+                stat.bucketRows[k<=16?0:k<=128?1:2]+=count;
+            }
+            stat.terms=sum;
+            ptr[pc.nodes]=sum;
+        }
+    } else if(i<pc.nodes) {
+        uint p=offsets[tile]+rows[i].cursor;
+        rows[i].cursor=p;
+        if(product) {
+            Node node=nodes[i];
+            if(ptr[i]!=0) {
+                uint pos=atomicAdd(offsets[histogram+min(ptr[i],129)],1);
+                buckets[pos]=uvec4(p,p+ptr[i],node.target,node.cell);
+            }
+            targets[i]=node.target;
+            ptr[i]=p;
+        } else rows[i].first=p;
+    }
+}
+
+// Stable binary LSD on the varying bits of the destination key inside each source.
+// Sorted equal destinations sum once. Unused tail slots stay outside the CSR range.
+void fold(uint s) {
+    uint begin=rows[s].first,end=begin+rows[s].count;
+    if(begin==end) return;
+    uint mask=0, firstKey=edges[begin].dest;
+    for(uint i=begin+1;i<end;i++) mask|=edges[i].dest^firstKey;
+    bool flip=false;
+    while(mask!=0) {
+        uint bit=mask & -mask;
+        mask^=bit;
+        uint lo=begin,hi=begin;
+        for(uint i=begin;i<end;i++) hi+=uint(((flip?scratchEdges[i].dest:edges[i].dest)&bit)==0);
+        for(uint i=begin;i<end;i++) {
+            Edge e=flip?scratchEdges[i]:edges[i];
+            uint at;
+            if((e.dest&bit)==0) at=lo++; else at=hi++;
+            if(flip) edges[at]=e; else scratchEdges[at]=e;
+        }
+        flip=!flip;
+    }
+    uint writeAt=begin;
+    Edge e=flip?scratchEdges[begin]:edges[begin];
+    for(uint i=begin+1;i<end;i++) {
+        Edge q=flip?scratchEdges[i]:edges[i];
+        if(q.dest==e.dest) e.weight+=q.weight;
+        else {
+            edges[writeAt++]=Edge(e.dest,log2(e.weight));
+            e=q;
+        }
+    }
+    edges[writeAt++]=Edge(e.dest,log2(e.weight));
+    rows[s].count=writeAt-begin;
+}
+uint findRoot(uint i) {
+    for(;;) {
+        uint next=atomicAdd(rows[i].root,0);
+        if(next==i) return i;
+        i=next;
+    }
+}
+void join(uint a,uint b) {
+    for(;;) {
+        a=findRoot(a); b=findRoot(b);
+        if(a==b) break;
+        uint hi=max(a,b);
+        // Redirect only a root. Replacing a concurrent parent would split its component.
+        if(atomicCompSwap(rows[hi].root,hi,min(a,b))==hi) break;
+    }
+}
+void main() {
+    uint i=index1D(),op=pc.step;
+    if(op==0 && i<pc.nodes) {
+        Node n=nodes[i];
+        uint fine=pc.phase==0?0:rows[i].refine;
+        uint count=fine!=0?n.fineCount:n.count;
+        rows[i]=Row(0,0,0,fine,0,count*n.bins/n.measure,0,0,0,0,0,0,i,0,0,3.402823e38);
+        if(fine!=0) atomicAdd(stat.refined,1);
+    } else if(op>=1 && op<=3) scan(i,op-1,false);
+    else if(op==4 && i<min(stat.pairs,pc.maxPairs)) {
+        uvec3 p=pairs[i];
+        float w=uintBitsToFloat(p.z);
+        edges[atomicAdd(rows[p.x].cursor,1)]=Edge(p.y,w);
+        edges[atomicAdd(rows[p.y].cursor,1)]=Edge(p.x,w);
+        join(p.x,p.y);
+    } else if(op==5 && i<pc.nodes) {
+        fold(i);
+        atomicExchange(rows[i].root,findRoot(i));
+    } else if(op>=6 && op<=8) scan(i,op-6,true);
+    else if(op==9 && i<pc.cells) {
+        Cell c=cells[i];
+        descs[4*i]=uvec4(c.first,c.end-c.first,ptr[c.first],ptr[c.end]-ptr[c.first]);
+        descs[4*i+1]=uvec4(c.entryEnd-c.first,c.entryEnd-c.first,c.end-c.entryEnd,1);
+        descs[4*i+2]=descs[4*i+3]=uvec4(0);
+    }
+}
