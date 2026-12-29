@@ -97,7 +97,7 @@ void main() {
     if(pc.phase==0 && gl_GlobalInvocationID.x==0) {
         bool sharp=first[id]<first[id+1];
         for(uint j=first[id];sharp && j<first[id+1];++j)
-            sharp=(materials[tris[j].ids0.x].tex1.z & (MAT_FLAG_MIRROR|MAT_FLAG_SMOOTH_GLASS))!=0;
+            sharp=byLine(materials[tris[j].ids0.x],c.shape.z);
         ranges[id].pad0=uint(sharp);
     }
     uint count = c.shape.x*((pc.phase==1 || pc.phase==3) ? pc.rays : 1);

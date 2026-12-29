@@ -29,12 +29,22 @@ uint endpoint(vec3 o,vec3 d,uint skip,out float hi,out vec2 b,inout uint seed) {
            rayQueryGetIntersectionPrimitiveIndexEXT(rq,true);
 }
 
+// A closed metal region can be followed as a line, since its entire
+// response is sampled here. Mixed regions retain their broad operator.
+bool conductor(GpuMaterial m) {
+    return (m.tex1.z & MAT_FLAG_ROUGH_LAW)!=0 && m.rho_metallic.w==1 && m.opacity_coat.z==0;
+}
+bool byLine(GpuMaterial m,uint K) {
+    return (m.tex1.z & (MAT_FLAG_SMOOTH_GLASS|MAT_FLAG_MIRROR))!=0 || (conductor(m) && m.emitted_roughness.w*K<1);
+}
+
 // Forward flux, with the Fresnel coefficients carried by branch probability.
 // The eta squared factor belongs to the radiance walk only.
 bool turn(uint tri,vec2 b,float distance,inout vec3 d,inout vec3 flux,inout uint seed) {
     GpuTriangleMeta t=tris[tri];
     GpuMaterial m=materials[t.ids0.x];
-    if((m.tex1.z & (MAT_FLAG_SMOOTH_GLASS|MAT_FLAG_MIRROR))==0) return false;
+    if((m.tex1.z & (MAT_FLAG_SMOOTH_GLASS|MAT_FLAG_MIRROR))==0 && !conductor(m)) return false;
+    if(conductor(m) && (!demanded(t.ids0.y) || ranges[t.ids0.y].pad0==0)) return false;
     vec3 n=t.geo_n_v1.xyz;
     bool back=dot(n,d)>0;
     if((t.ids0.z & TRI_FLAG_SMOOTH)!=0) {
@@ -43,7 +53,12 @@ bool turn(uint tri,vec2 b,float distance,inout vec3 d,inout vec3 flux,inout uint
     }
     if(back) n=-n;
     vec3 rho=m.rho_metallic.rgb*texelAt(m.tex0.x,hitUV(t,b),true).rgb;
-    if((m.tex1.z & MAT_FLAG_SMOOTH_GLASS)==0) {
+    if(conductor(m)) {
+        float lobe=rand01(seed), u=rand01(seed), v=rand01(seed);
+        BoltLawSample bs=bolt_rough_sample(m,rho,bolt_frame_about_normal(n),-d,lobe,vec2(u,v));
+        flux*=clamp(bs.weight,vec3(0),vec3(1));
+        d=bs.pdf>0 ? bs.dir : reflect(d,n);
+    } else if((m.tex1.z & MAT_FLAG_SMOOTH_GLASS)==0) {
         d=normalize(reflect(d,n));
         flux*=rho;
     } else {
