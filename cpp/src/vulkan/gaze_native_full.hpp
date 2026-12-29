@@ -16,6 +16,10 @@ namespace bolt::vk::native {
         AssembledScene assembly;
         std::vector<UnifiedCell> cells;
         std::shared_ptr<full::Layout> layout;
+        // Flight traverses all members of a retained batch, even if only
+        // some slots are still active. A later bind of an evicted cell
+        // replaces the formula callback's set. Keep the old shape alive.
+        std::vector<bolt::detail::PatchSet> supports;
         Operators ops;
         std::vector<uint32_t> ptr, col;
         std::vector<full::Quad> value;
@@ -49,6 +53,11 @@ namespace bolt::vk::native {
             counts.hand_on = HandOn::NONE;
             ops = builder.build(cells, assembly, counts, empty, channels, true, false);
             binding->layout.reset();
+            supports.reserve(layout->bindings.size());
+            for (auto& b : layout->bindings) {
+                supports.push_back(*b.patches);
+                b.patches = &supports.back();
+            }
             EntryRelation relation;
             relation.by_lines.resize(ids.size(), 1);
             const auto& table = builder.assets(relation);
