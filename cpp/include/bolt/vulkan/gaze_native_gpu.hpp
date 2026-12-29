@@ -7,6 +7,7 @@
 
 #include "bolt/backend/gaze/world.hpp"
 #include "bolt/vulkan/read_gpu.hpp"
+#include "bolt/frontend/triangles/scene_unified.hpp"
 
 namespace bolt::vk {
     struct NativeCounts {
@@ -35,6 +36,12 @@ namespace bolt::vk {
 
     // Measure missing cells with the existing per-cell builder.
     std::unique_ptr<CellOperatorProvider> native_provider(gaze::World& world);
+
+    // Install before unified_scene. A null binding requests the measured CPU path.
+    std::shared_ptr<bolt::detail::FormulaBatch> native_batch(const VkContext&, const Scene&, const GpuScene&,
+                                                             KindChoice&, int k);
+    std::unique_ptr<CellOperatorProvider> operator_full_provider(const VkContext&, const Scene&, const GpuScene&,
+                                                                 const Carrier&, KindChoice, int k, FieldBuildCounts);
 
     struct NativeFrame {
         uint32_t visible, active, misses, edges, direct, continued, truncated, rounds, excess_rows;

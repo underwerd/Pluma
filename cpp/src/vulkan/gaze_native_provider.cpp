@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "bolt/backend/gaze/row.hpp"
+#include "gaze_native_full.hpp"
 #include "bolt/core/squares.hpp"
 #include "bolt/core/numerics.hpp"
 
@@ -214,6 +215,83 @@ namespace bolt::vk {
             data.insert(data.end(), planes.begin(), planes.end());
         }
 
+
+        class Accelerated final : public CellOperatorProvider {
+        public:
+            Accelerated(const VkContext& context, const Scene& s, const GpuScene& g, const Carrier& c,
+                        KindChoice choice, int squares, FieldBuildCounts counts)
+                : ctx(context), scene(s), gpu(g), carrier(c), space(c), kind(choice), k(squares), builder(counts) {}
+
+            void prepare(std::span<const int> ids) override {
+                native::FullBatch batch(ctx, scene, gpu, carrier, space, ids, kind, k, builder);
+                packed.clear();
+                packed.resize(ids.size());
+                index.clear();
+                for (size_t j = 0; j < ids.size(); ++j) {
+                    index.emplace(ids[j], j);
+                }
+                native::for_cells(ids.size(), [&](size_t j) {
+                    auto& [op, data] = packed[j];
+                    const auto& cell = batch.cells[j];
+                    const auto& e = batch.assembly.cell_entries[j];
+                    const auto& set = *batch.layout->bindings[j].patches;
+                    uint32_t n = op.entries = e.in_count(), m = op.unknowns = set.leaving_count();
+                    op.squares = cell.geometry.K;
+                    Rows rows(2 * n + m + set.count());
+                    batch.rows(j, [&](uint32_t row, uint32_t col, Colour weight) {
+                        rows.at(row).push_back({col, weight});
+                        if (row < n && col >= 3 * n) {
+                            // Reverse E_z to recover S_x before material response,
+                            // including incidence at a perfectly absorbing patch.
+                            const int l = col - 3 * n, p = set.patch_of_leaving(l);
+                            uint32_t in =
+                                batch.layout
+                                    ->nodes[batch.layout->cells[j].first + e.out_group[e.out_ref[row].piece].first +
+                                            reversed_square(e.out_ref[row].square, op.squares)]
+                                    .col -
+                                batch.assembly.numbering.in_global[j].front();
+                            Real area = set.patch(p).measure;
+                            if (area > 0) {
+                                rows.at(2 * n + m + p)
+                                    .push_back({in, (set.state_measure(l) / e.in_measure[in] / area) * weight});
+                            }
+                        }
+                    });
+                    for (int p = 0; p < set.count(); ++p) {
+                        const auto& patch = set.patch(p);
+                        auto& field = op.patches.emplace_back();
+                        auto at = cell.placement.to_world(patch.centroid);
+                        auto normal = cell.placement.to_world_direction(patch.normal);
+                        for (int d = 0; d < 3; ++d) {
+                            field.centroid[d] = at[d];
+                            field.normal[d] = normal[d];
+                        }
+                        field.area = patch.area;
+                        field.radius = std::sqrt(patch.area / PI);
+                    }
+                    pack(rows, op, data);
+                    geometry(cell.geometry, e, op, data);
+                });
+            }
+            NativeOperator supply(const VkContext& context, int id) override {
+                auto& [op, data] = packed.at(index.at(id));
+                op.storage = context.create_device_buffer(data, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+                Words{}.swap(data);
+                return std::move(op);
+            }
+
+        private:
+            const VkContext& ctx;
+            const Scene& scene;
+            const GpuScene& gpu;
+            const Carrier& carrier;
+            gaze::SpaceIndex space;
+            KindChoice kind;
+            int k;
+            FieldBuildCounts builder;
+            std::map<int, size_t> index;
+            std::vector<std::pair<NativeOperator, Words>> packed;
+        };
         class Measured final : public CellOperatorProvider {
         public:
             explicit Measured(gaze::World& w) : world(w) {}
@@ -248,6 +326,21 @@ namespace bolt::vk {
             gaze::World& world;
         };
     }  // namespace
+    std::shared_ptr<bolt::detail::FormulaBatch> native_batch(const VkContext& ctx, const Scene& scene,
+                                                             const GpuScene& gpu, KindChoice& kind, int k) {
+        OperatorFullGpu probe(ctx, scene, gpu);
+        if (!probe.attach(kind, k)) {
+            return {};
+        }
+        auto binding = std::make_shared<native::BatchBinding>();
+        kind.lattice.batch = binding;
+        return binding;
+    }
+    std::unique_ptr<CellOperatorProvider> operator_full_provider(const VkContext& ctx, const Scene& scene,
+                                                                 const GpuScene& gpu, const Carrier& carrier,
+                                                                 KindChoice kind, int k, FieldBuildCounts counts) {
+        return std::make_unique<Accelerated>(ctx, scene, gpu, carrier, kind, k, counts);
+    }
     std::unique_ptr<CellOperatorProvider> native_provider(gaze::World& world) {
         return std::make_unique<Measured>(world);
     }
