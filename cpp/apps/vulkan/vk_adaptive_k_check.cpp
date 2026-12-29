@@ -101,7 +101,8 @@ namespace {
         for (size_t i = 0; i < rows.size(); ++i) {
             auto& row = rows[i];
             auto& slot = by_target.at(row.target);
-            require(!slot.end && row.begin < row.end && (row.end - row.begin <= 16) == (i < a.buckets.b1_count),
+            require(!slot.end && row.begin < row.end && (row.end - row.begin <= 4) == (i < a.buckets.b8_offset) &&
+                        (row.end - row.begin <= 16) == (i < a.buckets.b32_offset),
                     "Invalid device bucket");
             slot = row;
         }
