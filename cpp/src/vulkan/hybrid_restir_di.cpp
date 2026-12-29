@@ -133,11 +133,15 @@ namespace bolt::vk {
         };
         static_assert(sizeof(Push) == 128);
 
-        void barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst) {
-            VkMemoryBarrier mem{};
-            mem.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-            mem.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-            mem.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        constexpr auto read_write = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+
+        void barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkAccessFlags writes, VkPipelineStageFlags dst,
+                     VkAccessFlags accesses) {
+            VkMemoryBarrier mem{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mem.srcAccessMask = writes;
+            mem.dstAccessMask = accesses;
             vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &mem, 0, nullptr, 0, nullptr);
         }
 
@@ -272,12 +276,12 @@ namespace bolt::vk {
         // the alias table, represented probability and light type are still valid.
         const VkDeviceSize offset = (light_count_ - point_pmf_.size() + index) * sizeof(Light);
         ctx_.immediate_submit([&](VkCommandBuffer cmd) {
-            barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            barrier(cmd, compute | transfer, VK_ACCESS_TRANSFER_WRITE_BIT, transfer, VK_ACCESS_TRANSFER_WRITE_BIT);
             vkCmdUpdateBuffer(cmd, lights_.handle, offset + offsetof(Light, origin), sizeof(lamp.position),
                               lamp.position);
             vkCmdUpdateBuffer(cmd, lights_.handle, offset + offsetof(Light, energy), sizeof(lamp.intensity),
                               lamp.intensity);
-            barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            barrier(cmd, transfer, VK_ACCESS_TRANSFER_WRITE_BIT, compute, VK_ACCESS_SHADER_READ_BIT);
         });
         history_ = false;
     }
@@ -294,9 +298,9 @@ namespace bolt::vk {
                 o.neighbors,     o.spatial_passes, o.adaptive_candidates,
                 o.radius,        o.light_scale,    o.temporal,
                 o.test_neighbors};
-        constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        constexpr auto all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        barrier(cmd, all, compute);
+        // Room attachment writes are published by the render pass dependency.
+        barrier(cmd, compute | transfer, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, compute,
+                read_write);
         uint32_t total = 0;
         if (profiler) {
             profiler->reset(cmd);
@@ -310,7 +314,15 @@ namespace bolt::vk {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
             vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             vkCmdDispatch(cmd, (width_ + 7) / 8, (height_ + 7) / 8, 1);
-            barrier(cmd, compute, compute);
+            if (index == 1) {
+                // Temporal is the final reader of the old camera. Update it in
+                // parallel with spatial reuse and shade after this dependency.
+                barrier(cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute | transfer,
+                        read_write | VK_ACCESS_TRANSFER_WRITE_BIT);
+                vkCmdUpdateBuffer(cmd, prev_camera_.handle, 0, sizeof(camera), &camera);
+            } else if (index != 3) {
+                barrier(cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute, read_write);
+            }
             if (profiler)
                 profiler->end(cmd, id);
         };
@@ -320,11 +332,8 @@ namespace bolt::vk {
         for (pc.iteration = 0; pc.iteration < o.spatial_passes; ++pc.iteration)
             run(2, "spatial");
         run(3, "shade");
-        // Order the camera overwrite after all previous reads, even across recorded frames.
-        barrier(cmd, all, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        if (o.temporal)
-            vkCmdUpdateBuffer(cmd, prev_camera_.handle, 0, sizeof(camera), &camera);
-        barrier(cmd, compute | VK_PIPELINE_STAGE_TRANSFER_BIT, all);
+        barrier(cmd, compute | transfer, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, compute | transfer,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
         if (profiler)
             profiler->end(cmd, total);
         history_ = o.temporal;
