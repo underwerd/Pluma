@@ -4,22 +4,24 @@
 #include "hybrid_restir_common.glsl"
 
 Reservoir reproject(uvec2 pixel, uint i) {
-    Reservoir curr = initial[i];
-    if (pc.max_history == 0u) return curr;
+    if (pc.max_history == 0u) return initial[i];
     Hit h = unpack_hit(hits[i], pc.cam);
-    if (h.tri == BOLT_INVALID_ID) return curr;
+    if (h.tri == BOLT_INVALID_ID) return initial[i];
     vec4 clip = bolt_project_pinhole(prev_camera, h.pos);
-    if (clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w) return curr;
+    if (clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w) return initial[i];
     vec2 uv = 0.5 * (clip.xy / clip.w + 1.0);
-    if (any(lessThan(uv, vec2(0))) || any(greaterThanEqual(uv, vec2(1)))) return curr;
+    if (any(lessThan(uv, vec2(0))) || any(greaterThanEqual(uv, vec2(1)))) return initial[i];
     uint j = index_of(uvec2(uv * vec2(prev_camera.dims.xy)));
     Hit old = unpack_hit(old_hits[j], prev_camera);
-    if (old.tri != h.tri || !similar(h, old, clip.w)) return curr;
+    if (old.tri != h.tri || !similar(h, old, clip.w)) return initial[i];
     Reservoir prev = previous[j];
     prev.M = min(prev.M, pc.max_history);
     uint rng = stream(i, 1u);
+    Reservoir curr = initial[i];
     Merge m = start_merge(curr);
-    merge_source(m, surface_at(h, pixel), prev, random01(rng), false);
+    // A zero proposal still participates in the MIS denominator.
+    if (prev.W > 0.0) merge_source(m, surface_at(h, pixel), prev, random01(rng), false);
+    else m.selected.M += prev.M;
     if (m.sum <= 0.0) return empty_res(m.selected.M);
     Light l = lights[m.selected.light];
     float old_b = balance_at(l, light_position(l, m.selected.uv), old, prev_camera.eye_tanx.xyz);
