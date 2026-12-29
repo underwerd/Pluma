@@ -1,4 +1,5 @@
 #include "adaptive_k_probe.hpp"
+#include "bolt/vulkan/adaptive_k_sources.hpp"
 #include "bolt/vulkan/adaptive_k_transport.hpp"
 #include "operator_full_frame.hpp"
 #include "bolt/vulkan/adaptive_k_counts.hpp"
@@ -52,6 +53,7 @@ namespace {
     }
 
     struct Reference : Result {
+        Sources light;
         SparseRows h;
         EntryNumbering numbering;
     };
@@ -93,12 +95,20 @@ namespace {
         std::printf("built scene=%s policy=%s nnz=%u build=%.4f bytes=%llu sent=%.9g\n", name, policy.c_str(), s.terms,
                     build, static_cast<unsigned long long>(full.bytes()), s.max_column);
         Sources light;
-        sources(light, cells, assembled, carrier, channels, ops, builder);
+        if (policy == "matched") {
+            AdaptiveKSources mapping(ref.numbering, assembled.numbering, counts);
+            light.lamp.S = mapping.restrict_flux(ref.light.lamp.S);
+            light.lamp.laid_in = mapping.restrict_flux(ref.light.lamp.laid_in);
+            light.lamp.incident = mapping.restrict_flux(ref.light.lamp.incident);
+            light.relation = mapping.project(ref.light.relation);
+        } else {
+            sources(light, cells, assembled, carrier, channels, ops, builder);
+        }
         const auto& raw = full.assets(light.relation);
         Real peak_h;
         {
             Transport transport;
-            if (policy == "projected") {
+            if (policy == "projected" || policy == "matched") {
                 transport.H = adaptive_k_transport(ref.h, ref.numbering, assembled.numbering, counts);
             } else {
                 transport = make_transport(assembled, ops.mode);
@@ -170,6 +180,9 @@ namespace {
             destroy_flight_field(ctx, v.field);
             destroy_cell_assets(ctx, v.cpu);
         }
+        if (policy == "uniform") {
+            ref.light = std::move(light);
+        }
         return passed;
     }
 }  // namespace
@@ -222,8 +235,9 @@ int main(int argc, char** argv) try {
         auto owned = own_scene(*scene);
         Reference ref;
         pass &= run(ctx, scene, o, "uniform", std::vector<CellCounts>(scene->regions.size(), {o.n, o.k}), ref);
-        pass &= run(ctx, scene, o, "projected", adaptive_k_counts(*scene, owned, o.n, 1, Real(1)), ref);
+        pass &= run(ctx, scene, o, "matched", adaptive_k_counts(*scene, owned, o.n, 1, Real(1)), ref);
         if (sweep) {
+            run(ctx, scene, o, "projected", adaptive_k_counts(*scene, owned, o.n, 1, Real(1)), ref);
             run(ctx, scene, o, "balanced", adaptive_k_counts(*scene, owned, o.n, 2, Real(.6)), ref);
             run(ctx, scene, o, "aggressive", adaptive_k_counts(*scene, owned, o.n, 1, Real(.5)), ref);
         }
