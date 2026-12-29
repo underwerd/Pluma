@@ -25,7 +25,10 @@ void main() {
     uvec2 p = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(p, pc.cam.dims.xy))) return;
     uint i = p.y * pc.cam.dims.x + p.x;
-    vec3 L = vec3(rgb[3*i], rgb[3*i+1], rgb[3*i+2]);
+    // Demodulation precedes temporal neighborhood reads, so consume the
+    // native actor color here, without an intermediate packed RGB image.
+    uint offset = (has_motion == 2u ? 4u : 3u) * i;
+    vec3 L = vec3(rgb[offset], rgb[offset+1], rgb[offset+2]);
     uvec4 v = imageLoad(vis_img, ivec2(p));
     vec2 dims = vec2(pc.cam.dims.xy);
     vec3 ray = bolt_camera_ray_dir(pc.cam, p.x, p.y, 0.5 + jitter.x, 0.5 + jitter.y);
@@ -75,7 +78,7 @@ void main() {
         slope = min(0.05, length(d) * dot(ray, pc.cam.forward_tany.xyz) / max(-dot(face, ray), 1e-6));
     }
     vec2 delta = old.w > 0.0 ? (old.xy / old.w - now_ndc) * (0.5 * dims) + jitter - previous_jitter : -dims;
-    motion[i] = has_motion != 0u ? external_motion[i] : delta;
+    if (has_motion != 2u) motion[i] = has_motion != 0u ? external_motion[i] : delta;
     albedo_rough[i] = vec4(base, bypass ? -1.0 : roughness);
     normal_depth[i] = uvec4(packHalf2x16(n.xy), packHalf2x16(vec2(n.z, slope)),
                             floatBitsToUint(z), bypass ? BOLT_INVALID_ID : key);

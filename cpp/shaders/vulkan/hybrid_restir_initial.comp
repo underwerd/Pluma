@@ -1,7 +1,20 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_query : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #include "hybrid_restir_common.glsl"
+
+// The iteration word is available to the initial pass before the spatial loop.
+// Decide before this frame's draws, preserving the stratified marginal and
+// passing the actual M to both MIS stages. Pending shadows count as unoccluded.
+uint budget(uint i) {
+    if (pc.iteration == 0u || pc.max_history == 0u) return pc.candidates;
+    Reservoir old = previous[i];
+    float l = (old.visible_W < 0.0 ? old.W : old.visible_W) * old.target;
+    float hi = subgroupMax(l);
+    float range = hi - subgroupMin(l);
+    return (hi < 0.006 || (hi < 0.04 && range < 0.002)) ? pc.candidates / 2u : pc.candidates;
+}
 
 // Uniform area draws on a nearby strip can miss the small part subtending
 // almost all its solid angle. Sample the short coordinate as usual, then
@@ -51,11 +64,12 @@ void main() {
     uvec2 pixel = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(pixel, pc.cam.dims.xy))) return;
     uint i = index_of(pixel);
+    Reservoir r = empty_res(budget(i));
     PackedHit h = camera_hit(pixel);
-    Reservoir r = empty_res(pc.candidates);
     if (h.tri != BOLT_INVALID_ID) {
         Surface s = surface_at(unpack_hit(h, pc.cam), pixel);
         h.shading_normal = packSnorm4x8(vec4(s.n.diffuse, 0));
+        hits[i] = h;
         uint rng = stream(i, 0u);
         uint tile = stream(index_of(gl_WorkGroupID.xy), 6u);
         // An independent pilot estimates proximity to the emitting geometry.
@@ -93,9 +107,16 @@ void main() {
         }
         if (r.target > 0.0) {
             r.W = sum / (float(r.M) * r.target);
-            r.visible_W = r.W * visibility(s, lights[r.light], r.uv);
+            // In dim subgroups defer the sole visibility test to the final
+            // MIS winner. Reuse transports unshadowed W, even across tiles.
+            r.visible_W = -1.0;
+            if (r.M == pc.candidates) {
+                Light winner = lights[r.light];
+                r.visible_W = r.W * visibility(s.p, s.tri, s.plane, light_position(winner, r.uv), winner.triangle);
+            }
         }
+    } else {
+        hits[i] = h;
     }
-    hits[i] = h;
     initial[i] = r;
 }

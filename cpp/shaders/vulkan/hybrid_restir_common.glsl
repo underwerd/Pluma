@@ -3,6 +3,8 @@
 #include "common.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const bool opaque_scene = false;
+layout(constant_id = 1) const bool plain_diffuse = false;
 layout(binding = 0) uniform accelerationStructureEXT scene_tlas;
 layout(binding = 1, rgba32ui) uniform readonly uimage2D vis_img;
 layout(std430, binding = 2) readonly buffer Info { GpuSceneInfo info; };
@@ -123,7 +125,7 @@ PackedHit camera_hit(uvec2 pixel) {
     vec3 dir = bolt_camera_ray_dir(pc.cam, pixel.x, pixel.y, 0.5, 0.5);
     // The classic camera pass writes the nearest triangle without an alpha test.
     // Resolve cutouts only for these pixels, separately from the shadow-ray budget.
-    if (coverage(tri, bary) == 0.0) {
+    if (!opaque_scene && coverage(tri, bary) == 0.0) {
         rayQueryEXT q;
         float z = dot(dir, pc.cam.forward_tany.xyz);
         rayQueryInitializeEXT(q, scene_tlas, gl_RayFlagsNoOpaqueEXT, 0xff, pc.cam.eye_tanx.xyz,
@@ -171,7 +173,7 @@ Surface surface_at(Hit h, uvec2 pixel) {
         vec3 s = b.x * t.n0_u2.xyz + b.y * t.n1_v2.xyz + b.z * t.n2_area.xyz;
         if (dot(s, s) > 1e-12) n = normalize(s);
     }
-    if (m.tex0.y >= 0) {
+    if (!plain_diffuse && m.tex0.y >= 0) {
         vec4 tangent = b.x * t.t0_tw0 + b.y * t.t1_tw1 + b.z * t.t2_tw2;
         BoltTangentFrame tf = bolt_tangent_frame(n, tangent.xyz, tangent.w, t.p0_u0.xyz,
             t.p1_v0.xyz, t.p2_u1.xyz, uv0(t), uv1(t), uv2(t));
@@ -185,18 +187,19 @@ Surface surface_at(Hit h, uvec2 pixel) {
     s.ng = facing(h, pc.cam.eye_tanx.xyz);
     s.n = bolt_shading_normals(s.ng, n, s.wo);
     s.albedo = m.rho_metallic.rgb;
-    if (m.tex0.x >= 0) s.albedo *= texel(m.tex0.x, uv, true).rgb;
+    if (!plain_diffuse && m.tex0.x >= 0) s.albedo *= texel(m.tex0.x, uv, true).rgb;
     s.metallic = m.rho_metallic.w;
     s.roughness = m.emitted_roughness.w;
     s.glossy = (m.tex1.z & (MAT_FLAG_ROUGH_LAW | MAT_FLAG_GLTF)) != 0;
     s.coat = m.opacity_coat.z;
     s.coat_rough = m.opacity_coat.w;
-    if (m.tex0.w >= 0) s.coat *= texel(m.tex0.w, uv, false).r;
-    if (m.tex1.x >= 0) s.coat_rough *= texel(m.tex1.x, uv, false).g;
+    if (!plain_diffuse && m.tex0.w >= 0) s.coat *= texel(m.tex0.w, uv, false).r;
+    if (!plain_diffuse && m.tex1.x >= 0) s.coat_rough *= texel(m.tex1.x, uv, false).g;
     return s;
 }
 
 vec3 brdf(Surface s, vec3 wi) {
+    if (plain_diffuse) return bolt_lambert_eval(s.albedo, s.n.diffuse, wi);
     if (s.coat > 0.0)
         return bolt_coat_eval(s.coat, s.coat_rough, s.glossy, s.metallic, s.roughness, s.albedo,
                               bolt_frame_about_normal(s.n.glossy), s.wo, wi).f;
@@ -210,18 +213,33 @@ vec3 light_position(Light l, vec2 uv) {
     return l.origin + uv.x * l.edge_u + uv.y * l.edge_v;
 }
 
-float visibility(Surface s, Light l, vec2 uv) {
-    vec3 d = light_position(l, uv) - s.p;
+// Only the endpoints and exclusion IDs are needed during traversal.
+float visibility(vec3 origin, uint receiver, int plane, vec3 endpoint, int emitter) {
+    vec3 d = endpoint - origin;
     float r = length(d);
     float eps = max(1e-6, 1e-6 * info.aabb_min_radius.w);
     if (r <= 2.0 * eps) return 1.0;
+    // The open segment ends one scene epsilon before the sampled light.
+    vec3 dir = d / r;
+    float max_t = r - eps;
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene_tlas, gl_RayFlagsNoOpaqueEXT, 0xff, s.p, eps, d / r, r - eps);
+    if (opaque_scene) {
+        rayQueryInitializeEXT(q, scene_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                              0xff, origin, eps, dir, max_t);
+        while (rayQueryProceedEXT(q)) {}
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return 1.0;
+        uint id = uint(offsets[rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)]) +
+                  rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+        if (id != receiver && int(id) != emitter && (plane < 0 || tris[id].ids1.y != plane)) return 0.0;
+        // A grazing self-intersection may have hidden a real blocker.
+    }
+    rayQueryInitializeEXT(q, scene_tlas, gl_RayFlagsNoOpaqueEXT, 0xff, origin, eps, dir, max_t);
     float tr = 1.0;
     while (rayQueryProceedEXT(q)) {
         uint i = uint(offsets[rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)]) +
                  rayQueryGetIntersectionPrimitiveIndexEXT(q, false);
-        if (i == s.tri || int(i) == l.triangle || (s.plane >= 0 && tris[i].ids1.y == s.plane)) continue;
+        if (i == receiver || int(i) == emitter || (plane >= 0 && tris[i].ids1.y == plane)) continue;
+        if (opaque_scene) return 0.0;
         tr *= 1.0 - coverage(i, rayQueryGetIntersectionBarycentricsEXT(q, false));
         if (tr == 0.0) return 0.0;
     }
@@ -296,7 +314,7 @@ void merge_source(inout Merge m, Surface s, Reservoir src, float coin, bool test
     float b;
     float p = target_at(s, l, src.uv, b);
     if (p <= 0.0) return;
-    float tr = test_visibility ? visibility(s, l, src.uv) : -1.0;
+    float tr = test_visibility ? visibility(s.p, s.tri, s.plane, light_position(l, src.uv), l.triangle) : -1.0;
     float f = min(1.0, src.balance / b);
     if (test_visibility) f *= 0.05 + 0.95 * tr;
     float weight = float(src.M) * src.W * p * f;

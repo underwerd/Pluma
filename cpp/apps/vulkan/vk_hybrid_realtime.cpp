@@ -9,8 +9,9 @@
 // Usage:
 //   vk_hybrid_realtime [--device N] [--n N] [--K K] [--frames N] [--k-rounds K] [--g 1|2]
 //                      [--width W] [--height H] [--snapshot PATH] [--out DIR] [--validation]
-//                      [--with-restir] [scene]
+//                      [--with-restir] [--async-min-nnz N] [--no-actor] [scene]
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -43,6 +44,8 @@ namespace {
         int width = 1920, height = 1080;
         int frames = 60;
         int k_rounds = 2;
+        // At 40M nonzeros per frame, queue contention still outweighed overlap on RTX 3090.
+        uint64_t async_min_nnz = 50'000'000;
         int g = 1;
         bool validation = false;
         bool with_restir = false;
@@ -77,10 +80,19 @@ namespace {
             else if (a == "--validation") c.validation = true;
             else if (a == "--with-restir") c.with_restir = true;
             else if (a == "--no-actor") c.actor_enabled = false;
-            else if (a == "--help") {
+            else if (a == "--async-min-nnz") {
+                const auto value = next_s();
+                const auto end = value.data() + value.size();
+                const auto result = std::from_chars(value.data(), end, c.async_min_nnz);
+                if (result.ec != std::errc{} || result.ptr != end) {
+                    throw std::invalid_argument("expected an unsigned integer for " + a);
+                }
+            } else if (a == "--help") {
                 std::puts("vk_hybrid_realtime [--device N] [--n N] [--K K] [--frames N] [--k-rounds K] "
                           "[--g 1|2] [--width W] [--height H] [--snapshot PATH] [--out DIR] [--validation] "
-                          "[--with-restir] [--no-actor] [scene]");
+                          "[--with-restir] [--async-min-nnz N] [--no-actor] [scene]\n"
+                          "  --async-min-nnz counts F, G and H nonzeros across all rounds per frame.\n"
+                          "  Zero requests overlap for every solve with a separate compute family.");
                 std::exit(0);
             } else if (!a.starts_with('-')) {
                 c.scene = a;
@@ -163,6 +175,7 @@ int main(int argc, char** argv) try {
     ContextConfig cfg;
     cfg.device_index = cli.device;
     cfg.enable_validation = cli.validation;
+    cfg.request_async_compute = true;
     VkContext ctx(cfg);
     std::printf("[vk_hybrid_realtime] GPU=%s (device %d) validation=%d source=%s %dx%d frames=%d k=%d g=%d\n",
                 ctx.features().device_name.c_str(), cli.device, cli.validation ? 1 : 0,
@@ -269,6 +282,16 @@ int main(int argc, char** argv) try {
     const bool use_actor = cli.actor_enabled && (scene_name == "workshop" || scene_name == "enclosure");
 
     // 1. Runtime U8 Operator Packing + Amortized Multi-Frame GI Solver
+    const auto rounds = static_cast<uint32_t>(cli.k_rounds);
+    const uint64_t nnz = uint64_t(base_assets->total_nnz) + base_links->g_nnz + base_links->h_nnz;
+    // Compare per round to avoid overflowing the workload estimate on large inputs.
+    const uint64_t min_per_round = cli.async_min_nnz / rounds + (cli.async_min_nnz % rounds != 0);
+    const bool overlap = nnz >= min_per_round && ctx.async_queue() && ctx.async_queue_family() != ctx.queue_family();
+    std::printf("[vk_hybrid_realtime] async_solve=%d nnz_per_round=%llu async_min_nnz=%llu "
+                "graphics_family=%u compute_family=%u timestamp_ns=%g\n",
+                int(overlap), static_cast<unsigned long long>(nnz), static_cast<unsigned long long>(cli.async_min_nnz),
+                ctx.queue_family(), overlap ? ctx.async_queue_family() : ctx.queue_family(),
+                ctx.features().timestamp_period_ns);
     GpuU8OperatorAssets u8_assets(ctx, *base_assets, *base_links);
     AmortizedSolverGpu amortized(u8_assets, /*group_count=*/1, dyn_sources, /*response_rounds=*/0);
     amortized.step_frame(64, DynamicLightScale{{Colour{1, 1, 1}}, false}, /*restart=*/true);
@@ -312,11 +335,9 @@ int main(int argc, char** argv) try {
 
     // 3. Dynamic Articulated/Deforming Actor Hybrid Layer (zero-copy bound to FlightReaderGpu output!)
     std::unique_ptr<HybridDynamicActorGpu> actor;
-    std::unique_ptr<BridgePass> bridge;
     if (use_actor) {
         actor = std::make_unique<HybridDynamicActorGpu>(ctx, live_view, ro.vis);
         actor->bind_flight(amortized.flight_field(), flight_reader.output_rgb_buffer());
-        bridge = std::make_unique<BridgePass>(ctx, static_cast<uint32_t>(W), static_cast<uint32_t>(H));
     }
 
     // 4. Optional O(1) Many-Light ReSTIR DI
@@ -330,7 +351,7 @@ int main(int argc, char** argv) try {
 
     if (!cli.out_dir.empty()) fs::create_directories(cli.out_dir);
 
-    std::vector<double> t_gi, t_vis, t_flight, t_actor, t_bridge, t_denoise, t_restir, t_total;
+    std::vector<double> t_gi, t_vis, t_flight, t_actor, t_denoise, t_restir, t_total;
     GpuCamera prev_cam = cam0;
     PixelJitter prev_j = {0.0f, 0.0f};
     uint64_t bad_pixels = 0;
@@ -349,33 +370,41 @@ int main(int argc, char** argv) try {
         if (f >= cli.frames / 3 && f < (2 * cli.frames) / 3) gain = {0.28f, 0.58f, 0.92f};
         else if (f >= (2 * cli.frames) / 3) gain = {1.15f, 0.92f, 0.65f};
 
-        amortized.step_frame(static_cast<uint32_t>(cli.k_rounds), DynamicLightScale{{gain}, /*predict=*/false});
-        const FrameGpuTimes gi_ms = amortized.last_timing();
-
         const PixelJitter j = halton_jitter(static_cast<uint64_t>(f + 1));
         const GpuCamera cam = make_frame_camera(scene_name, live_view, default_cam, W, H, u);
         const GpuCamera clip_cam = jitter_visibility_camera(cam, j);
         const GpuCamera ray_cam = jitter_flight_camera(cam, j);
 
-        const double vis_ms = raster.render_camera_visibility(live_view, clip_cam, ro.vis);
-
-        double restir_ms = 0.0;
-        if (restir) {
-            HybridRestirOptions ropt;
-            ropt.candidates = 16;
-            ropt.neighbors = 3;
-            ropt.spatial_passes = 1;
-            ropt.seed = 11u + static_cast<uint32_t>(f);
-            ropt.reset_history = (step <= 0);
-            ropt.download_rgb = false;
-            restir_ms = restir->render(clip_cam, ropt).total_ms;
+        double vis_ms = 0.0, restir_ms = 0.0;
+        auto draw_room = [&] {
+            // Room visibility reads static geometry. Standalone DI uses the
+            // fixed proposal table and material reflectance, independent of GI.
+            vis_ms = raster.render_camera_visibility(live_view, clip_cam, ro.vis);
+            if (restir) {
+                HybridRestirOptions ropt;
+                ropt.candidates = 16;
+                ropt.neighbors = 3;
+                ropt.spatial_passes = 1;
+                ropt.seed = 11u + static_cast<uint32_t>(f);
+                ropt.reset_history = (step <= 0);
+                ropt.download_rgb = false;
+                restir_ms = restir->render(clip_cam, ropt).total_ms;
+            }
+        };
+        const DynamicLightScale lights{{gain}, false};
+        if (overlap) {
+            amortized.step_with_graphics(rounds, lights, draw_room);
+        } else {
+            amortized.step_frame(rounds, lights);
+            draw_room();
         }
 
         fopt.stream = 11ull + static_cast<uint64_t>(f) * 131ull;
         const auto fres = flight_reader.read(live_view, ray_cam, ro.vis, amortized.flight_field(), fopt);
 
+        // Flight already waits on the graphics queue after patch publication.
+        const FrameGpuTimes gi_ms = amortized.last_timing();
         double actor_ms = 0.0;
-        double bridge_ms = 0.0;
         if (use_actor) {
             const ActorPose pose = make_actor_pose(scene_name, u);
             auto scopes = actor->render(clip_cam, pose, /*reset_history=*/(step <= 0));
@@ -388,19 +417,19 @@ int main(int argc, char** argv) try {
             if (actor_ms == 0.0) {
                 for (const auto& s : scopes) actor_ms += s.milliseconds;
             }
-            bridge_ms = bridge->run(actor->output(), actor->motion());
         }
 
         HybridDenoiserInput din{
             live_view,
             ro.vis,
-            use_actor ? bridge->rgb_buf : flight_reader.output_rgb_buffer(),
+            use_actor ? actor->output() : flight_reader.output_rgb_buffer(),
             cam,
             prev_cam,
             j,
             prev_j,
-            use_actor ? &bridge->motion_buf : nullptr,
+            use_actor ? &actor->motion() : nullptr,
             nullptr,
+            use_actor,
         };
         HybridDenoiserOptions dopt;
         dopt.atrous_passes = 3;
@@ -412,12 +441,11 @@ int main(int argc, char** argv) try {
 
         if (step >= 0) {
             const double gi_tot = gi_ms.solve_step_gpu_ms + gi_ms.patch_update_gpu_ms;
-            const double frame_tot = gi_tot + vis_ms + fres.flight_gpu_ms + actor_ms + bridge_ms + dm.total_ms();
+            const double frame_tot = gi_tot + vis_ms + fres.flight_gpu_ms + actor_ms + dm.total_ms();
             t_gi.push_back(gi_tot);
             t_vis.push_back(vis_ms);
             t_flight.push_back(fres.flight_gpu_ms);
             t_actor.push_back(actor_ms);
-            t_bridge.push_back(bridge_ms);
             t_denoise.push_back(dm.total_ms());
             if (restir) t_restir.push_back(restir_ms);
             t_total.push_back(frame_tot);
@@ -443,23 +471,21 @@ int main(int argc, char** argv) try {
     const double med_vis = median(t_vis);
     const double med_flight = median(t_flight);
     const double med_actor = median(t_actor);
-    const double med_bridge = median(t_bridge);
     const double med_denoise = median(t_denoise);
     const double med_total = median(t_total);
     const double p95_total = p95(t_total);
 
-    std::printf("[vk_hybrid_realtime] === 1080p Real-Time Hybrid Engine Budget (%s, %d frames, solo GPU %d) ===\n",
-                scene_name.c_str(), cli.frames, cli.device);
+    std::printf("[vk_hybrid_realtime] === Hybrid pass timings (%s, %d frames, GPU %d) ===\n", scene_name.c_str(),
+                cli.frames, cli.device);
     std::printf("  Amortized U8 GI (k=%d + patch) : %7.3f ms\n", cli.k_rounds, med_gi);
     std::printf("  Classic VkRenderPass Room Vis  : %7.3f ms\n", med_vis);
     std::printf("  Flight Readout (g=%d)           : %7.3f ms\n", cli.g, med_flight);
-    std::printf("  Dynamic Actor (deform+BLAS+GI) : %7.3f ms (bridge: %.3f ms)\n", med_actor, med_bridge);
+    std::printf("  Dynamic Actor (deform+BLAS+GI) : %7.3f ms\n", med_actor);
     std::printf("  SVGF + 3-pass A-Trous + TAA    : %7.3f ms\n", med_denoise);
     if (restir) {
         std::printf("  [Standalone] ReSTIR DI (O(1))  : %7.3f ms\n", median(t_restir));
     }
-    std::printf("  TOTAL UNIFIED FRAME (median)   : %7.3f ms (%.1f FPS) | p95=%.3f ms | NaN/neg=%llu\n",
-                med_total, 1000.0 / std::max(med_total, static_cast<double>(1e-6)), p95_total,
+    std::printf("  TOTAL unified pass sum (no DI) : %7.3f ms | p95=%.3f ms | NaN/neg=%llu\n", med_total, p95_total,
                 static_cast<unsigned long long>(bad_pixels));
 
     if (bad_pixels != 0) throw std::runtime_error("non-finite or negative pixels detected");

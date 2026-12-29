@@ -20,6 +20,7 @@ namespace bolt::vk {
         bool reset_history = false;
         bool test_neighbors = false;  // optional extra visibility rays during spatial resampling
         bool download_rgb = false;    // render() only
+        bool adaptive_candidates = false;  // halve the budget in dim, stable subgroups
     };
 
     struct HybridRestirResult {

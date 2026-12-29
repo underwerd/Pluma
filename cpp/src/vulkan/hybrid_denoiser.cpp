@@ -28,6 +28,7 @@ namespace bolt::vk {
             uint32_t width, height, reset;
             float alpha;
             PixelJitter correction;
+            uint32_t packed_actor;
         };
         struct Atrous {
             uint32_t width, height, stride, final_pass;
@@ -38,7 +39,7 @@ namespace bolt::vk {
             uint32_t width, height;
             float alpha, gamma;
         };
-        static_assert(offsetof(Frame, has_motion) == 96 && sizeof(Temporal) == 24 && sizeof(Atrous) == 28 &&
+        static_assert(offsetof(Frame, has_motion) == 96 && sizeof(Temporal) == 28 && sizeof(Atrous) == 28 &&
                       sizeof(Taa) == 16);
 
         constexpr auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -53,8 +54,8 @@ namespace bolt::vk {
 
         void bind_buffers(VkDevice device, VkDescriptorSet set, uint32_t first,
                           std::initializer_list<const GpuBuffer*> buffers) {
-            std::array<VkDescriptorBufferInfo, 9> infos{};
-            std::array<VkWriteDescriptorSet, 9> writes{};
+            std::array<VkDescriptorBufferInfo, 10> infos{};
+            std::array<VkWriteDescriptorSet, 10> writes{};
             uint32_t i = 0;
             for (const auto* buf : buffers) {
                 infos.at(i) = {buf->handle, 0, buf->size};
@@ -71,8 +72,14 @@ namespace bolt::vk {
 
         void barrier(VkCommandBuffer cmd, VkPipelineStageFlags from, VkPipelineStageFlags to) {
             VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-            b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            if (from & VK_PIPELINE_STAGE_TRANSFER_BIT) {
+                b.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+            }
+            if (to & VK_PIPELINE_STAGE_TRANSFER_BIT) {
+                b.dstAccessMask |= VK_ACCESS_TRANSFER_READ_BIT;
+            }
             vkCmdPipelineBarrier(cmd, from, to, 0, 1, &b, 0, nullptr, 0, nullptr);
         }
 
@@ -138,7 +145,7 @@ namespace bolt::vk {
             };
             // Flight's shared push block is 112 bytes. Only its camera is used.
             gbuffer = make("hybrid_gbuffer.comp.spv", layout, 112);
-            temporal = make("hybrid_svgf_temporal.comp.spv", buffers_layout(9), sizeof(Temporal));
+            temporal = make("hybrid_svgf_temporal.comp.spv", buffers_layout(10), sizeof(Temporal));
             wavelet = make("hybrid_svgf_atrous.comp.spv", buffers_layout(5), sizeof(Atrous));
             taa = make("hybrid_taa.comp.spv", buffers_layout(4), sizeof(Taa));
             wave_sets[0] = wavelet.desc_set;
@@ -205,9 +212,10 @@ namespace bolt::vk {
             const auto fits = [pixels](const GpuBuffer& b, unsigned bytes) {
                 return b.handle && b.size / bytes >= pixels;
             };
-            if (!pixels || !v.vis_image.view || !v.depth_image.view ||
-                v.width != in.camera.width || v.height != in.camera.height ||
-                !fits(in.radiance, 12) || (in.motion && !fits(*in.motion, 8)) || (in.direct && !fits(*in.direct, 12)))
+            if (!pixels || !v.vis_image.view || !v.depth_image.view || v.width != in.camera.width ||
+                v.height != in.camera.height || !fits(in.radiance, in.packed_actor ? 16 : 12) ||
+                (in.packed_actor && !in.motion) || (in.motion && !fits(*in.motion, in.packed_actor ? 4 : 8)) ||
+                (in.direct && !fits(*in.direct, 12)))
                 throw std::invalid_argument("invalid denoiser input or camera extent");
             if ((o.atrous_passes != 3 && o.atrous_passes != 4) || !(o.alpha_min > 0 && o.alpha_min <= 1) ||
                 !(o.taa_alpha > 0 && o.taa_alpha <= 1) || !(o.sigma_n > 0 && o.sigma_l > 0 && o.taa_gamma > 0) ||
@@ -220,7 +228,8 @@ namespace bolt::vk {
             // Invalidate history independently of motion extraction. Consumers
             // still need the supplied projection on a lighting edit or cut.
             Frame data{has_previous ? in.previous_camera : in.camera, in.jitter,
-                       has_previous ? in.previous_jitter : in.jitter, in.motion != nullptr};
+                       has_previous ? in.previous_jitter : in.jitter,
+                       in.packed_actor ? 2u : uint32_t(in.motion != nullptr)};
             std::memcpy(frame.mapped, &data, sizeof(data));
             current ^= 1u;
             const auto& h = history[current];
@@ -238,8 +247,9 @@ namespace bolt::vk {
                          {&s.info_buf, &s.tri_meta, &s.materials, &s.textures, &s.texels, &s.srgb_lut});
             bind_buffers(d, gbuffer.desc_set, 33, {&frame, &in.radiance, in.motion ? in.motion : &frame,
                                                  &albedo, &h.geom, &motion, &signal});
-            bind_buffers(d, temporal.desc_set, 0, {&h.geom, &old.geom, &signal, &motion, &old.color,
-                                                   &old.moments, &h.color, &h.moments, &footprint});
+            bind_buffers(d, temporal.desc_set, 0,
+                         {&h.geom, &old.geom, &signal, &motion, &old.color, &old.moments, &h.color, &h.moments,
+                          &footprint, in.packed_actor ? in.motion : &frame});
             for (unsigned i = 0; i < wave_sets.size(); ++i)
                 bind_buffers(d, wave_sets[i], 0, {&h.geom, &albedo, i ? &ping[(i-1) & 1] : &h.color,
                                                  &ping[i & 1], in.direct ? in.direct : &frame});
@@ -249,7 +259,7 @@ namespace bolt::vk {
         void dispatch(VkCommandBuffer cmd, const HybridDenoiserInput& in, const HybridDenoiserOptions& o,
                       bool measure) {
             constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-            constexpr auto all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
             auto begin = [&](const char* name, VkPipelineStageFlagBits stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) {
                 return measure ? profiler.begin(cmd, name, stage) : 0u;
             };
@@ -264,15 +274,22 @@ namespace bolt::vk {
             };
             if (measure) profiler.reset(cmd);
             auto id = begin("gbuffer", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-            barrier(cmd, all, compute);
+            // The actor publishes its packed outputs and both attachments to compute.
+            if (!in.packed_actor) {
+                barrier(cmd, compute | transfer, compute);
+            }
             launch(gbuffer, gbuffer.desc_set, in.camera);
             barrier(cmd, compute, compute);
             end(id);
 
             id = begin("temporal");
             launch(temporal, temporal.desc_set,
-                   Temporal{width, height, reset, o.alpha_min,
-                            {in.previous_jitter[0] - in.jitter[0], in.previous_jitter[1] - in.jitter[1]}});
+                   Temporal{width,
+                            height,
+                            reset,
+                            o.alpha_min,
+                            {in.previous_jitter[0] - in.jitter[0], in.previous_jitter[1] - in.jitter[1]},
+                            in.packed_actor});
             barrier(cmd, compute, compute);
             end(id);
 
@@ -287,7 +304,7 @@ namespace bolt::vk {
 
             id = begin("taa");
             launch(taa, taa.desc_set, Taa{width, height, o.taa_alpha, o.taa_gamma});
-            barrier(cmd, compute, all);
+            barrier(cmd, compute, compute | transfer);
             end(id);
         }
     };

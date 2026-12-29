@@ -36,10 +36,20 @@ namespace bolt::vk {
         }
 
         // Only executed during setup. The scene retains host triangle metadata but no lamp/material mirrors.
-        std::vector<Light> gather_lights(const VkContext& ctx, const GpuScene& scene) {
+        std::vector<Light> gather_lights(const VkContext& ctx, const GpuScene& scene,
+                                         std::array<VkBool32, 2>& specialization) {
             const auto& info = scene.info;
-            const auto materials =
-                read_table<GpuMaterial>(ctx, scene.materials, info.area_light_count ? info.material_count : 0);
+            const auto materials = read_table<GpuMaterial>(ctx, scene.materials, info.material_count);
+            // Opacity modes are immutable under relighting. Include mask and blend,
+            // even if the current camera sees only opaque surfaces.
+            specialization[0] = std::all_of(materials.begin(), materials.end(),
+                                            [](const GpuMaterial& m) { return m.opacity_mode == 0; });
+            // Eliminate texture and glossy BRDF temporaries from every candidate
+            // on untextured diffuse scenes. Smooth vertex normals remain active.
+            specialization[1] = std::all_of(materials.begin(), materials.end(), [](const GpuMaterial& m) {
+                constexpr int rough_or_gltf = (1 << 2) | (1 << 3);
+                return !(m.flags & rough_or_gltf) && m.coat_factor == 0 && m.normal_texture < 0 && m.base_texture < 0;
+            });
             std::vector<Light> lights;
             for (const auto& a : read_table<GpuAreaLight>(ctx, scene.area_lights, info.area_light_count)) {
                 const auto& tri = scene.host_tri_meta.at(a.tri_idx);
@@ -130,11 +140,15 @@ namespace bolt::vk {
         };
         static_assert(sizeof(Push) == 128);
 
-        void barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst) {
-            VkMemoryBarrier mem{};
-            mem.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-            mem.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-            mem.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        constexpr auto read_write = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+
+        void barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkAccessFlags writes, VkPipelineStageFlags dst,
+                     VkAccessFlags accesses) {
+            VkMemoryBarrier mem{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mem.srcAccessMask = writes;
+            mem.dstAccessMask = accesses;
             vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &mem, 0, nullptr, 0, nullptr);
         }
 
@@ -192,7 +206,8 @@ namespace bolt::vk {
         if (pixels > props.limits.maxStorageBufferRange / 32)
             throw std::invalid_argument("ReSTIR image exceeds maxStorageBufferRange");
         try {
-            auto lights = gather_lights(ctx, scene);
+            std::array<VkBool32, 2> specialization{};
+            auto lights = gather_lights(ctx, scene, specialization);
             // A bright, occluded spot would otherwise win most samples below
             // a blocker. Keep the area proposal normalized on its own domain.
             // If it has no power, fall back to the original all-light proposal.
@@ -222,10 +237,12 @@ namespace bolt::vk {
                 hits_[i] = ctx.create_buffer(pixels * 16, storage, local);
                 history_res_[i] = ctx.create_buffer(pixels * 32, storage, local);
             }
+            const VkSpecializationMapEntry entries[]{{0, 0, sizeof(VkBool32)}, {1, sizeof(VkBool32), sizeof(VkBool32)}};
+            const VkSpecializationInfo spec{2, entries, sizeof(specialization), specialization.data()};
             const char* names[] = {"initial", "temporal", "spatial", "shade"};
             for (size_t i = 0; i < pipes_.size(); ++i) {
                 const auto path = ctx.shader_path(std::string("hybrid_restir_") + names[i] + ".comp.spv");
-                pipes_[i] = ctx.create_compute_pipeline(path, bindings(), sizeof(Push));
+                pipes_[i] = ctx.create_compute_pipeline(path, bindings(), sizeof(Push), &spec);
             }
             // Identical layouts allow every pipeline to share either parity's immutable set.
             for (int i = 0; i < 2; ++i) {
@@ -266,10 +283,12 @@ namespace bolt::vk {
         // the alias table, represented probability and light type are still valid.
         const VkDeviceSize offset = (light_count_ - point_pmf_.size() + index) * sizeof(Light);
         ctx_.immediate_submit([&](VkCommandBuffer cmd) {
-            barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-            vkCmdUpdateBuffer(cmd, lights_.handle, offset + offsetof(Light, origin), sizeof(lamp.position), lamp.position);
-            vkCmdUpdateBuffer(cmd, lights_.handle, offset + offsetof(Light, energy), sizeof(lamp.intensity), lamp.intensity);
-            barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            barrier(cmd, compute | transfer, VK_ACCESS_TRANSFER_WRITE_BIT, transfer, VK_ACCESS_TRANSFER_WRITE_BIT);
+            vkCmdUpdateBuffer(cmd, lights_.handle, offset + offsetof(Light, origin), sizeof(lamp.position),
+                              lamp.position);
+            vkCmdUpdateBuffer(cmd, lights_.handle, offset + offsetof(Light, energy), sizeof(lamp.intensity),
+                              lamp.intensity);
+            barrier(cmd, transfer, VK_ACCESS_TRANSFER_WRITE_BIT, compute, VK_ACCESS_SHADER_READ_BIT);
         });
         history_ = false;
     }
@@ -281,12 +300,14 @@ namespace bolt::vk {
             !(o.light_scale >= 0 && std::isfinite(o.light_scale)) || o.max_history > (1u << 24))
             throw std::invalid_argument("Invalid ReSTIR camera or options");
         const bool reuse = o.temporal && history_ && !o.reset_history && o.max_history > 0;
-        Push pc{camera,      frame_,           o.seed, sampled_count_, o.candidates,  reuse ? o.max_history : 0u,
-                o.neighbors, o.spatial_passes, 0,      o.radius,       o.light_scale, o.temporal,
+        Push pc{camera,          frame_,           o.seed,
+                sampled_count_,  o.candidates,     reuse ? o.max_history : 0u,
+                o.neighbors,     o.spatial_passes, o.adaptive_candidates,
+                o.radius,        o.light_scale,    o.temporal,
                 o.test_neighbors};
-        constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        constexpr auto all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        barrier(cmd, all, compute);
+        // Room attachment writes are published by the render pass dependency.
+        barrier(cmd, compute | transfer, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, compute,
+                read_write);
         uint32_t total = 0;
         if (profiler) {
             profiler->reset(cmd);
@@ -300,7 +321,15 @@ namespace bolt::vk {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
             vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             vkCmdDispatch(cmd, (width_ + 7) / 8, (height_ + 7) / 8, 1);
-            barrier(cmd, compute, compute);
+            if (index == 1) {
+                // Temporal is the final reader of the old camera. Update it in
+                // parallel with spatial reuse and shade after this dependency.
+                barrier(cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute | transfer,
+                        read_write | VK_ACCESS_TRANSFER_WRITE_BIT);
+                vkCmdUpdateBuffer(cmd, prev_camera_.handle, 0, sizeof(camera), &camera);
+            } else if (index != 3) {
+                barrier(cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute, read_write);
+            }
             if (profiler)
                 profiler->end(cmd, id);
         };
@@ -310,11 +339,8 @@ namespace bolt::vk {
         for (pc.iteration = 0; pc.iteration < o.spatial_passes; ++pc.iteration)
             run(2, "spatial");
         run(3, "shade");
-        // Order the camera overwrite after all previous reads, even across recorded frames.
-        barrier(cmd, all, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        if (o.temporal)
-            vkCmdUpdateBuffer(cmd, prev_camera_.handle, 0, sizeof(camera), &camera);
-        barrier(cmd, compute | VK_PIPELINE_STAGE_TRANSFER_BIT, all);
+        barrier(cmd, compute | transfer, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, compute | transfer,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
         if (profiler)
             profiler->end(cmd, total);
         history_ = o.temporal;

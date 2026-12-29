@@ -6,17 +6,20 @@ layout(push_constant) uniform Params {
     uint reset;
     float alpha_min;
     vec2 jitter_correction; // previous - current, for the resolved TAA grid
+    uint packed_actor;
 } pc;
 
 layout(std430, binding = 0) readonly buffer Geometry { uvec4 geom[]; };
 layout(std430, binding = 1) readonly buffer PreviousGeometry { uvec4 old_geom[]; };
 layout(std430, binding = 2) readonly buffer Signal { vec4 irradiance[]; };
-layout(std430, binding = 3) readonly buffer Motion { vec2 motion[]; };
+layout(std430, binding = 3) buffer Motion { vec2 motion[]; };
 layout(std430, binding = 4) readonly buffer OldColor { vec4 old_color[]; };
 layout(std430, binding = 5) readonly buffer OldMoments { vec4 old_stats[]; };
 layout(std430, binding = 6) writeonly buffer Color { vec4 color_var[]; };
 layout(std430, binding = 7) writeonly buffer Moments { vec4 stats[]; };
 layout(std430, binding = 8) writeonly buffer Footprint { uvec2 taps[]; };
+
+layout(std430, binding = 9) readonly buffer PackedMotion { uint actor_motion[]; };
 
 const vec3 luma = vec3(0.2126, 1.0 - 0.2126 - 0.0722, 0.0722);
 int index_of(ivec2 p) { return p.y * pc.size.x + p.x; }
@@ -31,10 +34,14 @@ void main() {
     if (any(greaterThanEqual(p, pc.size))) return;
     int i = index_of(p);
     uvec4 g = geom[i];
+    // Keep motion in registers for reprojection. Publish the dense diagnostic
+    // alongside the other stores on both the bypass and filtered paths.
+    vec2 delta = pc.packed_actor != 0u ? unpackHalf2x16(actor_motion[i]) : motion[i];
     vec4 signal = irradiance[i];
     float lum = dot(signal.rgb, luma);
     vec2 m = vec2(lum, lum * lum);
     if (g.w == 0xffffffffu) {
+        if (pc.packed_actor != 0u) motion[i] = delta;
         color_var[i] = vec4(signal.rgb, 0.0);
         stats[i] = vec4(m, 1.0, 0.0);
         taps[i] = uvec2(0);
@@ -42,7 +49,7 @@ void main() {
     }
 
     vec3 n = normal(g);
-    vec2 q = vec2(p) + motion[i];
+    vec2 q = vec2(p) + delta;
     vec3 history = vec3(0.0), moments = vec3(0.0);
     float weight = 0.0;
     uvec2 footprint = uvec2(0);
@@ -122,6 +129,7 @@ void main() {
     float variance = max(m.y - m.x * m.x, 0.0);
     if (len < 4.0) variance = max(variance, local_var * (4.0 / len));
     color_var[i] = vec4(color, variance);
+    if (pc.packed_actor != 0u) motion[i] = delta;
     stats[i] = vec4(m, len, weight);
     taps[i] = len > 1.0 ? footprint : uvec2(0);
 }
