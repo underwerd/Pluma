@@ -103,6 +103,7 @@ namespace {
         auto ops = full.build(cells, assembled, builder, carrier, channels, true, false);
         const Real build = ms(start);
         const auto s = full.stats();
+        const auto builder_bytes = full.bytes();
         require(!s.fault && s.max_column <= Real(1.0001), "Operator passivity");
         std::printf("built scene=%s policy=%s nnz=%u build=%.4f bytes=%llu sent=%.9g\n", name, policy.c_str(), s.terms,
                     build, static_cast<unsigned long long>(full.bytes()), s.max_column);
@@ -163,6 +164,14 @@ namespace {
             start = Clock::now();
             v.cpu = pack_solver_matrix(ctx, raw, fmt, audit, &light.relation);
             Real pack = ms(start);
+            // Keep allocation pressure equal for paired timings. In the correctness
+            // run exercise Flight after the raw operator and scratch have gone.
+            if (!timing && fmt == MatrixCompression::U8Delta16) {
+                full.release_build_storage();
+                require(full.bytes() < builder_bytes, "Build storage was not released");
+                std::printf("retained scene=%s policy=%s bytes=%llu\n", name, policy.c_str(),
+                            static_cast<unsigned long long>(full.bytes()));
+            }
             GpuSolveOptions config;
             config.keep_gpu_buffers = false;
             if (timing) {
@@ -200,8 +209,8 @@ namespace {
                 "builder=%llu matrix=%llu links=%llu payload=%llu escapes=%u sent=%.9g peak=%.9g peak_h=%.9g "
                 "peak_fg=%.9g "
                 "rounds=%d change=%.8g gpu=%.6f spmv=%.6f wall=%.6f bad=%zu l2=%.9g psnr=%.7g mean=%.8g ok=%d\n",
-                name, policy.c_str(), label, hist[1], hist[2], hist[4], raw.unknown_count, raw.total_nnz, v.links.h_nnz,
-                v.links.g_nnz, build, pack, static_cast<unsigned long long>(full.bytes()),
+                name, policy.c_str(), label, hist[1], hist[2], hist[4], v.cpu.unknown_count, v.cpu.total_nnz,
+                v.links.h_nnz, v.links.g_nnz, build, pack, static_cast<unsigned long long>(builder_bytes),
                 static_cast<unsigned long long>(v.cpu.vram_bytes), static_cast<unsigned long long>(v.links.vram_bytes),
                 static_cast<unsigned long long>(audit.payload_bytes), audit.escapes, s.max_column, audit.max_column,
                 peak_h, audit.max_with_relation, solved.rounds, solved.last_change, solved.total_gpu_ms,
