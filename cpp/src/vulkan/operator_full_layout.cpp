@@ -1,6 +1,8 @@
 #include "operator_full_layout.hpp"
 #include "bolt/core/numerics.hpp"
 #include <algorithm>
+#include <numeric>
+#include <span>
 #include <unordered_set>
 
 namespace bolt::vk::full {
@@ -10,7 +12,14 @@ namespace bolt::vk::full {
         if (!entries || g.K > 4 || set.sigma() != 0) {
             throw std::invalid_argument("Unsupported formula batch");
         }
-        bindings.at(&e - entries) = {&g, origin, &pieces, &set};
+        size_t cell = 0;
+        while (cell < bindings.size() && &entries[cell] != &e) {
+            ++cell;
+        }
+        if (cell == bindings.size()) {
+            throw std::logic_error("Formula batch is bound to a different assembly");
+        }
+        bindings[cell] = {&g, origin, &pieces, &set};
         auto op = std::make_shared<bolt::detail::Operator>();
         op->part.sets.push_back({"patches", set.leaving_count(), 1});
         SourceVector source;
@@ -69,11 +78,29 @@ namespace bolt::vk::full {
             }
         }
         const auto& num = assembly.numbering;
-        for (U c = 0; c < scene.regions.size(); c++) {
-            const auto& binding = bindings.at(c);
+        size_t surfaces = 0, sides = 0, parts = 0, states = 0, windows = 0;
+        if (bindings.size() < scene.regions.size()) {
+            throw std::logic_error("Expected one binding per region");
+        }
+        for (U c = 0; c < scene.regions.size(); ++c) {
+            const auto& binding = bindings[c];
             if (!binding.patches) {
                 throw std::logic_error("Missing formula cell in batch");
             }
+            surfaces += binding.pieces->size();
+            sides += binding.patches->count();
+            parts += binding.patches->fragments().size();
+            states += entries[c].in_count() + binding.patches->leaving_count();
+            windows += entries[c].pieces.size();
+        }
+        pieces.reserve(surfaces);
+        patches.reserve(sides);
+        fragments.reserve(parts);
+        nodes.reserve(states);
+        points.reserve(5 * sides + 10 * windows);
+        jobs.reserve(8 * states);
+        for (U c = 0; c < scene.regions.size(); ++c) {
+            const auto& binding = bindings[c];
             const auto& g = *binding.geometry;
             const auto& set = *binding.patches;
             const auto& owned = *binding.pieces;
@@ -98,12 +125,19 @@ namespace bolt::vk::full {
                 lo = 0;
             }
             heads.resize(head_base + (hi - lo), -1);
-            std::vector<std::vector<int>> by_piece(owned.size());
             const auto& fr = set.fragments();
-            std::vector<int> index(fr.size());
-            for (size_t i = 0; i < fr.size(); i++) {
-                by_piece[fr[i].piece].push_back(i);
+            std::vector<U> offset(owned.size() + 1);
+            for (const auto& a : fr) {
+                ++offset[a.piece];
             }
+            std::partial_sum(offset.begin(), offset.end(), offset.begin());
+            std::vector<int> index(fr.size()), ids(fr.size());
+            for (size_t i = fr.size(); i > 0; --i) {
+                ids[--offset[fr[i - 1].piece]] = i - 1;
+            }
+            auto by_piece = [&](U j) {
+                return std::span<const int>(ids).subspan(offset[j], offset[j + 1] - offset[j]);
+            };
             for (U j = 0; j < owned.size(); j++) {
                 const auto& p = owned[j];
                 U t = tri[p.triangle];
@@ -114,11 +148,11 @@ namespace bolt::vk::full {
                     head = size32(pieces);
                 }
                 U start = size32(fragments);
-                for (int f : by_piece[j]) {
+                for (int f : by_piece(j)) {
                     const auto& a = fr[f];
                     index[f] = size32(fragments);
                     U clip = size32(planes);
-                    if (by_piece[j].size() > 1) {
+                    if (by_piece(j).size() > 1) {
                         clip_planes(planes, a.poly, p.frame.m, a.centroid);
                     }
                     auto patch = [&](int id) { return id < 0 ? -1 : int(patch_base) + id; };
@@ -190,9 +224,9 @@ namespace bolt::vk::full {
                     }
                     centre = (Real(1) / p.size()) * centre;
                     int id = -1;
-                    int pc = set.in_face_piece(j, centre);
+                    int pc = holes.empty() ? -1 : set.in_face_piece(j, centre);
                     if (pc >= 0) {
-                        for (int f : by_piece[pc]) {
+                        for (int f : by_piece(pc)) {
                             if (fr[f].entry_piece == int(j) && holds_half_open(fr[f].st, centre)) {
                                 id = index[f];
                                 break;
