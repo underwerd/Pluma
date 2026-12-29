@@ -14,6 +14,7 @@ namespace bolt::vk {
         uint32_t capacity, waves, transport_samples, photons, crossings;
         uint32_t cold_rounds, warm_rounds, gather;
         uint64_t stream;
+        uint32_t source_batches = 1;
     };
 
     // Offsets into the immutable device buffer are in 32-bit words. Rows are

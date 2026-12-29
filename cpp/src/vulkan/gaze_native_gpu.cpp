@@ -136,8 +136,9 @@ namespace bolt::vk {
             if (!counts.capacity || counts.capacity > CAP || counts.waves < 3 || counts.waves > 4 ||
                 counts.warm_rounds < 2 || counts.warm_rounds > 8 || !counts.cold_rounds ||
                 (counts.cold_rounds | counts.warm_rounds) % 2 || !counts.crossings || !counts.photons ||
-                counts.photons > 4194304 || !counts.transport_samples || counts.transport_samples > 512 ||
-                !counts.gather || !ctx.features().shader_atomic_float || !scene.region_tlas || !scene.scene_tlas) {
+                !counts.source_batches || counts.source_batches > 32 || counts.photons > 4194304 ||
+                !counts.transport_samples || counts.transport_samples > 512 || !counts.gather ||
+                !ctx.features().shader_atomic_float || !scene.region_tlas || !scene.scene_tlas) {
                 throw std::invalid_argument("invalid gaze counts, odd relaxation count or missing Vulkan capability");
             }
             pc.capacity = counts.capacity;
@@ -317,12 +318,19 @@ namespace bolt::vk {
             }
             timer.end(cmd, scope);
             scope = timer.begin(cmd, "sources");
-            dispatch(cmd, SOURCES, 0, 32, f.active);
-            for (pc.iteration = 0; pc.iteration < pc.limit; ++pc.iteration) {
-                if (pc.iteration) {
-                    dispatch(cmd, SOURCES, 1);
+            // The emitter and region data are immutable. Both source vectors
+            // stay resident alongside the operator until the graph changes.
+            if (update != GraphUpdate::Keep) {
+                pc.rays = counts.source_batches;
+                dispatch(cmd, SOURCES, 0, 32, f.active);
+                for (uint32_t batch = 0; batch < counts.source_batches; ++batch) {
+                    for (pc.iteration = 0; pc.iteration < pc.limit; ++pc.iteration) {
+                        if (pc.iteration || batch)
+                            dispatch(cmd, SOURCES, 1);
+                        dispatch(cmd, SOURCES, 2 + batch, pc.iteration ? 0 : (pc.samples + 127) / 128);
+                    }
                 }
-                dispatch(cmd, SOURCES, 2, pc.iteration ? 0 : (pc.samples + 127) / 128);
+                pc.rays = counts.transport_samples;
             }
             timer.end(cmd, scope);
             scope = timer.begin(cmd, "solve");

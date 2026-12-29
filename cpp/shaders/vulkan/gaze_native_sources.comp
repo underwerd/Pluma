@@ -15,11 +15,12 @@ vec3 about(vec3 n,float z,float a) {
 }
 
 Path launch(uint index) {
-    uint seed=mixBits(index);
+    // In this pass rays counts batches and phase-2 selects the random stream.
+    uint seed=mixBits(index^mixBits(pc.phase-2));
     float pick=(index+rand01(seed))*lampCount()/pc.samples;
     uint i=min(uint(pick),lampCount()-1);
     if (fract(pick)>=table[i].threshold) i=table[i].other;
-    float pdf=table[i].probability*pc.samples;
+    float pdf=table[i].probability*pc.samples*pc.rays;
     bool analytic=i>=info.counts0.w && i<info.counts0.w+info.counts1.x+info.counts1.y+info.counts1.z;
     vec3 o,d,power;
     uint skip=BOLT_INVALID_ID, emitter=BOLT_INVALID_ID;

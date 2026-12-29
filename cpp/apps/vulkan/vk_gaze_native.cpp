@@ -21,7 +21,7 @@ using namespace bolt;
 namespace {
     constexpr auto USAGE = "vk_gaze_native --device N [--validation] [--then-cam EX,EY,EZ,TX,TY,TZ,FOV[,v]] "
                            "[--provider cpu|gpu] [--capacity N] [--waves N] [--transport N] [--photons N] [--crossings "
-                           "N] [--cold N] [--warm N] "
+                           "N] [--source-batches N] [--cold N] [--warm N] "
                            "[--n N] [--K N] [--g N] [--repeat N] [--dump DIR] SCENE WIDTH HEIGHT";
 
     int number(const std::string& s) {
@@ -58,6 +58,7 @@ namespace {
                                               {"--transport", &counts.transport_samples},
                                               {"--photons", &counts.photons},
                                               {"--crossings", &counts.crossings},
+                                              {"--source-batches", &counts.source_batches},
                                               {"--cold", &counts.cold_rounds},
                                               {"--warm", &counts.warm_rounds},
                                               {"--g", &counts.gather}};
@@ -159,9 +160,10 @@ namespace {
         builder.stream = counts.stream;
         builder.further_lines = 256;
         builder.private_places = true;
-        std::printf("native scene=%s device=%d validation=%d capacity=%u photons=%u transport=%u waves=%u g=%u\n",
-                    pos[0].c_str(), cfg.device_index, cfg.enable_validation, counts.capacity, counts.photons,
-                    counts.transport_samples, counts.waves, counts.gather);
+        std::printf(
+            "native scene=%s device=%d validation=%d capacity=%u photons=%u batches=%u transport=%u waves=%u g=%u\n",
+            pos[0].c_str(), cfg.device_index, cfg.enable_validation, counts.capacity, counts.photons,
+            counts.source_batches, counts.transport_samples, counts.waves, counts.gather);
         for (int run = 1; run <= repeat; ++run) {
             gaze::AssetStore store;
             gaze::World world(carrier, builder, store);
