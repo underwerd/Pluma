@@ -1,6 +1,10 @@
 #version 460
 #extension GL_EXT_ray_query : require
 #include "gaze_native_asset.glsl"
+#extension GL_EXT_shader_atomic_float : require
+#include "gaze_native_lamps.glsl"
+#include "gaze_native_deposit.glsl"
+#include "gaze_native_path.glsl"
 layout(local_size_x=128) in;
 
 vec2 samplePiece(Data a,uint h,inout uint seed) {
@@ -42,13 +46,36 @@ uvec2 traceEdge(Cell cell,uint id,uint i) {
     float angle = r==0 ? 0 : (abs(x)>abs(y) ? y/x : 2-x/y)*BOLT_PI/4;
     vec3 d = r*(cos(angle)*normalize(face.eu_vv.xyz)+sin(angle)*normalize(face.ev_area.xyz))+
              sqrt(max(0,1-r*r))*normal[f].xyz;
-    float t = pc.camera.up_zfar.w;
-    uint target = enterRegion(o,d,0,t,id);
-    if (target!=BOLT_INVALID_ID) {
-        uint row = entryAt(target,o+t*d,d);
-        if (row!=BOLT_INVALID_ID) {
-            uint slot = slotOf(faces[target].ids.x);
-            return uvec2(slot,row);
+    vec3 w=vec3(1);
+    uint prev=BOLT_INVALID_ID;
+    float lo=0;
+    for (uint depth=0;depth<pc.limit;++depth) {
+        float t=pc.camera.up_zfar.w;
+        uint target=enterRegion(o,d,lo,t,id);
+        if (target==BOLT_INVALID_ID) break;
+        id=faces[target].ids.x;
+        if (!demanded(id)) break;
+        if (ranges[id].pad0==0) {
+            uint row=entryAt(target,o+t*d,d);
+            if (row==BOLT_INVALID_ID) break;
+            uvec3 q=uvec3(clamp(w,vec3(0),vec3(1))*1023);
+            return uvec2(slotOf(id)|(row<<16),q.x|(q.y<<10)|(q.z<<20));
+        }
+        // A cell with only sharp interactions has no broad response.
+        // Continue a physical miss in the same direction, or follow its
+        // internal reflections and transmission before visiting more faces.
+        lo=t;
+        for(uint j=0;j<pc.limit;++j) {
+            vec2 bary;
+            float hi;
+            uint tri=endpoint(o,d,prev,hi,bary,seed);
+            if(tri==BOLT_INVALID_ID || tris[tri].ids0.y!=id) break;
+            vec3 hit=o+hi*d;
+            if(!turn(tri,bary,hi,d,w,seed)) return uvec2(BOLT_INVALID_ID);
+            o=hit;
+            prev=tri;
+            lo=0;
+            if (j+1==pc.limit) return uvec2(BOLT_INVALID_ID);
         }
     }
     return uvec2(BOLT_INVALID_ID);
@@ -58,7 +85,7 @@ uvec2 traceEdge(Cell cell,uint id,uint i) {
 // same destinations in the count and scatter passes to keep CSR compact.
 bool included(uvec2 dest) {
     if (dest.x==BOLT_INVALID_ID) return false;
-    return pc.iteration==0 || directory[slots[dest.x].x-1].w==pc.epoch;
+    return pc.iteration==0 || directory[slots[dest.x&65535].x-1].w==pc.epoch;
 }
 
 // Count, reserve tightly packed row spans, scatter. Each outgoing sample
@@ -67,6 +94,12 @@ void main() {
     uint id = frame.ids[gl_WorkGroupID.y];
     uint slot = slotOf(id);
     Cell c = assets[slot];
+    if(pc.phase==0 && gl_GlobalInvocationID.x==0) {
+        bool sharp=first[id]<first[id+1];
+        for(uint j=first[id];sharp && j<first[id+1];++j)
+            sharp=(materials[tris[j].ids0.x].tex1.z & (MAT_FLAG_MIRROR|MAT_FLAG_SMOOTH_GLASS))!=0;
+        ranges[id].pad0=uint(sharp);
+    }
     uint count = c.shape.x*((pc.phase==1 || pc.phase==3) ? pc.rays : 1);
     for (uint i=gl_GlobalInvocationID.x;i<count;i+=gl_NumWorkGroups.x*128) {
         if (pc.phase==0) c.rows.items[i]=uvec2(0);
@@ -76,7 +109,7 @@ void main() {
                 dest=traceEdge(c,id,i);
                 c.scratch.items[i]=dest;
             } else dest=c.scratch.items[i];
-            if (included(dest)) atomicAdd(assets[dest.x].rows.items[dest.y].y,1);
+            if (included(dest)) atomicAdd(assets[dest.x&65535].rows.items[dest.x>>16].y,1);
         }
         if (pc.phase==2) {
             uint n = c.rows.items[i].y;
@@ -86,9 +119,9 @@ void main() {
         if (pc.phase==3) {
             uvec2 dest = c.scratch.items[i];
             if(!included(dest)) continue;
-            Links dst = assets[dest.x].rows;
-            uint index = dst.items[dest.y].x+atomicAdd(dst.items[dest.y].y,1);
-            edges[index]=uvec2(slot,i/pc.rays);
+            Links dst = assets[dest.x&65535].rows;
+            uint index = dst.items[dest.x>>16].x+atomicAdd(dst.items[dest.x>>16].y,1);
+            edges[index]=uvec2(slot|((i/pc.rays)<<16),dest.y);
         }
     }
 }

@@ -45,7 +45,7 @@ void main() {
     }
     uint count = pc.phase==0 ? n : pc.phase==1 ? 2*n+m : c.atlas.y;
     if (pc.phase==2 && gl_GlobalInvocationID.x==0)
-        ranges[id]=GpuCellFieldRange(c.atlas.x,c.atlas.y,1,0);
+        ranges[id]=GpuCellFieldRange(c.atlas.x,c.atlas.y,1,ranges[id].pad0);
     uint lane=gl_SubgroupInvocationID%WIDTH;
     uint rowId=(gl_WorkGroupID.x*128+gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID)/WIDTH;
     for (uint i=rowId;i<count;i+=gl_NumWorkGroups.x*(128/WIDTH)) {
@@ -54,11 +54,13 @@ void main() {
             uvec2 row = c.rows.items[i];
             for(uint j=lane;j<row.y;j+=WIDTH) {
                 uvec2 e = edges[row.x+j];
-                Cell from = assets[e.x];
-                sum+=from.field.x[from.shape.x+e.y].rgb+from.field.x[2*from.shape.x+e.y].rgb;
+                Cell from = assets[e.x&65535];
+                uint bin=e.x>>16;
+                vec3 w=vec3(uvec3(e.y,e.y>>10,e.y>>20)&1023)/1023;
+                sum+=w*(from.field.x[from.shape.x+bin].rgb+from.field.x[2*from.shape.x+bin].rgb);
                 if (from.atlas.z!=0) {
-                    uint at=from.atlas.z+3*e.y;
-                    sum+=uintBitsToFloat(uvec3(from.data.words[at],from.data.words[at+1],from.data.words[at+2]));
+                    uint at=from.atlas.z+3*bin;
+                    sum+=w*uintBitsToFloat(uvec3(from.data.words[at],from.data.words[at+1],from.data.words[at+2]));
                 }
             }
             sum=reduceRow(sum)/pc.rays;
