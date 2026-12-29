@@ -40,18 +40,21 @@ namespace bolt::vk::native {
             if (!f.unknowns || !cell.callbacks.items.contains("arrival")) {
                 continue;
             }
-            auto read = [&](uint32_t offset, uint32_t length) {
+            std::vector<char> open;
+            auto read = [&](uint32_t offset, uint32_t length, bool with_mask = false) {
                 std::vector<full::Quad> data(length);
                 ctx.download_buffer(f.field, data.data(), 16ull * length, 16ull * offset);
                 std::vector<Colour> x;
                 x.reserve(length);
                 for (auto c : data) {
                     x.push_back({c[0], c[1], c[2]});
+                    if (with_mask)
+                        open.push_back(c[3] != 0);
                 }
                 return x;
             };
             auto x = read(4 * f.entries + 2 * f.unknowns, f.entries);
-            auto p = read(3 * f.entries, f.unknowns);
+            auto p = read(3 * f.entries, f.unknowns, true);
             std::vector<Colour> zero(p.size());
             for (size_t i = 0; i < p.size(); ++i) {
                 p[i] = p[i] + a.emitted_again.at(0).at(i);
@@ -67,72 +70,69 @@ namespace bolt::vk::native {
             v.products = &products;
             cell.callbacks.items.at("arrival").run(v);
             light.cells[f.id] = complement(products);
+            light.cells[f.id].open = std::move(open);
         }
         Carrier carrier(std::move(refs));
         return upload_flight_field(ctx, scene, carrier, {}, {}, &light, gpu);
     }
 
-    // The two vectors have disjoint global indices. Copy the active slot
-    // ranges into one device buffer, with no per-cell solution download.
-    inline void gpu_arrivals(FullBatch& batch, const std::map<int, NativeField>& fields, front::Complement& light) {
-        const auto& ctx = batch.ctx;
-        const auto& num = batch.assembly.numbering;
-        GpuSolveBuffers work{};
-        work.unknown_count = num.unknown_count;
-        work.u = ctx.create_buffer(16ull * num.unknown_count,
-                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        work.in_field = work.u;
+    // Only compact incident RGB reaches the existing chart constructor.
+    // Copy all active cells in one submission, without a global solution.
+    inline void gpu_arrivals(const VkContext& ctx, std::span<const NativeField> fields, front::Complement& light) {
+        size_t states = 0;
+        for (const auto& f : fields)
+            states += f.unknowns;
+        if (!states)
+            return;
+        // Readback is sequential. Prefer cached memory to a write-combined
+        // upload heap when a coherent cached type is available.
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties(ctx.physical_device(), &memory);
+        constexpr VkMemoryPropertyFlags required =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        constexpr auto preferred = required | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        VkMemoryPropertyFlags flags = required;
+        for (uint32_t j = 0; j < memory.memoryTypeCount; ++j) {
+            if ((memory.memoryTypes[j].propertyFlags & preferred) == preferred)
+                flags = preferred;
+        }
+        auto host = ctx.create_buffer(16ull * states, VK_BUFFER_USAGE_TRANSFER_DST_BIT, flags);
         try {
             ctx.immediate_submit([&](VkCommandBuffer cmd) {
-                VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-                memory.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-                memory.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-                auto sync = [&]() {
-                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                                         1, &memory, 0, nullptr, 0, nullptr);
-                };
-                sync();
-                vkCmdFillBuffer(cmd, work.u.handle, 0, VK_WHOLE_SIZE, 0);
-                sync();
-                for (size_t j = 0; j < batch.ids.size(); ++j) {
-                    auto it = fields.find(batch.ids[j]);
-                    if (it == fields.end()) {
+                storage_barrier(cmd);
+                size_t first = 0;
+                for (const auto& f : fields) {
+                    if (!f.unknowns)
                         continue;
-                    }
-                    const auto& f = it->second;
-                    VkBufferCopy ranges[] = {
-                        {16ull * (4 * f.entries + 2 * f.unknowns), 16ull * num.in_global[j].front(), 16ull * f.entries},
-                        {16ull * 3 * f.entries, 16ull * num.private_first[j].front(), 16ull * f.unknowns}};
-                    vkCmdCopyBuffer(cmd, f.field.handle, work.u.handle, f.unknowns ? 2 : 1, ranges);
+                    VkBufferCopy region{16ull * (6 * f.entries + 4 * f.unknowns), 16ull * first, 16ull * f.unknowns};
+                    vkCmdCopyBuffer(cmd, f.field.handle, host.handle, 1, &region);
+                    first += f.unknowns;
                 }
-                sync();
             });
-            // P9 checks host vector extents. With no host relation, only the
-            // device vectors participate in its reciprocal arrival dispatch.
-            GpuSolveResult result;
-            result.in_field.resize(num.unknown_count);
-            result.u.resize(num.unknown_count);
-            auto solution = batch.builder.flight(result, work, {}, {});
-            for (size_t j = 0; j < batch.ids.size(); ++j) {
-                int id = batch.ids[j];
-                if (!fields.contains(id)) {
-                    continue;
+            std::vector<full::Quad> flux(states);
+            std::memcpy(flux.data(), host.mapped, states * sizeof(full::Quad));
+            size_t j = 0;
+            for (const auto& f : fields) {
+                auto& r = light.cells[f.id];
+                r.given = f.unknowns != 0;
+                r.arriving.reserve(f.unknowns);
+                r.open.reserve(f.unknowns);
+                for (uint32_t i = 0; i < f.unknowns; ++i) {
+                    auto a = flux[j++];
+                    Colour x = f.op->inverse_area.at(i) * Colour{a[0], a[1], a[2]};
+                    if (!(x.x >= 0 && x.y >= 0 && x.z >= 0 && std::isfinite(x.x + x.y + x.z)))
+                        throw std::runtime_error("Invalid native arrival");
+                    r.arriving.push_back(x);
+                    r.open.push_back(a[3] != 0);
                 }
-                auto& rec = light.cells[id];
-                rec = complement(solution.products.at(j));
-                const auto& set = *batch.layout->bindings[j].patches;
-                for (int p = 0; p < set.count(); ++p) {
-                    if (!set.patch(p).uniform) {
-                        rec.leaving.resize(set.leaving_count());
-                        break;
-                    }
-                }
+                r.slopes.resize(2 * f.unknowns);
+                if (f.op->directional)
+                    r.leaving.resize(f.unknowns);
             }
         } catch (...) {
-            ctx.destroy_buffer(work.u);
+            ctx.destroy_buffer(host);
             throw;
         }
-        ctx.destroy_buffer(work.u);
+        ctx.destroy_buffer(host);
     }
 }  // namespace bolt::vk::native

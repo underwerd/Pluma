@@ -43,7 +43,10 @@ void main() {
         }
         return;
     }
-    uint count = pc.phase==0 ? n : pc.phase==1 ? 2*n+m : c.atlas.y;
+    // The device provider stores pairs of row bounds and scalar
+    // reciprocal rows. The measured provider keeps its original CSR.
+    bool deviceRows=c.shape.w!=0;
+    uint count = pc.phase==0 ? n : pc.phase==1 ? 2*n+m : deviceRows ? m : c.atlas.y;
     if (pc.phase==2 && gl_GlobalInvocationID.x==0)
         ranges[id]=GpuCellFieldRange(c.atlas.x,c.atlas.y,1,ranges[id].pad0);
     uint lane=gl_SubgroupInvocationID%WIDTH;
@@ -54,9 +57,11 @@ void main() {
             uvec2 row = c.rows.items[i];
             for(uint j=lane;j<row.y;j+=WIDTH) {
                 uvec2 e = edges[row.x+j];
-                Cell from = assets[e.x&65535];
+                Cell from = assets[e.x&255];
                 uint bin=e.x>>16;
-                vec3 w=vec3(uvec3(e.y,e.y>>10,e.y>>20)&1023)/1023;
+                uint exponent=(e.x>>8)&255;
+                vec3 w=exponent==0 ? vec3(uintBitsToFloat(e.y)) :
+                    vec3(uvec3(e.y,e.y>>10,e.y>>20)&1023)*(uintBitsToFloat(exponent<<23)/512);
                 sum+=w*(from.field.x[from.shape.x+bin].rgb+from.field.x[2*from.shape.x+bin].rgb);
                 if (from.atlas.z!=0) {
                     uint at=from.atlas.z+3*bin;
@@ -71,13 +76,15 @@ void main() {
         } else {
             bool surface = pc.phase==2;
             uint row = surface ? 2*n+m+i : i;
-            uint begin = c.data.words[c.shape.w+row], end = c.data.words[c.shape.w+row+1];
-            uint stride=surface ? 4 : 2;
+            uint header=c.shape.w+row*(deviceRows ? 2 : 1);
+            uint begin=c.data.words[header],end=c.data.words[header+1];
+            uint stride=surface && !deviceRows ? 4 : 2;
+            uint base=surface && deviceRows ? c.data.words[c.shape.w-1] : c.base.x;
             for (uint j=begin+stride*lane; j<end; j+=stride*WIDTH) {
-                uint t = c.base.x+j;
+                uint t = base+j;
                 uint w = c.data.words[t];
                 uint col = surface ? w : w&65535;
-                vec3 weight = surface ?
+                vec3 weight = surface && deviceRows ? vec3(uintBitsToFloat(c.data.words[t+1])) : surface ?
                     uintBitsToFloat(uvec3(c.data.words[t+1],c.data.words[t+2],c.data.words[t+3])) :
                     vec3(unpackHalf2x16(w).y,unpackHalf2x16(c.data.words[t+1]));
                 if (surface && col==BOLT_INVALID_ID) {
@@ -91,8 +98,9 @@ void main() {
             sum=reduceRow(sum);
             if (lane!=0) continue;
             if (!surface && i>=2*n) sum+=field.x[5*n+2*m+(i-2*n)].rgb;
-            if (surface) patches[c.atlas.x+i].irradiance_pad=vec4(sum,0);
-            else field.x[n+i+(i>=2*n ? (1-(pc.iteration&1))*m : 0)]=vec4(sum,0);
+            if (surface && deviceRows) field.x[6*n+4*m+i].rgb=sum;
+            else if (surface) patches[c.atlas.x+i].irradiance_pad=vec4(sum,0);
+            else field.x[n+i+(i>=2*n ? (1-(pc.iteration&1))*m : 0)].rgb=sum;
         }
         if(any(isnan(sum)) || any(isinf(sum)) || any(lessThan(sum,vec3(0)))) atomicOr(frame.faults,4);
     }

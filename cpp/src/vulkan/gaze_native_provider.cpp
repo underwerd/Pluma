@@ -62,6 +62,18 @@ namespace bolt::vk {
                 store(patch.normal, placement.to_world_direction(place.normal));
                 store(patch.u_axis, placement.to_world_direction(place.u));
                 store(patch.v_axis, placement.to_world_direction(place.v));
+                // Measured supports have no face index. Recover boundary
+                // membership from the local plane and oriented normal.
+                for (const auto& face : a.bound.geometry.faces) {
+                    Vec3 n = face.normal();
+                    Real tolerance = numerics().plane_group_distance;
+                    if (dot(n, place.normal) > 1 - tolerance &&
+                        std::abs(dot(n, place.at - face.origin)) <=
+                            tolerance * std::max(length(face.eu), length(face.ev))) {
+                        patch.pad2 = 2;
+                        break;
+                    }
+                }
                 patch.pad0 = place.first;
                 patch.pad1 = place.count;
                 patch.area = place.area;
@@ -170,6 +182,7 @@ namespace bolt::vk {
         // indexes just the contact polygons intersecting that bucket.
         void geometry(const CellGeometry& g, const CellEntries& e, NativeOperator& op, Words& data,
                       const std::vector<gaze::OtherSide>& across) {
+            op.entry_faces.resize(op.entries);
             op.pieces = data.size();
             data.resize(data.size() + op.entries);
             op.faces = data.size();
@@ -192,11 +205,13 @@ namespace bolt::vk {
                     }
                     // Coincident faces have an exact neighbour from the contact cut.
                     // Store it before the polygon header so all other offsets stay local.
+                    planes.push_back(std::bit_cast<uint32_t>(e.in_measure.at(group.first)));
                     planes.push_back(uint32_t(across.at(i).cell));
                     planes.push_back(uint32_t(across.at(i).face));
                     uint32_t offset = planes.size();
                     for (int j = 0; j < group.count; ++j) {
                         data[op.pieces + group.first + j] = offset;
+                        op.entry_faces[group.first + j] = f;
                     }
                     buckets.at(p.iu + p.iv * grid.nu).push_back(offset);
                     planes.insert(planes.end(), {uint32_t(f), uint32_t(group.first), uint32_t(p.polygons.size())});
@@ -224,6 +239,47 @@ namespace bolt::vk {
             data.insert(data.end(), planes.begin(), planes.end());
         }
 
+        // Link each triangle to its clipped P9 chart fragments. A face triangle
+        // can span many entry pieces, with a different support on each.
+        void landing_index(const full::Layout& layout, size_t j, NativeOperator& op, Words& data) {
+            const auto& info = layout.cells[j];
+            const uint32_t end = j + 1 < layout.cells.size() ? layout.cells[j + 1].pieces : layout.pieces.size();
+            uint32_t lo = UINT32_MAX, hi = 0;
+            for (uint32_t i = info.pieces; i < end; ++i) {
+                auto tri = layout.pieces[i].tri;
+                lo = std::min(tri, lo);
+                hi = std::max(tri + 1, hi);
+            }
+            if (!hi || op.patches.empty()) {
+                return;
+            }
+            const uint32_t offset = op.landing = data.size();
+            data.insert(data.end(), {lo, hi, std::bit_cast<uint32_t>(info.origin.x),
+                                     std::bit_cast<uint32_t>(info.origin.y), std::bit_cast<uint32_t>(info.origin.z)});
+            data.resize(data.size() + hi - lo);
+            for (uint32_t i = info.pieces; i < end; ++i) {
+                const auto& piece = layout.pieces[i];
+                uint32_t head = offset + 5 + piece.tri - lo;
+                for (uint32_t k = piece.first; k < piece.end; ++k) {
+                    auto& f = layout.fragments[k];
+                    auto local = [&](int patch) {
+                        if (patch < 0) {
+                            return UINT32_MAX;
+                        }
+                        int state = layout.patches[patch].first - info.entry_end;
+                        return uint32_t(layout.bindings[j].patches->patch_of_leaving(state));
+                    };
+                    uint32_t next = data[head];
+                    data[head] = data.size();
+                    data.insert(data.end(), {next, local(f.front), local(f.back), f.end - f.first});
+                    for (uint32_t l = f.first; l < f.end; ++l) {
+                        for (auto value : layout.planes[l]) {
+                            data.push_back(std::bit_cast<uint32_t>(value));
+                        }
+                    }
+                }
+            }
+        }
 
         class Accelerated final : public CellOperatorProvider {
         public:
@@ -231,19 +287,21 @@ namespace bolt::vk {
                         KindChoice choice, int squares, FieldBuildCounts counts)
                 : ctx(context), scene(s), gpu(g), carrier(c), space(c), kind(choice), k(squares), builder(counts) {}
 
-            void prepare(std::span<const int> ids) override {
-                auto owner =
-                    std::make_shared<native::FullBatch>(ctx, scene, gpu, carrier, space, ids, kind, k, builder);
-                auto& batch = *owner;
-                for (int id : ids) {
-                    batches[id] = owner;
-                }
+            ~Accelerated() override { release(); }
+            void release() {
+                for (auto& cell : packed)
+                    ctx.destroy_buffer(cell.first.storage);
                 packed.clear();
+            }
+            void prepare(std::span<const int> ids) override {
+                release();
+                native::FullBatch batch(ctx, scene, gpu, carrier, space, ids, kind, k, builder, profile);
                 packed.resize(ids.size());
                 index.clear();
                 for (size_t j = 0; j < ids.size(); ++j) {
                     index.emplace(ids[j], j);
                 }
+                native::Stopwatch timer;
                 native::for_cells(ids.size(), [&](size_t j) {
                     auto& [op, data] = packed[j];
                     const auto& cell = batch.cells[j];
@@ -251,26 +309,7 @@ namespace bolt::vk {
                     const auto& set = *batch.layout->bindings[j].patches;
                     uint32_t n = op.entries = e.in_count(), m = op.unknowns = set.leaving_count();
                     op.squares = cell.geometry.K;
-                    Rows rows(2 * n + m + set.count());
-                    batch.rows(j, [&](uint32_t row, uint32_t col, Colour weight) {
-                        rows.at(row).push_back({col, weight});
-                        if (row < n && col >= 3 * n) {
-                            // Reverse E_z to recover S_x before material response,
-                            // including incidence at a perfectly absorbing patch.
-                            const int l = col - 3 * n, p = set.patch_of_leaving(l);
-                            uint32_t in =
-                                batch.layout
-                                    ->nodes[batch.layout->cells[j].first + e.out_group[e.out_ref[row].piece].first +
-                                            reversed_square(e.out_ref[row].square, op.squares)]
-                                    .col -
-                                batch.assembly.numbering.in_global[j].front();
-                            Real area = set.patch(p).measure;
-                            if (area > 0) {
-                                rows.at(2 * n + m + p)
-                                    .push_back({in, (set.state_measure(l) / e.in_measure[in] / area) * weight});
-                            }
-                        }
-                    });
+                    op.inverse_area.reserve(m);
                     for (int p = 0; p < set.count(); ++p) {
                         const auto& patch = set.patch(p);
                         auto& field = op.patches.emplace_back();
@@ -278,8 +317,13 @@ namespace bolt::vk {
                         auto normal = cell.placement.to_world_direction(patch.frame.m);
                         auto u = cell.placement.to_world_direction(patch.frame.t1);
                         auto v = cell.placement.to_world_direction(patch.frame.t2);
+                        // Interior and perforated surfaces cannot seal a face.
+                        field.pad2 = patch.face >= 0 && !scene.materials.at(patch.material).opacity.partial();
                         field.pad0 = set.leaving_first(p);
                         field.pad1 = patch.uniform ? 1 : set.square_count();
+                        op.directional |= !patch.uniform;
+                        op.inverse_area.insert(op.inverse_area.end(), patch.uniform ? 1 : set.square_count(),
+                                               patch.measure > 0 ? Real(1) / patch.measure : 0);
                         for (int d = 0; d < 3; ++d) {
                             field.centroid[d] = at[d];
                             field.normal[d] = normal[d];
@@ -293,32 +337,28 @@ namespace bolt::vk {
                     std::vector<char> dark(m);
                     support.dark_private.push_back(dark);
                     cell.callbacks.items.at("support").run(support);
-                    pack(rows, op, data);
+                    data.resize(n);  // K shares, filled by the pack kernel
                     geometry(cell.geometry, e, op, data, batch.across[j]);
+                    landing_index(*batch.layout, j, op, data);
                 });
-                batch.ptr = {};
-                batch.value = {};
-                batch.col = {};
-                batch.ops = {};
+                profile.geometry = timer.ms();
+                timer = {};
+                batch.device.pack(packed);
+                profile.pack = timer.ms();
             }
-            void evict(int id) override { batches.erase(id); }
             GpuFlightField project(const VkContext&, const GpuScene&, std::span<const NativeField> fields) override {
-                std::map<native::FullBatch*, std::map<int, NativeField>> active;
-                for (auto f : fields) {
-                    active[batches.at(f.id).get()].emplace(f.id, f);
-                }
                 front::Complement light;
                 light.cells.resize(carrier.count());
-                for (auto& [batch, slots] : active) {
-                    native::gpu_arrivals(*batch, slots, light);
-                }
-                return upload_flight_field(ctx, scene, carrier, {}, {}, &light, gpu);
+                native::Stopwatch timer;
+                native::gpu_arrivals(ctx, fields, light);
+                profile.arrivals = timer.ms();
+                timer = {};
+                auto result = upload_flight_field(ctx, scene, carrier, {}, {}, &light, gpu);
+                profile.flight = timer.ms();
+                return result;
             }
-            NativeOperator supply(const VkContext& context, int id) override {
-                auto& [op, data] = packed.at(index.at(id));
-                op.storage = context.create_device_buffer(data, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
-                Words{}.swap(data);
-                return std::move(op);
+            NativeOperator supply(const VkContext&, int id) override {
+                return std::exchange(packed.at(index.at(id)).first, NativeOperator{});
             }
 
         private:
@@ -330,9 +370,8 @@ namespace bolt::vk {
             KindChoice kind;
             int k;
             FieldBuildCounts builder;
-            std::map<int, std::shared_ptr<native::FullBatch>> batches;
             std::map<int, size_t> index;
-            std::vector<std::pair<NativeOperator, Words>> packed;
+            std::vector<native::PackedCell> packed;
         };
         class Measured final : public CellOperatorProvider {
         public:

@@ -35,7 +35,7 @@ bool conductor(GpuMaterial m) {
     return (m.tex1.z & MAT_FLAG_ROUGH_LAW)!=0 && m.rho_metallic.w==1 && m.opacity_coat.z==0;
 }
 bool byLine(GpuMaterial m,uint K) {
-    return (m.tex1.z & (MAT_FLAG_SMOOTH_GLASS|MAT_FLAG_MIRROR))!=0 || (conductor(m) && m.emitted_roughness.w*K<1);
+    return (m.tex1.z & (MAT_FLAG_SMOOTH_GLASS|MAT_FLAG_MIRROR))!=0 || (conductor(m) && m.emitted_roughness.w*K<=1);
 }
 
 // Forward flux, with the Fresnel coefficients carried by branch probability.

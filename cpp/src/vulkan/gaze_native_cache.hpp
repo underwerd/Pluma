@@ -34,7 +34,8 @@ namespace bolt::vk::native {
 
     struct Asset {
         NativeOperator op{};
-        GpuBuffer field{}, rows{}, scratch{};
+        GpuBuffer field{};
+        VkDeviceSize field_bytes{};
         uint32_t id{};
     };
     struct GpuAsset {
@@ -74,8 +75,6 @@ namespace bolt::vk::native {
         void release(Asset& a) {
             ctx.destroy_buffer(a.op.storage);
             ctx.destroy_buffer(a.field);
-            ctx.destroy_buffer(a.rows);
-            ctx.destroy_buffer(a.scratch);
         }
         ~AssetCache() {
             for (auto& a : assets) {
@@ -86,15 +85,32 @@ namespace bolt::vk::native {
             destroy_flight_field(ctx, flight);
         }
 
+        // Record small immutable metadata directly in one command buffer.
+        // Each slot has its own byte ranges, including the voxel sentinel.
+        static void write(VkCommandBuffer cmd, const GpuBuffer& buffer, const void* data, size_t size, size_t offset) {
+            if (offset + size > buffer.size || (offset | size) % 4)
+                throw std::logic_error("invalid cache upload range");
+            for (size_t j = 0; j < size; j += 65536) {
+                vkCmdUpdateBuffer(cmd, buffer.handle, offset + j, std::min<size_t>(65536, size - j),
+                                  static_cast<const char*>(data) + j);
+            }
+        }
+
         // Place every patch in each voxel meeting the radius-three kernel.
         // The per-slot sentinel permits independent eviction in any order.
-        void grid(uint32_t slot, uint32_t id, const std::vector<GpuPatchField>& patches) {
+        void grid(VkCommandBuffer cmd, uint32_t slot, uint32_t id, const NativeOperator& op) {
+            const auto& patches = op.patches;
             if (patches.empty()) {
                 return;
             }
             if (patches.size() > PATCHES) {
                 throw std::runtime_error("native patch atlas capacity exceeded");
             }
+            write(cmd, flight.patches, patches.data(), patches.size() * sizeof(GpuPatchField),
+                  slot * PATCHES * sizeof(GpuPatchField));
+            // Clipped P9 triangles address their supports directly.
+            if (op.landing)
+                return;
             GpuCellGridDesc desc{};
             Real inv[3];
             for (int k = 0; k < 3; ++k) {
@@ -134,11 +150,9 @@ namespace bolt::vk::native {
             if (refs.size() > REFS) {
                 throw std::runtime_error("native patch grid capacity exceeded");
             }
-            ctx.upload_buffer(flight.patches, patches.data(), patches.size() * sizeof(GpuPatchField),
-                              slot * PATCHES * sizeof(GpuPatchField));
-            ctx.upload_buffer(flight.grid_descs, &desc, sizeof(desc), id * sizeof(desc));
-            ctx.upload_buffer(flight.grid_voxel_ptr, ptr.data(), ptr.size() * 4, slot * (VOXELS + 1) * 4);
-            ctx.upload_buffer(flight.grid_patch_idx, refs.data(), refs.size() * 4, slot * REFS * 4);
+            write(cmd, flight.grid_descs, &desc, sizeof(desc), id * sizeof(desc));
+            write(cmd, flight.grid_voxel_ptr, ptr.data(), ptr.size() * 4, slot * (VOXELS + 1) * 4);
+            write(cmd, flight.grid_patch_idx, refs.data(), refs.size() * 4, slot * REFS * 4);
         }
 
         void populate(const State& s, CellOperatorProvider& provider, uint32_t rays) {
@@ -165,21 +179,30 @@ namespace bolt::vk::native {
                 a.op = provider.supply(ctx, id);
                 auto& op = a.op;
                 uint32_t n = op.entries;
-                a.field = storage(ctx, 16ull * (6 * n + 4 * op.unknowns), true);
-                clear(ctx, a.field);
-                a.rows = storage(ctx, 8ull * n, true);
-                a.scratch = storage(ctx, 8ull * n * rays, true);
-                grid(slot, id, op.patches);
-                GpuAsset gpu{op.storage.address,
-                             a.field.address,
-                             a.rows.address,
-                             a.scratch.address,
-                             {n, op.unknowns, op.squares, op.rows},
-                             {op.terms, op.faces, op.pieces, op.planes},
-                             {slot * PATCHES, uint32_t(op.patches.size()), op.emission, 0}};
-                ctx.upload_buffer(records, &gpu, sizeof(gpu), slot * sizeof(gpu));
-                op.patches.clear();
+                // These three address ranges always have the same lifetime.
+                // The CSR and its sample cache require only 8-byte alignment.
+                a.field_bytes = 16ull * (6 * n + (op.rows ? 5 : 4) * op.unknowns);
+                a.field = storage(ctx, a.field_bytes + 8ull * n * (1 + rays), true);
             }
+            ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                for (uint32_t i = 0; i < s.misses; ++i) {
+                    auto [id, slot] = s.requests[i];
+                    auto& a = assets.at(slot);
+                    auto& op = a.op;
+                    uint32_t n = op.entries;
+                    vkCmdFillBuffer(cmd, a.field.handle, 0, a.field_bytes, 0);
+                    grid(cmd, slot, id, op);
+                    GpuAsset gpu{op.storage.address,
+                                 a.field.address,
+                                 a.field.address + a.field_bytes,
+                                 a.field.address + a.field_bytes + 8ull * n,
+                                 {n, op.unknowns, op.squares, op.rows},
+                                 {op.terms, op.faces, op.pieces, op.planes},
+                                 {slot * PATCHES, uint32_t(op.patches.size()), op.emission, op.landing}};
+                    write(cmd, records, &gpu, sizeof(gpu), slot * sizeof(gpu));
+                    op.patches.clear();
+                }
+            });
         }
     };
 }  // namespace bolt::vk::native

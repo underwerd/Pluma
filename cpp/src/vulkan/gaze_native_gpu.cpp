@@ -22,8 +22,9 @@ namespace bolt::vk {
             GpuCamera camera;
             uint32_t phase, epoch, capacity, rays, samples, iteration, limit;
             Real tolerance;
+            uint64_t stream;
         };
-        static_assert(sizeof(Push) == 112 && offsetof(State, draw) == 8288);
+        static_assert(sizeof(Push) == 128 && offsetof(Push, stream) == 112 && offsetof(State, draw) == 8288);
 
         // Includes physical storage buffer accesses and indirect argument copies.
         void barrier(VkCommandBuffer cmd) {
@@ -141,6 +142,7 @@ namespace bolt::vk {
                 !ctx.features().shader_atomic_float || !scene.region_tlas || !scene.scene_tlas) {
                 throw std::invalid_argument("invalid gaze counts, odd relaxation count or missing Vulkan capability");
             }
+            pc.stream = counts.stream;
             pc.capacity = counts.capacity;
             pc.rays = counts.transport_samples;
             pc.samples = counts.photons;
@@ -346,6 +348,7 @@ namespace bolt::vk {
 
         NativeFrame render(const Camera& cam, bool download) {
             auto start = Clock::now();
+            provider.profile = {};
             if (uint32_t(cam.width) != camera.vis.width || uint32_t(cam.height) != camera.vis.height || !++pc.epoch) {
                 throw std::invalid_argument("camera dimensions changed or cache epoch exhausted");
             }
@@ -395,7 +398,7 @@ namespace bolt::vk {
                 std::vector<NativeField> fields;
                 for (auto slot : active_slots) {
                     const auto& a = cache.assets[slot];
-                    fields.push_back({int(a.id), a.op.entries, a.op.unknowns, a.field});
+                    fields.push_back({int(a.id), a.op.entries, a.op.unknowns, a.field, &a.op});
                 }
                 if (!fields.empty()) {
                     projected = provider.project(ctx, scene, fields);
@@ -430,17 +433,46 @@ namespace bolt::vk {
     NativeFrame GazeNativeGpu::render(const Camera& camera, bool download) {
         return impl_->render(camera, download);
     }
+    std::vector<int32_t> GazeNativeGpu::visibility() const {
+        std::vector<uint32_t> pixels;
+        std::vector<Real> depth;
+        impl_->camera.raster.download_visibility(impl_->camera.vis, pixels, depth);
+        std::vector<int32_t> ids;
+        ids.reserve(depth.size());
+        for (size_t i = 0; i < depth.size(); ++i) {
+            ids.push_back(static_cast<int32_t>(pixels[4 * i]));
+        }
+        return ids;
+    }
     std::vector<NativeLight> GazeNativeGpu::light() const {
         std::vector<NativeLight> cells;
         for (auto slot : impl_->active_slots) {
             const auto& a = impl_->cache.assets[slot];
-            NativeLight l{a.id, a.op.entries, a.op.unknowns, {}};
+            NativeLight l{a.id, a.op.entries, a.op.unknowns, a.op.entry_faces, {}, {}, {}};
             std::vector<std::array<Real, 4>> data(3 * l.entries + l.unknowns);
             if (!data.empty()) {
                 impl_->ctx.download_buffer(a.field, data.data(), data.size() * 16);
             }
             for (auto row : data) {
                 l.values.insert(l.values.end(), row.begin(), row.begin() + 3);
+            }
+            l.open.resize(l.unknowns);
+            if (!a.op.rows) {
+                for (size_t i = 0; i < l.unknowns; ++i)
+                    l.open[i] = data[3 * l.entries + i][3] != 0;
+            }
+            data.resize(l.entries);
+            impl_->ctx.download_buffer(a.field, data.data(), data.size() * 16,
+                                       16ull * (4 * l.entries + 2 * l.unknowns));
+            for (auto row : data) {
+                l.scattered.insert(l.scattered.end(), row.begin(), row.begin() + 3);
+            }
+            if (a.op.rows && l.unknowns) {
+                data.resize(l.unknowns);
+                impl_->ctx.download_buffer(a.field, data.data(), data.size() * 16,
+                                           16ull * (6 * l.entries + 4 * l.unknowns));
+                for (size_t i = 0; i < data.size(); ++i)
+                    l.open[i] = data[i][3] != 0;
             }
             cells.push_back(std::move(l));
         }

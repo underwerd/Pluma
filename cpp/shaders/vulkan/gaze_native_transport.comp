@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_ray_query : require
+#include "keyed_rng.glsl"
 #include "gaze_native_asset.glsl"
 #extension GL_EXT_shader_atomic_float : require
 #include "gaze_native_lamps.glsl"
@@ -7,29 +8,43 @@
 #include "gaze_native_path.glsl"
 layout(local_size_x=128) in;
 
-vec2 samplePiece(Data a,uint h,inout uint seed) {
-    float p = rand01(seed);
-    uint j = h+3;
-    for(uint l=1;l<a.words[h+2];++l) {
-        p -= uintBitsToFloat(a.words[j+1]);
-        if (p<=0) break;
-        j+=2+2*a.words[j];
+// Match the area CDF and triangle map of PiecePoints on partial faces.
+float pieceArea(Data a,uint h) {
+    float sum=0;
+    uint j=h+3;
+    for(uint l=0;l<a.words[h+2];++l) {
+        uint n=a.words[j]; j+=2;
+        vec2 p=pointAt(a,j);
+        for(uint k=2;k<n;++k)
+            sum+=abs(wedge(pointAt(a,j+2*k-2)-p,pointAt(a,j+2*k)-p));
+        j+=2*n;
     }
-    uint n = a.words[j];
-    j+=2;
-    vec2 start = pointAt(a,j), b = pointAt(a,j+2), c = pointAt(a,j+4);
-    // Area-weighted fan triangle reservoir.
-    float sum = 0;
-    for(uint k=2;k<n;++k) {
-        vec2 v = pointAt(a,j+2*k-2), w = pointAt(a,j+2*k);
-        float area = abs(wedge(v-start,w-start));
-        sum+=area;
-        if (rand01(seed)*sum<area) { b=v; c=w; }
+    return sum*0.5;
+}
+vec2 samplePiece(Data a,uint h,vec2 uv,float total, uvec2 dim) {
+    uint j=h+3;
+    if(abs(total*dim.x*dim.y-1)<pc.planeTolerance && a.words[h+2]==1 && a.words[j]==4) {
+        vec2 lo=pointAt(a,j+2);
+        for(uint k=1;k<4;k++) lo=min(lo,pointAt(a,j+2+2*k));
+        return lo+uv/dim;
     }
-    float x = sqrt(rand01(seed)), y = rand01(seed);
-    return mix(start,mix(b,c,y),x);
+    float x=uv.x*total;
+    for(uint l=0;l<a.words[h+2];++l) {
+        uint n=a.words[j]; j+=2;
+        vec2 p=pointAt(a,j);
+        for(uint k=2;k<n;++k) {
+            vec2 b=pointAt(a,j+2*k-2),c=pointAt(a,j+2*k);
+            float area=abs(wedge(b-p,c-p))*0.5;
+            if(x<area) return mix(p,mix(b,c,x/area),sqrt(uv.y));
+            x-=area;
+        }
+        j+=2*n;
+    }
+    return pointAt(a,h+5);
 }
 
+// Trace a receiving row backwards. Each 64-ray block uses the keyed
+// 4 x 4 FaceLook directions with four shifted points per direction.
 uvec2 traceEdge(Cell cell,uint id,uint i) {
     uint col = i/pc.rays;
     uint seed = mixBits(i^mixBits(id));
@@ -37,14 +52,30 @@ uvec2 traceEdge(Cell cell,uint id,uint i) {
     uint h = cell.base.w+a.words[cell.base.z+col];
     uint f = directory[id].x+a.words[h];
     GpuRegionFace face = faces[f];
-    vec2 st = samplePiece(a,h,seed);
+
+    uint bin=col-a.words[h+1], K=cell.shape.z;
+    uint idx=i%pc.rays;
+    uint64_t stream=packUint2x32(pc.stream);
+    if(idx>=64) stream=bolt_mix64(stream^uint64_t(idx/64));
+    uint64_t key = bolt_mix64(bolt_mix64(bolt_mix64(0x666163655f6c6f6bUL ^ stream) ^ bolt_mix64(id+1)) ^
+                              bolt_mix64((uint64_t(a.words[h])<<32)+bin+1));
+    // A partial block must not always sample the same corner.
+    if(idx/64==pc.rays/64) idx=(37*idx+mixBits(col^mixBits(id)))%64;
+    uint it=idx%16,u=it%4,v=it/4;
+    uint64_t own=bolt_key_event(bolt_key_path(bolt_mix64(key^bolt_mix64(it+1)),0),0);
+    uint64_t shift=bolt_key_event(bolt_key_path(key,0),0);
+    uvec2 by=uvec2(u^v,u^((v<<1)^(v>=2?7:0)));
+    by=(by+uvec2(vec2(bolt_key_number(shift,1),bolt_key_number(shift,2))*4))%4;
+    vec2 uv=(vec2(idx/16%2,idx/32%2)+(by+vec2(bolt_key_number(own,1),bolt_key_number(own,2)))/4)*0.5;
+    float area=pieceArea(a,h);
+    uint off=cell.base.y+3*a.words[h];
+    vec2 st=samplePiece(a,h,uv,area,uvec2(a.words[off],a.words[off+1]));
     vec3 o = face.origin_uu.xyz+st.x*face.eu_vv.xyz+st.y*face.ev_area.xyz;
-    uint bin = col-a.words[h+1], K = cell.shape.z;
-    float x = 2*(bin%K+rand01(seed))/K-1;
-    float y = 2*(bin/K+rand01(seed))/K-1;
+    float x = 2*(bin%K+(u+bolt_key_number(own,3))/4)/K-1;
+    float y = 2*(bin/K+(v+bolt_key_number(own,4))/4)/K-1;
     float r = abs(x)>abs(y) ? x : y;
     float angle = r==0 ? 0 : (abs(x)>abs(y) ? y/x : 2-x/y)*BOLT_PI/4;
-    vec3 d = r*(cos(angle)*normalize(face.eu_vv.xyz)+sin(angle)*normalize(face.ev_area.xyz))+
+    vec3 d = -r*(cos(angle)*normalize(face.eu_vv.xyz)+sin(angle)*normalize(face.ev_area.xyz))+
              sqrt(max(0,1-r*r))*normal[f].xyz;
     vec3 w=vec3(1);
     uint prev=BOLT_INVALID_ID;
@@ -60,10 +91,22 @@ uvec2 traceEdge(Cell cell,uint id,uint i) {
         id=faces[target].ids.x;
         if (!demanded(id)) break;
         if (ranges[id].pad0==0) {
-            uint row=entryAt(target,o+t*d,d);
+            uint row=entryAt(target,o+t*d,-d);
             if (row==BOLT_INVALID_ID) break;
-            uvec3 q=uvec3(clamp(w,vec3(0),vec3(1))*1023);
-            return uvec2(slotOf(id)|(row<<16),q.x|(q.y<<10)|(q.z<<20));
+
+            Cell src=assets[slotOf(id)];
+            Data b=src.data;
+            uint h2=src.base.w+b.words[src.base.z+row];
+            // Convert the sender's bin flux to radiance and integrate
+            // over this receiving bin. Preserve RGB through sharp events.
+            float ratio=uintBitsToFloat(a.words[h-3])/uintBitsToFloat(b.words[h2-3]);
+            uint address=slotOf(id)|(row<<16);
+            if(all(equal(w,w.xxx))) return uvec2(address,floatBitsToUint(ratio*w.x));
+            // Spare slot bits hold a shared exponent for coloured lines.
+            uint exponent=floatBitsToUint(ratio)>>23;
+            if(exponent==0) return uvec2(address,0);
+            uvec3 rgb=uvec3(clamp(w,0,1)*(ratio/uintBitsToFloat(exponent<<23))*512);
+            return uvec2(address|(exponent<<8),rgb.x|(rgb.y<<10)|(rgb.z<<20));
         }
         // A cell with only sharp interactions has no broad response.
         // Continue a physical miss in the same direction, or follow its
@@ -89,11 +132,54 @@ uvec2 traceEdge(Cell cell,uint id,uint i) {
 // same destinations in the count and scatter passes to keep CSR compact.
 bool included(uvec2 dest) {
     if (dest.x==BOLT_INVALID_ID) return false;
-    return pc.iteration==0 || directory[slots[dest.x&65535].x-1].w==pc.epoch;
+    return pc.iteration==0 || directory[slots[dest.x&255].x-1].w==pc.epoch;
 }
 
-// Count, reserve tightly packed row spans, scatter. Each outgoing sample
-// owns 1/R of a column and can reach at most one receiving bin.
+// Classify the incident side of a planar face, not the whole cell.
+// Probe the eye directly and via points in the free hemisphere. Start
+// just inside the source to catch a coincident neighbour at zero range.
+// Cutouts are potential openings, never proof that a side is sealed.
+float clearance(vec3 o,vec3 d,float reach,uint skip) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q,scene,gl_RayFlagsNoOpaqueEXT,255,o,0,d,reach);
+    while(rayQueryProceedEXT(q)) {
+        uint cell=rayQueryGetIntersectionInstanceCustomIndexEXT(q,false);
+        uint tri=first[cell]+rayQueryGetIntersectionPrimitiveIndexEXT(q,false);
+        if(cell!=skip && materials[tris[tri].ids0.x].tex1.y==0)
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    return rayQueryGetIntersectionTypeEXT(q,true)==gl_RayQueryCommittedIntersectionNoneEXT ?
+        reach : rayQueryGetIntersectionTEXT(q,true);
+}
+bool connected(uint id,GpuPatchField p) {
+    if(p.irradiance_pad.w==0) return true;
+    // Measured patches lack a material ID. A wholly perforated cell
+    // cannot certify occlusion on either side of a contact.
+    if(p.irradiance_pad.w==2) {
+        bool perforated=true;
+        for(uint j=first[id];perforated && j<first[id+1];++j)
+            perforated=materials[tris[j].ids0.x].tex1.y!=0;
+        if(perforated) return true;
+    }
+    vec3 o=p.centroid_radius.xyz, n=p.normal_area.xyz;
+    float epsilon=pc.planeTolerance*info.aabb_min_radius.w;
+    vec3 dir=pc.camera.eye_tanx.xyz-o;
+    if(length(dir)<=epsilon) return true;
+    for(uint j=0;j<64;j++) {
+        vec3 d=j==0 ? normalize(dir) : cosineRay(n,(j-.5)/63,fract(j*.618033989));
+        if(dot(n,d)<=0) continue;
+        float t=clearance(o-epsilon*d,d,length(dir)+epsilon,id)-epsilon;
+        if(t<=epsilon) continue;
+        if(j==0 && t>=length(dir)-epsilon) return true;
+        vec3 x=o+.8*t*d;
+        vec3 v=pc.camera.eye_tanx.xyz-x;
+        if(length(v)<=epsilon || clearance(x,normalize(v),length(v),BOLT_INVALID_ID)>=length(v)) return true;
+    }
+    return false;
+}
+
+// Count, reserve tightly packed row spans and fill each receiving row.
+// A missing sample contributes zero, with the original denominator R.
 void main() {
     uint id = frame.ids[gl_WorkGroupID.y];
     uint slot = slotOf(id);
@@ -104,6 +190,16 @@ void main() {
             sharp=byLine(materials[tris[j].ids0.x],c.shape.z);
         ranges[id].pad0=uint(sharp);
     }
+    if(pc.phase==0) {
+        for(uint j=gl_GlobalInvocationID.x;j<c.atlas.y;j+=gl_NumWorkGroups.x*128) {
+            GpuPatchField p=patches[c.atlas.x+j];
+            bool known=connected(id,p);
+            // Measured projection already downloads p. Its padding
+            // carries the mask without a second readback.
+            uint base=(c.shape.w==0 ? 3*c.shape.x : 6*c.shape.x+4*c.shape.y)+uint(p.u_axis_pad.w);
+            for(uint k=0;k<uint(p.v_axis_pad.w);k++) c.field.x[base+k].w=known?0:1;
+        }
+    }
     uint count = c.shape.x*((pc.phase==1 || pc.phase==3) ? pc.rays : 1);
     for (uint i=gl_GlobalInvocationID.x;i<count;i+=gl_NumWorkGroups.x*128) {
         if (pc.phase==0) c.rows.items[i]=uvec2(0);
@@ -113,7 +209,7 @@ void main() {
                 dest=traceEdge(c,id,i);
                 c.scratch.items[i]=dest;
             } else dest=c.scratch.items[i];
-            if (included(dest)) atomicAdd(assets[dest.x&65535].rows.items[dest.x>>16].y,1);
+            if (included(dest)) atomicAdd(c.rows.items[i/pc.rays].y,1);
         }
         if (pc.phase==2) {
             uint n = c.rows.items[i].y;
@@ -123,9 +219,9 @@ void main() {
         if (pc.phase==3) {
             uvec2 dest = c.scratch.items[i];
             if(!included(dest)) continue;
-            Links dst = assets[dest.x&65535].rows;
-            uint index = dst.items[dest.x>>16].x+atomicAdd(dst.items[dest.x>>16].y,1);
-            edges[index]=uvec2(slot|((i/pc.rays)<<16),dest.y);
+            uint row=i/pc.rays;
+            uint index=c.rows.items[row].x+atomicAdd(c.rows.items[row].y,1);
+            edges[index]=dest;
         }
     }
 }

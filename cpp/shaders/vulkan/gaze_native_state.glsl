@@ -30,6 +30,7 @@ layout(push_constant) uniform Options {
     uint phase, epoch, capacity, rays;
     uint samples, iteration, limit;
     float planeTolerance;
+    uvec2 stream;
 #endif
 } pc;
 

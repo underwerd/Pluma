@@ -21,8 +21,11 @@ namespace bolt::vk {
     // reflected, through, private, then arrival. See gaze_native_asset.glsl.
     struct NativeOperator {
         GpuBuffer storage;
-        uint32_t entries, unknowns, squares, rows, terms, faces, pieces, planes, emission;
+        uint32_t entries, unknowns, squares, rows, terms, faces, pieces, planes, emission, landing, arrivals;
+        std::vector<Real> inverse_area;
+        bool directional;
         std::vector<GpuPatchField> patches;
+        std::vector<int32_t> entry_faces;
         Real largest_column, largest_row;
         uint32_t excess_rows;
     };
@@ -31,10 +34,16 @@ namespace bolt::vk {
         int id;
         uint32_t entries, unknowns;
         GpuBuffer field;
+        const NativeOperator* op;
+    };
+
+    struct NativeProfile {
+        Real build{}, prepare{}, layout{}, geometry{}, pack{}, arrivals{}, flight{};
     };
 
     class CellOperatorProvider {
     public:
+        NativeProfile profile;
         virtual ~CellOperatorProvider() = default;
         // Optional refresh of chart and triangle support after a change in light.
         virtual GpuFlightField project(const VkContext&, const GpuScene&, std::span<const NativeField>) { return {}; }
@@ -62,6 +71,8 @@ namespace bolt::vk {
 
     struct NativeLight {
         uint32_t id, entries, unknowns;
+        std::vector<int32_t> faces, open;
+        std::vector<Real> scattered;
         std::vector<Real> values;  // x, y, z, p in cell-local order
     };
 
@@ -74,6 +85,7 @@ namespace bolt::vk {
         NativeFrame render(const Camera& camera, bool download);
         // Explicit diagnostic readback, outside the frame.
         std::vector<NativeLight> light() const;
+        std::vector<int32_t> visibility() const;
 
     private:
         struct Impl;
