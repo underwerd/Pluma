@@ -2,6 +2,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Compact F only. A record is (first word, first word + term count, target, cell).
@@ -86,10 +87,54 @@ vec3 longProduct(uint p, uint left) {
     return subgroupAdd(sum);
 }
 
+// Eight lanes share a 5..16-term row. Each lane fetches one gap pair.
+// Inactive rows still participate in the shuffles with zero contributions.
+void pairProduct(uint group) {
+    uint lane=gl_SubgroupInvocationID%8;
+    uint id=group*16+gl_SubgroupID*(gl_SubgroupSize/8)+gl_SubgroupInvocationID/8;
+    uvec4 row=id<pc.n8 ? rows[pc.b8+id] : uvec4(0);
+    bool enabled=id<pc.n8 && ((pc.flags&2)==0 || activeCell[row.w]!=0);
+    uint n=enabled ? row.y-row.x : 0;
+    uint i=2*lane;
+    uint pair=i<n ? data[row.x+4+lane] : 0;
+    uint a=pair&65535, b=pair>>16;
+    uint weights=row.x+4+(n+1)/2;
+    uvec4 first=subgroupBallot(a==65535);
+    uvec4 second=subgroupBallot(b==65535);
+    if (a==65535 || b==65535) {
+        uint word=gl_SubgroupInvocationID/32;
+        uint prior=((1u<<lane)-1)<<(gl_SubgroupInvocationID&24);
+        uint rank=bitCount(first[word]&prior)+bitCount(second[word]&prior);
+        uint escape=weights+(3*n+3)/4+rank;
+        if (a==65535) a=data[escape++];
+        if (b==65535) b=data[escape];
+    }
+    uint total=a+b;
+    for (uint d=1;d<8;d*=2) {
+        uint v=subgroupShuffleUp(total,d);
+        if (lane>=d) total+=v;
+    }
+    vec3 sum=vec3(0);
+    if (i<n) {
+        uint col=data[row.x]+total;
+        vec3 scale=scales(row.x);
+        sum=rgb(weights,i)*scale*x[col-b].xyz;
+        if (i+1<n) sum+=rgb(weights,i+1)*scale*x[col].xyz;
+    }
+    sum+=subgroupShuffleDown(sum,4);
+    sum+=subgroupShuffleDown(sum,2);
+    sum+=subgroupShuffleDown(sum,1);
+    if (enabled && lane==0) y[row.z]=vec4(y[row.z].xyz+sum,0);
+}
+
 void main() {
-    uint wg=gl_WorkGroupID.x;
+    uint wg=gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.y;
     bool scalar=wg<pc.g1End;
-    uint id=scalar ? gl_GlobalInvocationID.x : (wg-pc.g8End)*gl_NumSubgroups+gl_SubgroupID;
+    if (!scalar && wg<pc.g8End) {
+        pairProduct(wg-pc.g1End);
+        return;
+    }
+    uint id=scalar ? wg*128+gl_LocalInvocationIndex : (wg-pc.g8End)*gl_NumSubgroups+gl_SubgroupID;
     if (id>=(scalar ? pc.n1 : pc.n32)) return;
     uvec4 row=rows[(scalar ? pc.b1 : pc.b32)+id];
     if ((pc.flags&2)!=0 && activeCell[row.w]==0) return;

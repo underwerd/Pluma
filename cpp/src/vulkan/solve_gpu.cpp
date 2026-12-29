@@ -246,7 +246,7 @@ namespace bolt::vk {
         };
 
         void bind_and_dispatch(VkCommandBuffer cmd, const ComputePipeline& pipe, VkDescriptorSet set,
-                               const void* push_data, uint32_t push_size, uint32_t groups_x) {
+                               const void* push_data, uint32_t push_size, uint32_t groups_x, uint32_t groups_y = 1) {
             if (groups_x == 0u) {
                 return;
             }
@@ -255,7 +255,7 @@ namespace bolt::vk {
             if (push_size > 0u) {
                 vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push_data);
             }
-            vkCmdDispatch(cmd, groups_x, 1, 1);
+            vkCmdDispatch(cmd, groups_x, groups_y, 1);
         }
 
         void dispatch_csr_pass(VkCommandBuffer cmd, const ComputePipeline& pipe, VkDescriptorSet set,
@@ -264,7 +264,10 @@ namespace bolt::vk {
             const uint32_t g8 = bucket8_groups(rb.b8_count, local_size);
             const uint32_t g32 = bucket32_groups(rb.b32_count, sg_size, local_size);
             const CsrPush cp = make_csr_push(rb, flags, local_size);
-            bind_and_dispatch(cmd, pipe, set, &cp, sizeof(CsrPush), g1 + g8 + g32);
+            // Only the compact decoder flattens a two-dimensional dispatch.
+            const uint32_t groups = g1 + g8 + g32;
+            const uint32_t height = (flags & 4u) ? std::max(1u, (groups + 65534u) / 65535u) : 1u;
+            bind_and_dispatch(cmd, pipe, set, &cp, sizeof(CsrPush), (groups + height - 1) / height, height);
         }
 
     }  // namespace
@@ -634,7 +637,7 @@ namespace bolt::vk {
                                                       ssbo_bindings(9), sizeof(CsrPush));
             }
             const auto& cell_pipeline = compact ? pipe_u8 : pipe_c;
-            const uint32_t cell_flags = assets.fp16_weights ? 1u : 0u;
+            const uint32_t cell_flags = compact ? 4u : (assets.fp16_weights ? 1u : 0u);
             const uint32_t rel_flags = links.fp16_weights ? 1u : 0u;
             const VkDeviceSize slot_bytes = static_cast<VkDeviceSize>(wg_count) * sizeof(ReduceSlot);
             const int check_interval = std::max(1, options.check_interval);
