@@ -383,7 +383,7 @@ namespace bolt::vk {
         }
         a.layout->entries = assembled.cell_entries.data();
         a.layout->bindings.resize(cells.size());
-        auto ops = prepare_operators(cells, assembled, counts, {}, &carrier, &channels);
+        auto ops = prepare_operators(cells, assembled, counts, {}, &carrier, &channels, true);
         a.table.unknown_count = assembled.numbering.unknown_count;
         a.table.entry_count = assembled.numbering.entry_count;
         a.table.cell_count = cells.size();
