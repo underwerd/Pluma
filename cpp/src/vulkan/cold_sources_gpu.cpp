@@ -1,4 +1,5 @@
 #include "bolt/vulkan/cold_sources_gpu.hpp"
+#include "cold_solve.hpp"
 #include "cold_launch.hpp"
 
 #include <chrono>
@@ -263,6 +264,10 @@ namespace bolt::vk {
         a.assemble(links);
         std::printf("prepare_ms=%.3f emit_ms=%.3f exits_ms=%.3f pack_ms=%.3f probes=%zu g_terms=%u\n", prep, lamp,
                     relation, elapsed(), d.rays.size(), links.g_nnz);
+    }
+    GpuSolveResult ColdSourcesGpu::solve(const GpuCellAssetTable& a, const GpuTransportLinks& links,
+                                         const GpuSolveOptions& options) {
+        return solve_device(*impl_, a, links, options, impl_->b[48], impl_->b[56], impl_->solution);
     }
     std::vector<Colour> ColdSourcesGpu::incident() {
         auto& a = *impl_;
