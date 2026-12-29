@@ -1,0 +1,55 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#include "gaze_native_state.glsl"
+#include "gaze_native_lamps.glsl"
+layout(local_size_x=1) in;
+
+float power(uint i) {
+    if (i<info.counts0.w) return BOLT_PI*area[i].metrics.z;
+    i-=info.counts0.w;
+    if (i<info.counts1.x) return 4*BOLT_PI*dot(points[i].intensity_pad.rgb,vec3(1));
+    i-=info.counts1.x;
+    if (i<info.counts1.y) {
+        GpuSpotLamp l=spots[i];
+        return 2*BOLT_PI*(1-l.pos_cos_inner.w+(l.pos_cos_inner.w-l.axis_cos_outer.w)/3)*
+               dot(l.intensity_pad.rgb,vec3(1));
+    }
+    i-=info.counts1.y;
+    if (i<info.counts1.z) return disk()*dot(suns[i].irradiance_pad.rgb,vec3(1));
+    // Latitude-weighted quadrature on a fixed grid for sky proposal power.
+    float sum=0;
+    if (info.counts2.x>0) {
+        for (uint y=0;y<16;++y) for(uint x=0;x<32;++x) {
+            uint t=3*((2*y+1)*info.counts2.y/32*info.counts2.x+(2*x+1)*info.counts2.x/64);
+            sum+=sin(BOLT_PI*(y+0.5)/16)*(sky[t]+sky[t+1]+sky[t+2]);
+        }
+    }
+    return 4*BOLT_PI*disk()*(dot(info.env_light_area.rgb,vec3(1))+sum*BOLT_PI/1024);
+}
+
+void main() {
+    uint n=lampCount(),small=0,large=n;
+    float sum=0;
+    for(uint i=0;i<n;++i) {
+        table[i].probability=power(i);
+        sum+=table[i].probability;
+    }
+    for(uint i=0;i<n;++i) {
+        float p=sum>0 ? table[i].probability/sum : 1.0/n;
+        table[i].probability=p;
+        table[i].threshold=p*n;
+        table[i].other=i;
+        if(p*n<1) table[small++].stack=i;
+        else table[--large].stack=i;
+    }
+    while(small>0 && large<n) {
+        uint a=table[--small].stack;
+        uint b=table[large++].stack;
+        table[a].other=b;
+        table[b].threshold-=1-table[a].threshold;
+        if(table[b].threshold<1) table[small++].stack=b;
+        else table[--large].stack=b;
+    }
+    while(small>0) table[table[--small].stack].threshold=1;
+    while(large<n) table[table[large++].stack].threshold=1;
+}
