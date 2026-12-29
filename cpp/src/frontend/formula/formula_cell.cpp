@@ -403,6 +403,13 @@ namespace bolt {
                 return c;
             }
 
+            const detail::ArrivalTables& host_arrival() const {
+                if (!made || !made->arrival) {
+                    throw std::logic_error("formula cell: host arrival tables unavailable");
+                }
+                return *made->arrival;
+            }
+
             void make(const CellEntries& given) {
                 const auto t0 = std::chrono::steady_clock::now();
                 entries = std::make_shared<const CellEntries>(given);
@@ -412,7 +419,7 @@ namespace bolt {
                 if (auto batch = counts.batch.lock()) {
                     made = batch->bind(given, lines.geometry, world_origin, pieces, *set);
                     patches = set;
-                    set->neighbour_table(&neighbours);
+                    // Support builds the neighbour table once the solver declares its dark set.
                     fixable = set;
                     locator = std::make_shared<const EntryLocator>(lines.geometry, *entries);
                     return;
@@ -955,7 +962,7 @@ namespace bolt {
             if (!state->made || !state->patches) {
                 throw std::logic_error("formula cell: the arrival before its operator");
             }
-            const detail::ArrivalTables& t = *state->made->arrival;
+            const detail::ArrivalTables& t = state->host_arrival();
             const std::vector<Colour> in(v.in_field.begin(), v.in_field.end());
             const std::vector<Colour> z(v.private_solutions.at(0).begin(), v.private_solutions.at(0).end());
             std::vector<Colour> field = t.field_flux(in, z);
@@ -1105,7 +1112,7 @@ namespace bolt {
                 if (!state->made || !state->patches) {
                     throw std::logic_error("formula cell: a row of a product before its operator");
                 }
-                const detail::ArrivalTables& t = *state->made->arrival;
+                const detail::ArrivalTables& t = state->host_arrival();
                 const auto laid = [&](int leaving, Real factor) {
                     row.add_incident({{SetKind::PRIVATE, 0}, leaving}, factor * weight);
                 };
@@ -2166,7 +2173,7 @@ namespace bolt {
             cell.abilities.set(Ability::SURFACE_CUBATURE);
             cell.abilities.separate_tail = [state](std::span<const Colour> tail, std::vector<Colour>& field,
                                                    std::vector<Colour>& slopes) {
-                const auto& t = *state->made->arrival;
+                const auto& t = state->host_arrival();
                 if (tail.size() != size_t(state->patches->leaving_count()) || field.size() != size_t(t.arriving))
                     throw std::logic_error("flight tail: inconsistent local measure");
                 for (int j = 0; j < t.arriving; ++j) {
@@ -2184,7 +2191,7 @@ namespace bolt {
                 return detail::project_directions(*state->patches, arriving, leaving, open);
             };
             cell.abilities.directional_landed = [state](std::span<const Colour> flux) {
-                const auto& t = *state->made->arrival;
+                const auto& t = state->host_arrival();
                 const Real unit = Real(state->patches->square_count()) / PI;
                 std::vector<Colour> result(flux.size());
                 bool any = false;
