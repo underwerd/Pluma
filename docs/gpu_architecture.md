@@ -134,11 +134,17 @@ stages. The two programs share the data model and have different setup paths.
    alive. `pack_solver_matrix` creates an independent table. After raw uses finish,
    `release_build_storage()` invalidates the borrowed table and retains the Flight
    graph. Destroy the independent table with `destroy_cell_assets`.
-3. **Solve and read.** The reader uses an all-active FP32 solve. Optional
-   `--gpu-transport` supplies device $H$ for the solve. Host assembly, lamp work,
-   the incident-field handoff and image readback remain. Unsupported formula
-   settings, including media, higher order or $K>4$, can leave construction on the
-   CPU. Inspect `fallback`. Capacity faults fail the build.
+3. **Solve and read (plus `--gpu-cold` end-to-end static build).** The reader uses an
+   all-active FP32 solve. Optional `--gpu-transport` supplies device $H$, while
+   `--gpu-cold` ([cold frame report](p12_w1_cold_e2e_gpu_report.md)) replaces BOTH CPU
+   empty-space `H` assembly and CPU `lamp_side` / `kept_relation` (`G`) walks with
+   `TransportBuilderGpu` and `ColdSourcesGpu` (`cold_trace.comp`, `cold_pack.comp`),
+   keeping $H, S, \mathrm{laid\_in}, G$ resident on device directly into the FP32 solver.
+   On `workshop` (`n=8 K=4`, 1080p), `--gpu-cold` cuts full cold wall time from
+   **118.929 s → 9.185 s (12.95×)** (`sources+G` from `55.71 s → 0.725 s`, **76.8×**)
+   at **75.49 dB** sRGB PSNR (`u_rel_L2 = 0.70%`). Host geometric region cutting
+   (`4.35 s`) and Flight arrival upload remain on CPU. Unsupported formula settings,
+   including media, higher order or $K>4$, fall back to the CPU builder. Inspect `fallback`.
 4. **Keep a room live.** [`vk_hybrid_realtime`](../cpp/apps/vulkan/vk_hybrid_realtime.cpp)
    loads a snapshot or prepares a live frame with the existing host operators and
    GPU transport. It builds `GpuU8OperatorAssets`, initializes with 64 rounds and
@@ -190,15 +196,20 @@ does not imply that the same directions were requested.
   The host reads a bounded request list and later a status record, even on hits.
 - **Supply misses.** The [provider interface](../cpp/include/bolt/vulkan/gaze_native_gpu.hpp)
   takes sorted IDs in `prepare`. `supply` transfers ownership of an immutable
-  device buffer. `evict` releases a slot's reference. A surviving slot can retain a
-  whole batch. `--provider gpu` uses the full builder, then downloads, remaps and
-  repacks rows on the host. Check `provider=gpu fallback=0`. The default CPU
-  provider still uses GPU visibility, transport, solve and read.
+  device buffer. `evict` releases a slot's reference. `--provider gpu` runs the
+  P9 compute shaders directly through `native::DeviceBatch` and packs sparse rows
+  and reciprocal arrival terms entirely on device (`gaze_native_pack.comp`), with
+  **zero coefficient bytes** downloaded to or repacked on the host
+  ([final Gaze report](p12_w2_gaze_final_closure_report.md)). Check `provider=gpu fallback=0`.
+  The default CPU provider still uses GPU visibility, transport, solve and read.
 - **Move light.** Shared polygons identify an exact neighbour. Exposed faces use
-  region queries. A line may pass through a sharp region before depositing in a
-  broad one. The local variables are incident light $x$, scattered exit $y$,
-  passage $z$ and private flux $p$. With source deposits $a,b$, supplied emission
-  $e$ and passage block $K$, the update is
+  receiver-side 64-ray keyed gather (`gaze_native_transport.comp`) over region queries
+  and cutout-aware GPU support reachability masks so interior Flight charts exclude
+  unqueried exterior/backface states without sealing perforated surfaces. A line may
+  pass through a sharp region before depositing onto clipped surface fragments via
+  4×4 directional tent lobes. The local variables are incident light $x$, scattered
+  exit $y$, passage $z$ and private flux $p$. With source deposits $a,b$, supplied
+  emission $e$ and passage block $K$, the update is
   $d=H(y+z+e)$, $x=d+a$, $p'=Sx+Mp+b$, $y'=Ox+Ep$, $z'=Kd$.
   Only $d$ drives passage because the source walk already followed the direct
   share. Here $K$ names a block, distinct from the CLI direction count.
@@ -224,13 +235,14 @@ The [build list](../cpp/src/vulkan/CMakeLists.txt) compiles GLSL 460 with
 | `raster_gpu` · `RasterizerGpu` | `camera_vis` and `lamp_map` (`.vert`, `.frag`), `cell_light_mask` | Classic `VkRenderPass` and `VkFramebuffer`, integer visibility and depth. No dynamic rendering. |
 | `operator_build_gpu`, `operator_synth_gpu` | `cell_tau_build`, `cell_tau_synth`, `p56_w2_segments`, `p56_w2_balance` | Scoped traversal and synthesis services for the host builder. |
 | `operator_full_gpu` and internal `operator_full_layout` | `operator_trace`, `operator_material`, `operator_graph`, `operator_balance`, `operator_checkpoint`, `operator_product`, `operator_scale`, `operator_arrival` | Batched formula construction, exit sharing and incident reconstruction. |
-| `transport_gpu` · `TransportBuilderGpu` | `transport_build`, `transport_pack_solver` | Trace outgoing samples and build solver links. |
+| `transport_gpu` · `TransportBuilderGpu` | `transport_build`, `transport_pack_solver` | Trace outgoing samples (2D tiled dispatch + projected light footprints) and pack solver H CSR on device. |
+| `cold_sources_gpu` · `ColdSourcesGpu` and `cold_*.hpp` | `cold_paths.glsl`, `cold_trace`, `cold_pack` | End-to-end GPU direct lamp, sky and conditioned exit-relation (`G`) walks with indirect continuation queues. |
 | `operators_gpu.hpp` · `operators_gpu.cpp`, `solve_gpu.cpp` | `solve_transport`, `solve_cell_apply`, `solve_relation`, `solve_reduce` | `SolverGpu`, compressed sparse rows (CSR), 1/8/32 lanes per row, optional half weights, FP32 accumulation. |
-| `adaptive_k_counts`, `adaptive_k_transport.hpp`, `solve_gpu.hpp` and `adaptive_k_matrix.cpp` | `solve_u8_delta` | Classify cells, project nested grids and encode $F$ with RGB8 weights, FP32 scales and escaped column gaps. |
+| `adaptive_k_counts`, `adaptive_k_transport.hpp`, `solve_gpu.hpp` and `adaptive_k_matrix.cpp` | `solve_u8_pack_sort`, `solve_u8_pack`, `solve_u8_delta` | Classify cells, project nested grids, sort/quantize/audit $F$ on device (RGB8 + FP32 scales + Delta16 escapes) and run 3-tier (1/8/subgroup) SpMV. |
 | `hybrid_amortized_solve`, `hybrid_restir_di` | `hybrid_solve_u8`, `hybrid_patch_update`, `hybrid_restir_*` | Persistent GI state and optional reservoir-based direct light. |
 | `hybrid_dynamic_actor`, `hybrid_denoiser` | `hybrid_actor_*`, `hybrid_gbuffer`, `hybrid_svgf_*`, `hybrid_taa` | Refit actor geometry, preserve room depth, consume packed motion and reconstruct history. |
 | `gaze_gpu`, `gaze_sources_gpu` | `gaze_look`, `gaze_sources_vis` | Legacy Gaze hooks for region lookup and source visibility. |
-| `gaze_native_gpu`, `gaze_native_provider.cpp` and internal `gaze_native_*.hpp` | `gaze_native_camera.vert`, `camera_vis.frag`, `gaze_native_visibility`, `gaze_native_prepare`, `gaze_native_bfs`, `gaze_native_cache`, `gaze_native_alias`, `gaze_native_transport`, `gaze_native_sources`, `gaze_native_solve` | BDA slot directory, active CSR, photon queues and local field. |
+| `gaze_native_gpu`, `gaze_native_provider.cpp` and internal `gaze_native_*.hpp` | `gaze_native_camera.vert`, `camera_vis.frag`, `gaze_native_visibility`, `gaze_native_prepare`, `gaze_native_bfs`, `gaze_native_cache`, `gaze_native_pack`, `gaze_native_alias`, `gaze_native_transport`, `gaze_native_sources`, `gaze_native_solve` | BDA slot directory, device-side P9 row packing, active keyed-gather CSR, photon queues, cutout-aware support masks and local field. |
 | `read_gpu` · `FlightReaderGpu` and `caustics_gpu` | `flight_common.glsl`, `flight_diffuse`, `flight_prepare_indirect`, `flight_wf_*`, `flight_wavefront`, `flight_read`, `caustics_eval.glsl` | Complement lookup and queues for sharp, metal and alpha paths. |
 | `snapshot_gpu`, `pathtrace_gpu` | Replay uses the stage shaders. `pathtrace` supplies the independent control. | Preserve inputs across timing runs and compare with a separate estimator. |
 
@@ -252,10 +264,10 @@ cmake --build cpp/out/build -j 8
 python3 tools/backend_includes.py
 cd cpp
 B=out/build
-"$B/vk_read_scene" --device 0 --operator-full --n 8 --K 4 --g 2 \
-  --out out/static workshop 1920 1080
-"$B/vk_operator_full_check" --device 0 --mode compare --audit --profile \
-  --n 8 --K 4 --width 1920 --height 1080 workshop
+"$B/vk_read_scene" --device 0 --gpu-cold --n 8 --K 4 --g 2 \
+  --out out/static_cold workshop 1920 1080
+"$B/vk_operator_full_check" --device 0 --gpu-cold --mode independent --audit \
+  --n 8 --K 4 --width 1920 --height 1080 enclosure blog_spheres workshop
 "$B/vk_hybrid_realtime" --device 0 --n 8 --K 4 --k-rounds 2 --g 1 \
   --frames 60 --width 1920 --height 1080 --with-restir --async-min-nnz 50000000 enclosure
 "$B/vk_gaze_native" --device 0 --provider gpu --n 8 --K 4 --g 1 \

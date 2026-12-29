@@ -66,6 +66,9 @@ claimed. The programs and their arguments are in [`../cpp/README.md`](../cpp/REA
 | [`p10_w1_o1a_runtime_native_report.md`](p10_w1_o1a_runtime_native_report.md) | hybrid frame timings, queue selection, shader trials and image parity. |
 | [`p10_w2_gaze_native_report.md`](p10_w2_gaze_native_report.md) | native Gaze cell providers, cold and warm views, and image differences from the original Gaze. |
 | [`p10_w3_adaptive_k_u8_delta_report.md`](p10_w3_adaptive_k_u8_delta_report.md) | mixed direction grids, weight and index compression, passivity and memory accounting. |
+| [`p12_w1_cold_e2e_gpu_report.md`](p12_w1_cold_e2e_gpu_report.md) | end-to-end GPU cold static frames (`--gpu-cold`), moving empty-space H, direct sources and exit relation G to the device. |
+| [`p12_w2_gaze_final_closure_report.md`](p12_w2_gaze_final_closure_report.md) | 4-scene >= 45 dB visual parity closure and zero-host-repack device P9 operator packing for native Gaze. |
+| [`p12_w3_u8_device_pack_report.md`](p12_w3_u8_device_pack_report.md) | device-side U8 + Delta16 row sorting, conservative quantization and steady-clock 3-tier subgroup SpMV benchmarks. |
 | [`cells.md`](cells.md) | how a kind of cell is written. |
 | [`gaze.md`](gaze.md) | the solve that starts from the camera: which cells join, which sources give light, the waves of demand and of light, what the read is given, the gaze and the read in one frame. |
 | [`read_halves.md`](read_halves.md) | the Ray and the Flight read in two halves, what asks the world and what reads the light, the record between them, the instrument. |

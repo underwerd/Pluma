@@ -71,6 +71,31 @@ weights, fields or pixels and zero material fallbacks. The `workshop` counters i
 convergence and linear mean as well as field and continuous sRGB error. Fixed buffer
 limits still apply, including 32 local crossings per ray. The builder rejects faults.
 
+### Move empty-space H, sources and exit relation G to the GPU (`--gpu-cold`) — accepted, opt-in
+
+Profiling the remaining 90.7 s cold static frame showed CPU empty-space `H` (`28–30 s`)
+and CPU exit relation `G` (`52–53 s`) accounted for 97% of the post-operator cost.
+The [end-to-end cold GPU pipeline](p12_w1_cold_e2e_gpu_report.md) bypasses CPU empty
+integration, traces exposed `H` on GPU (`TransportBuilderGpu`) and runs direct lamp,
+sky and conditioned exit continuation walks on GPU (`ColdSourcesGpu`) with indirect
+continuation batches.
+
+| Scene (`n=8 K=4`, 1080p, 8T) | CPU cold | Previous GPU | **Cold GPU (`--gpu-cold`)** | **CPU / Cold GPU** | $u$ rel L2 | sRGB PSNR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| enclosure | 8.670 s | 12.623 s | **1.773 s** | **4.89×** | 0.231% | **51.30 dB** |
+| blog_spheres | 16.191 s | 13.764 s | **3.471 s** | **4.66×** | 0.940% | **62.66 dB** |
+| workshop | 118.929 s | 93.057 s | **9.185 s** | **12.95×** | 0.700% | **75.49 dB** |
+
+On `workshop`, `sources + links` dropped from **55.71 s → 0.725 s (76.8×)** and `H`
+assembly dropped from **28.22 s → 0.89 s (~32×)**. Max column sums held `F`/`F+G ≤ 1.00000536`
+and `H = 1.0` with zero SyncVal errors. **Rejected cold shortcuts:** 1024-ray jittered
+`H` (`44.69 dB` on `enclosure`, raised to 3136 rays + projected-footprint emitter
+subdivision); fixed `8×8/12×12/16×16` centre grids (`1.36%–2.42%` L2); depositing all
+diffuse energy at the first patch (`blog_spheres` failed at `4.67%` L2 / `40.07 dB`,
+fixed by quarter-spread continuation splitting); and per-bounce host status reads
+(`2,515 ms` → indirect 64-bounce batches `413 ms`). Remaining cold time on `workshop`
+is led by exact host geometric region cutting (`4.35 s`).
+
 ## 2. Which part of the operator is compressible?
 
 ### Dense factors and Tensor Core tiles — rejected by the feasibility tests
@@ -153,7 +178,34 @@ validate that shared assumption.
 | Estimate private exits independently | The old uniform `blog_spheres` control reached $F+G=1.43305933$. A `reading_room` projected trial reached 1.458498. | Reject. One sampled outgoing share in $G$ differed from the integrated share removed from $F$. In this experiment $F$ carries private exits and $G$ retains entry continuations. This may lose sub-bin detail. |
 | Project $H$ alone (`P`) | On `blog_spheres` with the same grid and native $F$, matching source and relation quadrature as well changed FP16 error from 3.7667900% to 0.0004358%. | Reject redrawing the sources. [`kept_relation.cpp`](../cpp/src/backend/lamp/kept_relation.cpp) keys the stream by global entry ID. Coarsening renumbers later entries and also changes sample counts. This test cannot separate the two effects. |
 | Redraw on balanced and aggressive grids (`B`, `A`) | `blog_spheres` errors across the redrawn trials were about 2.97–3.78%. `workshop` B8 reached 75.66850 dB yet missed the field gate at 2.5267011%. | Reject both as general policies. Changing classification and samples together can move angular energy the view barely sees. `reading_room` A8 alone saved 68.272% of $F$ at 0.2010065% and 50.73147 dB. |
-| Enable packing by default | Serial M8 packing took 1,889.0164 ms on `workshop` and 3,801.2791 ms on `reading_room`. Overlapping `workshop` solve medians reversed to 17.015 → 40.185 ms. | Keep opt-in. The matched arm needs fine precomputation. Readback, host sorting, audit and re-upload cost time. Short rows pay headers and arithmetic for decoding. Changing load and clocks preclude a general speedup claim. |
+| Enable packing by default | Initial host M8 packing took 1,889 ms (`workshop`) and 3,801 ms (`reading_room`). | **Resolved on device, kept opt-in** (below). |
+
+### Move U8 + Delta16 packing to device and add 3-tier row-length SpMV — accepted, opt-in
+
+The [device packing follow-up](p12_w3_u8_device_pack_report.md) eliminates host
+readback, sorting and re-upload by sorting CSR rows (`solve_u8_pack_sort.comp`),
+encoding conservative RGB8 + Delta16 blocks (`solve_u8_pack.comp`) and checking Q16.48
+dual-word atomic column passivity directly on GPU (reading back only two 48-byte summaries;
+**0 / 83,762,741 packed-word mismatches** vs independent CPU reference). It also replaces
+scalar-only short-row decoding with a **3-tier dispatch** (1 lane for 1–4 terms, 8 lanes
+for 5–16 terms, paired-block subgroup for >16 terms).
+
+| Uniform `K=4` (GPU 1, steady 1,950–1,965 MHz) | CPU pack | **GPU warm pack** | **Pack speedup** | FP16 → **U8 F SpMV** | F saved | Interleaved wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| enclosure | 66.41 ms | **4.68 ms** | **14.2×** | 0.253 → **0.237 ms** | **-6.41%** | 32/32 |
+| blog_spheres | 140.37 ms | **5.82 ms** | **24.1×** | 0.654 → **0.515 ms** | **-21.27%** | 32/32 |
+| workshop | 2,014.16 ms | **12.25 ms** | **164.4×** | 5.329 → **4.238 ms** | **-20.48%** | 32/32 |
+| reading_room | 4,367.91 ms | **28.11 ms** | **155.4×** | 6.489 → **5.738 ms** | **-11.57%** | 32/32 |
+
+Across both uniform (`U`) and matched guarded (`M`) grids over two runs, the 3-tier
+decoder won **512 / 512 interleaved SpMV pairs** against FP16 (`-6.41%` to `-21.54%` F
+time, max `u_rel_L2 = 0.0554%`, min 1080p PSNR `75.60 dB`, max column `1.00000679`,
+zero SyncVal errors). **Rejected device sub-variants:** multiplying subnormal scales in
+float (1-bit flush difference on `workshop` target 487881 → fixed with exact integer
+$2^{-149}$ units); treating all cell starts as one monotonic array (failed on empty
+trailing slots in `enclosure`); and scalar-only short-row decoding (`reading_room`
+stalled at `11.10 ms` until 8-lane sharing cut it to `5.74 ms`). Keep opt-in so production
+FP16 defaults remain unchanged.
 
 
 ## 3. What shortened the hybrid frame?
@@ -214,29 +266,45 @@ stall responsible for the hybrid pilot.
 
 ## 4. Can a moving camera pay only for newly requested cells?
 
-[Native Gaze](p10_w2_gaze_native_report.md) starts from visibility, keeps active
-operators in device slots and propagates light forward. Its control for **quality**
-is the archived GPU-hook `vk_render_gaze` pair. Its control for **cold timing** is
-the same native engine with a CPU operator provider. Both providers use GPU rendering.
-The three-run medians start at visibility and end with the device image. They include
-miss preparation and projection, exclude scene cutting, upload, engine construction
-and image download, and use `n=8 K=4 g=1` at 1080p.
+[Native Gaze](p10_w2_gaze_native_report.md) and its [parity and device-packing
+closure](p12_w2_gaze_final_closure_report.md) start from visibility, keep active
+operators in device slots and solve only the demanded subgraph. In the final Wave 3
+closure on GPU 2 (`n=8 K=4 g=1`, 1920×1080, 3-run medians against fresh `vk_render_gaze`
+controls), **all 4 scenes × 4 views (16/16 P9 GPU images) clear 45 dB sRGB PSNR**, and
+`gaze_native_pack.comp` eliminates host coefficient download and repacking (**0 B**
+coefficient readback):
 
-| Scene | V1 active / total | CPU → GPU provider V1 ms | Cold gain | GPU V2 ms | GPU V1 / V2 dB | 45 dB both views |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| enclosure | 12/13 | 1,303.78 → 547.64 | 2.38× | 4.97 | 46.89 / 46.79 | pass |
-| blog_spheres | 11/12 | 1,782.74 → 850.94 | 2.10× | 6.55 | 51.19 / 51.62 | pass |
-| workshop | 36/37 | 12,301.04 → 3,294.33 | 3.73× | 11.39 | 41.70 / 41.74 | open |
-| reading_room | 172/178 | 22,496.61 → 8,825.22 | 2.55× | 8.87 | 37.29 / 39.94 | open |
+| Scene | P9 PSNR V1 / V2 / V3 / V4 (dB) | Cold V1 (Legacy CPU → P9 GPU) | Cold speedup (vs CPU / vs GPU-hook) | Warm V2 (Legacy CPU / GPU-hook → P9 GPU) | **Warm V2 speedup (vs CPU / vs GPU-hook)** |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| enclosure | **51.96 / 52.06 / 50.95 / 51.94** ✅ | 1.535 → **0.329 s** | **4.66× / 5.16×** | 472.4 / 384.5 → **3.89 ms** | **121.6× / 98.9×** |
+| blog_spheres | **54.65 / 55.93 / 51.56 / 54.65** ✅ | 3.107 → **0.469 s** | **6.62× / 7.94×** | 1,256.9 / 1,166.4 → **5.51 ms** | **228.0× / 211.6×** |
+| workshop | **48.20 / 48.18 / 46.07 / 48.12** ✅ | 27.412 → **1.309 s** | **20.94× / 13.25×** | 6,723.2 / 3,591.1 → **8.71 ms** | **772.1× / 412.4×** |
+| reading_room | **46.84 / 48.67 / 47.17 / 46.83** ✅ | 27.080 → **2.855 s** | **9.49× / 9.26×** | 10,078.2 / 6,468.1 → **8.01 ms** | **1,258.6× / 807.7×** |
 
-The first `reading_room` repetition reached 47.36 ms on V2. The warm medians do
-not bound latency on a miss. For historical context, divide the archived *accounted*
-V2 costs by these newer full-frame medians. `reading_room` gives
-$8646.75/8.87\approx975$× against legacy GPU Gaze. `workshop` gives
-$3400.43/11.39\approx299$× against the GPU hook and $4793.99/11.39\approx421$×
-against CPU Gaze with GPU Flight. The old total mixes host and GPU intervals.
-These cross-series ratios also compare different estimators. They are not paired,
-equal-quality speedups.
+Against the updated native CPU operator provider, device-side P9 packing delivered
+**8.46×** (`11.07 → 1.31 s`) cold speedup on `workshop` and **5.59×** (`15.95 → 2.85 s`)
+on `reading_room`. All warm medians stayed below **9 ms** (worst single warm frame across
+36 samples was `14.60 ms`), with `0` SyncVal errors, max column `1.0000054`, and `0` invalid
+scalars across 156,697,188 checked values per provider.
+
+**What closed the final 3–5 dB parity gap (accepted vs rejected in closure):**
+- **Accepted:** (1) Switching exposed transport from forward scatter to receiver-side
+  64-ray keyed gather (`+0.97/+1.26 dB` on `workshop`, `+4.62/+2.61 dB` on `reading_room`);
+  (2) associating lamp hits with clipped fragments by inward margin (`+0.76 dB`) and
+  distributing 4×4 material draws via four linear tent lobes (`+1.25/+3.83 dB` on
+  `reading_room`); (3) inclusive `roughness * K <= 1` on fully metallic uncoated cells;
+  (4) GPU **cutout-aware support reachability probing** (excluding unreachable floor/wall
+  and exterior-sky supports from Flight charts while preserving alpha cutouts like the
+  perforated pegboard — jumping `workshop` **`+12.64/+13.65 dB`** to `48.20/48.18 dB` and
+  `reading_room` to `46.84/48.67 dB`!); (5) device-side P9 packing (`gaze_native_pack.comp`,
+  removing `1,283 / 2,566 ms` host downloads) + cached staging readback (`-25 / -42 ms`).
+- **Rejected during closure:** (1) Blanket masking of all contact faces (`workshop`
+  collapsed **`-13.83/-15.45 dB`** to `30.29 dB` by erasing under-furniture light);
+  (2) opaque-only reachability without alpha cutouts (sealed the pegboard, dropping
+  `workshop` **`-8.68/-10.44 dB`**); (3) treating any nearby hit as open (`reading_room`
+  dropped **`-4.32 dB`**); (4) replacing forwarded sky with reverse scene queries
+  (`+208.7 ms` for only `+0.12 dB`). Earlier Wave 1–2 accepted/rejected ablations remain
+  archived in [the first Gaze report](p10_w2_gaze_native_report.md) and summarized below.
 
 ### Accepted in the streaming engine
 
@@ -268,16 +336,19 @@ are local to the named stage and cannot be added to predict the final frame.
 
 ## What to measure next
 
-1. **Cold static frames.** The eight-thread `workshop` medians were 41,147.23 ms
-   for setup and $H$ and 47,205.02 ms for sources and links. Time host assembly,
-   lamp walks and exit construction separately before optimizing another kernel.
-2. **Streaming quality.** The V2 deficits are 3.26 and 5.06 dB on `workshop` and
-   `reading_room`. The room misses by 7.71 dB on V1. Forward transport can
-   illuminate cells and directions absent from the backward demand. Compare sky,
-   indirect flux, open masks and history per face. Inspect the bench reflections,
-   book spines and doorway bands. Both CPU and GPU providers miss these views.
-   Time GPU construction, host repacking and support upload independently.
-3. **Storage and sampling.** Move sorting, conservative quantization and Delta16
-   packing to the device while retaining a decoded audit. Test stable physical
-   sample keys independent of global entry numbering. Hold sample count fixed to
-   isolate renumbering. Recheck both flux and images before changing defaults.
+1. **Cold static geometry & memory.** With empty-space `H`, operators, sources and `G`
+   all on GPU (`workshop` cold frame `9.185 s`, GPU light transport only `3.30 s`),
+   the dominant remaining cold cost is CPU geometric region cutting (`4.35 s`) plus
+   peak temporary `H` COO scratch (~`4.09 GB` on `workshop`). Investigate streaming
+   `H` compaction and deterministic parallel region construction.
+2. **Streaming cold chart upload & point highlights.** Native Gaze now clears `45 dB`
+   on all 16 P9 GPU views (`46.07–55.93 dB`) with zero host coefficient download, while
+   host-side Flight chart construction (`329 ms` on `workshop`, `828 ms` on `reading_room`)
+   leads remaining cold projection cost. Also verify reachability refreshes when a
+   camera moves between disconnected rooms with an unchanged active-cell set, and
+   inspect localized specular highlights on bright tools and book spines.
+3. **Entry-ID-independent source keys & pipeline reuse.** Device U8+Delta16 packing
+   now runs in `12.3–28.1 ms` warm and beats FP16 in `512/512` steady-clock SpMV pairs;
+   reusing pack pipelines/scratch can cut first-call latency (`55–107 ms`), and keying
+   continuation RNG by stable physical geometry instead of global entry ID would allow
+   `Adaptive-K` to run without fine-grid source precomputation.
