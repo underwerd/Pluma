@@ -179,31 +179,55 @@ namespace bolt::vk::frame {
         return count;
     }
 
-    // Audit the actual storage consumed by SolverGpu, including the final exit shares.
-    inline void audit(const VkContext& ctx, const GpuCellAssetTable& a) {
-        std::vector<std::array<Real, 4>> w(a.total_nnz);
-        std::vector<uint32_t> col(a.total_nnz);
-        if (a.total_nnz) {
-            ctx.download_buffer(a.val_rgb, w.data(), w.size() * sizeof(w[0]));
-            ctx.download_buffer(a.col_idx, col.data(), col.size() * sizeof(col[0]));
-        }
-        std::vector<std::array<CompensatedSum, 3>> sum(a.unknown_count);
+    // Sum the solver's actual FP32 columns after the timed read. Incident
+    // values are pre-response flux, so they do not enter the energy budget.
+    inline void audit(const VkContext& ctx, const GpuCellAssetTable& a, const GpuTransportLinks& links) {
+        using Channels3 = std::array<CompensatedSum, 3>;
+        std::vector<Channels3> sum(a.unknown_count);
         size_t bad = 0;
+        auto read = [&]<typename T>(const GpuBuffer& b, std::vector<T>& v) {
+            if (!v.empty()) {
+                ctx.download_buffer(b, v.data(), v.size() * sizeof(T));
+            }
+        };
+        auto add = [&](uint32_t count, const GpuBuffer& columns, const GpuBuffer& values) {
+            std::vector<std::array<Real, 4>> w(count);
+            std::vector<uint32_t> col(count);
+            read(columns, col);
+            read(values, w);
+            for (size_t j = 0; j < count; ++j) {
+                for (int k = 0; k < 3; ++k) {
+                    const Real value = w[j][k];
+                    bad += !std::isfinite(value) || value < 0;
+                    sum.at(col[j])[k] += value;
+                }
+            }
+            Real peak = 0;
+            for (const auto& c : sum) {
+                for (const auto& channel : c) {
+                    peak = std::max(peak, channel.value());
+                }
+            }
+            return peak;
+        };
+        const Real f = add(a.total_nnz, a.col_idx, a.val_rgb);
+        const Real fg = add(links.g_nnz, links.g_col_idx, links.g_val_rgb);
+        std::vector<CompensatedSum> h(a.entry_count);
+        std::vector<Real> w(links.h_nnz);
+        std::vector<uint32_t> col(links.h_nnz);
+        read(links.h_col_idx, col);
+        read(links.h_vals, w);
+        for (size_t i = 0; i < w.size(); ++i) {
+            bad += !std::isfinite(w[i]) || w[i] < 0;
+            h.at(col[i]) += w[i];
+        }
         Real peak = 0;
-        for (size_t j = 0; j < w.size(); j++) {
-            for (int k = 0; k < 3; k++) {
-                auto value = w[j][k];
-                bad += !std::isfinite(value) || value < 0;
-                sum.at(col[j])[k] += value;
-            }
+        for (const auto& x : h) {
+            peak = std::max(peak, x.value());
         }
-        for (const auto& c : sum) {
-            for (const auto& channel : c) {
-                peak = std::max(peak, channel.value());
-            }
-        }
-        std::printf("solver_terms=%u max_column=%.9g bad_weights=%zu\n", a.total_nnz, peak, bad);
-        require(!bad && peak <= Real(1.0001), "Packed operator passivity");
+        std::printf("solver_terms=%u max_column=%.9g max_FG=%.9g max_H=%.9g bad_weights=%zu\n", a.total_nnz, f, fg,
+                    peak, bad);
+        require(!bad && std::max({f, fg, peak}) <= Real(1.0001), "Packed operator passivity");
     }
 
     inline Result run(const VkContext& ctx, const std::string& name, const Options& o, const std::string& mode,
@@ -369,7 +393,7 @@ namespace bolt::vk::frame {
         require(!bad && out.rounds < solve_options.max_rounds && out.rgb.size() == size_t(o.width) * o.height * 3,
                 "Field, image or convergence");
         if (o.audit && out.accelerated) {
-            audit(ctx, assets);
+            audit(ctx, assets, v.links);
             require(v.field.total_patches > 0, "Flight produced an empty patch table");
         }
         out.u = std::move(solved.u);
