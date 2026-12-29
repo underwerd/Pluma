@@ -25,6 +25,8 @@ namespace bolt::vk {
         const GpuBuffer* motion = nullptr;
         // Optional linear RGB triples to add after filtering indirect light.
         const GpuBuffer* direct = nullptr;
+        // Read actor RGBA and packed RG16F motion directly instead of RGB and float2.
+        bool packed_actor = false;
     };
 
     struct HybridDenoiserOptions {

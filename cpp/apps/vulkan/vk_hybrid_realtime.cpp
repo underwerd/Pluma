@@ -312,11 +312,9 @@ int main(int argc, char** argv) try {
 
     // 3. Dynamic Articulated/Deforming Actor Hybrid Layer (zero-copy bound to FlightReaderGpu output!)
     std::unique_ptr<HybridDynamicActorGpu> actor;
-    std::unique_ptr<BridgePass> bridge;
     if (use_actor) {
         actor = std::make_unique<HybridDynamicActorGpu>(ctx, live_view, ro.vis);
         actor->bind_flight(amortized.flight_field(), flight_reader.output_rgb_buffer());
-        bridge = std::make_unique<BridgePass>(ctx, static_cast<uint32_t>(W), static_cast<uint32_t>(H));
     }
 
     // 4. Optional O(1) Many-Light ReSTIR DI
@@ -330,7 +328,7 @@ int main(int argc, char** argv) try {
 
     if (!cli.out_dir.empty()) fs::create_directories(cli.out_dir);
 
-    std::vector<double> t_gi, t_vis, t_flight, t_actor, t_bridge, t_denoise, t_restir, t_total;
+    std::vector<double> t_gi, t_vis, t_flight, t_actor, t_denoise, t_restir, t_total;
     GpuCamera prev_cam = cam0;
     PixelJitter prev_j = {0.0f, 0.0f};
     uint64_t bad_pixels = 0;
@@ -376,7 +374,6 @@ int main(int argc, char** argv) try {
         const auto fres = flight_reader.read(live_view, ray_cam, ro.vis, amortized.flight_field(), fopt);
 
         double actor_ms = 0.0;
-        double bridge_ms = 0.0;
         if (use_actor) {
             const ActorPose pose = make_actor_pose(scene_name, u);
             auto scopes = actor->render(clip_cam, pose, /*reset_history=*/(step <= 0));
@@ -389,19 +386,19 @@ int main(int argc, char** argv) try {
             if (actor_ms == 0.0) {
                 for (const auto& s : scopes) actor_ms += s.milliseconds;
             }
-            bridge_ms = bridge->run(actor->output(), actor->motion());
         }
 
         HybridDenoiserInput din{
             live_view,
             ro.vis,
-            use_actor ? bridge->rgb_buf : flight_reader.output_rgb_buffer(),
+            use_actor ? actor->output() : flight_reader.output_rgb_buffer(),
             cam,
             prev_cam,
             j,
             prev_j,
-            use_actor ? &bridge->motion_buf : nullptr,
+            use_actor ? &actor->motion() : nullptr,
             nullptr,
+            use_actor,
         };
         HybridDenoiserOptions dopt;
         dopt.atrous_passes = 3;
@@ -413,12 +410,11 @@ int main(int argc, char** argv) try {
 
         if (step >= 0) {
             const double gi_tot = gi_ms.solve_step_gpu_ms + gi_ms.patch_update_gpu_ms;
-            const double frame_tot = gi_tot + vis_ms + fres.flight_gpu_ms + actor_ms + bridge_ms + dm.total_ms();
+            const double frame_tot = gi_tot + vis_ms + fres.flight_gpu_ms + actor_ms + dm.total_ms();
             t_gi.push_back(gi_tot);
             t_vis.push_back(vis_ms);
             t_flight.push_back(fres.flight_gpu_ms);
             t_actor.push_back(actor_ms);
-            t_bridge.push_back(bridge_ms);
             t_denoise.push_back(dm.total_ms());
             if (restir) t_restir.push_back(restir_ms);
             t_total.push_back(frame_tot);
@@ -444,7 +440,6 @@ int main(int argc, char** argv) try {
     const double med_vis = median(t_vis);
     const double med_flight = median(t_flight);
     const double med_actor = median(t_actor);
-    const double med_bridge = median(t_bridge);
     const double med_denoise = median(t_denoise);
     const double med_total = median(t_total);
     const double p95_total = p95(t_total);
@@ -454,7 +449,7 @@ int main(int argc, char** argv) try {
     std::printf("  Amortized U8 GI (k=%d + patch) : %7.3f ms\n", cli.k_rounds, med_gi);
     std::printf("  Classic VkRenderPass Room Vis  : %7.3f ms\n", med_vis);
     std::printf("  Flight Readout (g=%d)           : %7.3f ms\n", cli.g, med_flight);
-    std::printf("  Dynamic Actor (deform+BLAS+GI) : %7.3f ms (bridge: %.3f ms)\n", med_actor, med_bridge);
+    std::printf("  Dynamic Actor (deform+BLAS+GI) : %7.3f ms\n", med_actor);
     std::printf("  SVGF + 3-pass A-Trous + TAA    : %7.3f ms\n", med_denoise);
     if (restir) {
         std::printf("  [Standalone] ReSTIR DI (O(1))  : %7.3f ms\n", median(t_restir));
