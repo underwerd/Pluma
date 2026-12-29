@@ -79,7 +79,7 @@ Path launch(uint index) {
         hi=rayQueryGetIntersectionTEXT(rq,true);
         uint id=rayQueryGetIntersectionInstanceCustomIndexEXT(rq,true);
         uint tri=first[id]+rayQueryGetIntersectionPrimitiveIndexEXT(rq,true);
-        if (analytic && land(tri,o+hi*d,d,rayQueryGetIntersectionBarycentricsEXT(rq,true),power/pdf))
+        if ((analytic || (id==skip && demanded(id) && assets[slotOf(id)].atlas.z==0)) && land(tri,o+hi*d,d,rayQueryGetIntersectionBarycentricsEXT(rq,true),power/pdf))
             return Path(vec4(0),vec4(0),vec4(0));
     }
     return Path(vec4(o,0),vec4(d,hi),vec4(power/pdf,uintBitsToFloat(skip)));
