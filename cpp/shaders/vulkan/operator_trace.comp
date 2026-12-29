@@ -119,7 +119,7 @@ void main() {
         Patch a=patches[node.patchId];
         Piece p=pieces[fragments[start].piece];
         skip=p.plane;
-        d=a.bins==1 ? v.x*p.t1+float(a.side)*(v.y*p.t2+v.z*p.normal) : v.x*a.u+v.y*a.v+v.z*a.normal;
+        d=a.isUniform==1 ? v.x*p.t1+float(a.side)*(v.y*p.t2+v.z*p.normal) : v.x*a.u+v.y*a.v+v.z*a.normal;
         nominal=node.measure/(node.bins*n);
         if(dot(d,p.normal)*a.side<=0) { atomicAdd(rows[source].sink,nominal); return; }
     }

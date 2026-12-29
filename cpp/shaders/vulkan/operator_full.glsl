@@ -47,7 +47,7 @@ struct Fragment {
 };
 struct Patch {
     vec3 u; int first;
-    vec3 v; int bins;
+    vec3 v; int isUniform;
     vec3 normal; int side;
 };
 struct SamplePoint {
@@ -125,7 +125,7 @@ int squareOf(vec3 w, vec3 u, vec3 v, int K) {
 int stateOf(int p, vec3 w, int K) {
     if(p<0) return -1;
     Patch a=patches[p];
-    if(a.bins==1) return a.first;
+    if(a.isUniform==1) return a.first;
     float z=dot(w,a.normal);
     if(z<=0) {
         w-=z*a.normal;

@@ -304,7 +304,7 @@ namespace bolt::vk::full {
             for (int p = 0; p < set.count(); p++) {
                 const auto& a = set.patch(p);
                 int bins = a.uniform ? 1 : k * k;
-                patches.push_back({a.frame.t1, int(size32(nodes)), a.frame.t2, bins, a.frame.m, a.side});
+                patches.push_back({a.frame.t1, int(size32(nodes)), a.frame.t2, int(a.uniform), a.frame.m, a.side});
                 U pos[3] = {};
                 auto valid = [&](int f) { return (a.face >= 0) == (fr[f].entry_piece >= 0) && fr[f].area > 0; };
                 Real area_sum = 0;

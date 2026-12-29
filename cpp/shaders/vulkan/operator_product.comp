@@ -40,7 +40,7 @@ void main() {
             continue;
         }
         Response r=response[t];
-        bool plain=patches[dst.patchId].bins==1;
+        bool plain=patches[dst.patchId].isUniform==1;
         float mass=(entry || plain)?r.x:r.z;
         if(mass<=0) continue;
         float factor=e.weight/mass;

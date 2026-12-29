@@ -17,7 +17,7 @@ void deposit(Event e, int target, vec3 w, bool ray) {
     }
     if(target<0) return;
     Node n=nodes[e.node];
-    bool plain=patches[n.patchId].bins==1;
+    bool plain=patches[n.patchId].isUniform==1;
     uint start=n.materialRow+((!plain && e.fromEntry==0)?32:0);
     for(uint i=start;i<start+(plain?1:32);i++) {
         uint prev=atomicCompSwap(bins[i].row,0,uint(target+1));
@@ -44,7 +44,7 @@ void main() {
     vec2 uv=texcoord(t,b);
     vec3 rho=m.rho_metallic.xyz*lookup(m.tex0.x,uv,true).rgb;
     Patch a=patches[n.patchId];
-    if(a.bins==1) {
+    if(a.isUniform==1) {
         atomicAdd(response[e.node].x,e.weight);
         deposit(e,int(e.node),rho,false);
         return;

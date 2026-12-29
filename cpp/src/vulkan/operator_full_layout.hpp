@@ -60,7 +60,7 @@ namespace bolt::vk::full {
         Vec3 u;
         int first;
         Vec3 v;
-        int bins;
+        int uniform;
         Vec3 normal;
         int side;
     };
