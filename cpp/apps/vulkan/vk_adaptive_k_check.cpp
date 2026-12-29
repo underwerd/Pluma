@@ -8,6 +8,7 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <limits>
 #include <omp.h>
 #include <optional>
 
@@ -78,6 +79,56 @@ namespace {
         Matrix& operator=(const Matrix&) = delete;
         ~Matrix() { destroy_cell_assets(ctx, assets); }
     };
+
+    // GPU histogram placement is unordered within a length class. Compare the
+    // entire encoded row at each unique target, including padding and escapes.
+    void check_stream(const VkContext& ctx, const Matrix& device, const Matrix& reference) {
+        const auto& a = device.assets;
+        const auto& b = reference.assets;
+        require(device.audit.escapes == reference.audit.escapes &&
+                    device.audit.payload_bytes == reference.audit.payload_bytes &&
+                    a.buckets.non_empty_rows == b.buckets.non_empty_rows,
+                "U8 stream size mismatch");
+        std::vector<GpuBucketRecord> rows(a.buckets.non_empty_rows);
+        std::vector<uint32_t> actual(device.audit.payload_bytes / 4), expected(actual.size());
+        if (rows.empty()) {
+            return;
+        }
+        ctx.download_buffer(a.bucket_info, rows.data(), rows.size() * sizeof(GpuBucketRecord));
+        ctx.download_buffer(a.col_idx, actual.data(), device.audit.payload_bytes);
+        ctx.download_buffer(b.col_idx, expected.data(), reference.audit.payload_bytes);
+        std::vector<GpuBucketRecord> by_target(a.unknown_count);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            auto& row = rows[i];
+            auto& slot = by_target.at(row.target);
+            require(!slot.end && row.begin < row.end && (row.end - row.begin <= 16) == (i < a.buckets.b1_count),
+                    "Invalid device bucket");
+            slot = row;
+        }
+        auto cpu = b.host_bucket_info;
+        std::sort(cpu.begin(), cpu.end(), [](auto& x, auto& y) { return x.begin < y.begin; });
+        for (size_t i = 0; i < cpu.size(); ++i) {
+            const auto& row = cpu[i];
+            const auto& gpu = by_target.at(row.target);
+            size_t end = i + 1 < cpu.size() ? cpu[i + 1].begin : expected.size();
+            require(gpu.cell == row.cell && gpu.end - gpu.begin == row.end - row.begin &&
+                        gpu.begin + (end - row.begin) <= actual.size(),
+                    "Device row metadata mismatch");
+            for (size_t j = row.begin; j < end; ++j) {
+                auto word = actual[gpu.begin + (j - row.begin)];
+                if (word != expected[j]) {
+                    std::fprintf(stderr, "U8 mismatch target=%u terms=%u word=%zu gpu=%08x cpu=%08x\n", row.target,
+                                 row.end - row.begin, j - row.begin, word, expected[j]);
+                    throw std::runtime_error("Device packed stream mismatch");
+                }
+            }
+        }
+        require(std::abs(device.audit.max_column - reference.audit.max_column) <=
+                        std::numeric_limits<Real>::epsilon() &&
+                    std::abs(device.audit.max_with_relation - reference.audit.max_with_relation) <=
+                        std::numeric_limits<Real>::epsilon(),
+                "Device column maxima mismatch");
+    }
 
     // Wall timestamps align the measurement window with external nvidia-smi sampling.
     // The intervals themselves use steady_clock and the solver's Vulkan timestamps.
@@ -212,11 +263,27 @@ namespace {
         bool passed = true;
         Matrix half(ctx), compact(ctx);
         const std::array<Matrix*, 2> matrices{&half, &compact};
-        for (auto* matrix : matrices) {
-            auto fmt = matrix == &half ? MatrixCompression::FP16 : MatrixCompression::U8Delta16;
+        auto device_pack = [&](Matrix& matrix) {
+            auto begin = Clock::now();
+            matrix.assets = pack_solver_matrix(ctx, raw, MatrixCompression::U8Delta16, matrix.audit, nullptr, &v.links);
+            matrix.pack_ms = ms(begin);
+        };
+        start = Clock::now();
+        half.assets = pack_solver_matrix(ctx, raw, MatrixCompression::FP16, half.audit, &light.relation);
+        half.pack_ms = ms(start);
+        device_pack(compact);
+        if (o.audit) {
+            Matrix reference(ctx);
             start = Clock::now();
-            matrix->assets = pack_solver_matrix(ctx, raw, fmt, matrix->audit, &light.relation);
-            matrix->pack_ms = ms(start);
+            reference.assets =
+                pack_solver_matrix(ctx, raw, MatrixCompression::U8Delta16Reference, reference.audit, &light.relation);
+            reference.pack_ms = ms(start);
+            check_stream(ctx, compact, reference);
+            std::printf("audit scene=%s policy=%s cpu_pack=%.4f device_pack=%.4f words=%llu mismatches=0 "
+                        "cpu_peak=%.9g cpu_fg=%.9g\n",
+                        name, policy.c_str(), reference.pack_ms, compact.pack_ms,
+                        static_cast<unsigned long long>(reference.audit.payload_bytes / 4), reference.audit.max_column,
+                        reference.audit.max_with_relation);
         }
         const auto& b = half.assets.buckets;
         const auto& rows = half.assets.host_bucket_info;
@@ -226,6 +293,18 @@ namespace {
                     static_cast<unsigned long long>(b.b32_nnz), rows.empty() ? 0 : rows.back().end - rows.back().begin);
         if (timing) {
             benchmark(solver, v.links, light, matrices, name, policy, trial);
+            for (int i = 0; i < 3; ++i) {
+                Matrix repeat(ctx);
+                auto begin = epoch_ms();
+                device_pack(repeat);
+                require(repeat.audit.payload_bytes == compact.audit.payload_bytes &&
+                            repeat.audit.escapes == compact.audit.escapes &&
+                            repeat.audit.max_column == compact.audit.max_column &&
+                            repeat.audit.max_with_relation == compact.audit.max_with_relation,
+                        "Device pack changed between repetitions");
+                std::printf("repack scene=%s policy=%s index=%d begin=%lld end=%lld ms=%.4f\n", name, policy.c_str(), i,
+                            begin, epoch_ms(), repeat.pack_ms);
+            }
         } else {
             full.release_build_storage();
             require(full.bytes() < builder_bytes, "Build storage was not released");
@@ -301,6 +380,8 @@ int main(int argc, char** argv) try {
             cfg.device_index = std::stoi(value());
         } else if (a == "--validation") {
             cfg.enable_validation = true;
+        } else if (a == "--audit") {
+            o.audit = true;
         } else if (a == "--benchmark") {
             timing = true;
         } else if (a == "--trials") {
