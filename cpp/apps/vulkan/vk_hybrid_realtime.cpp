@@ -383,7 +383,6 @@ int main(int argc, char** argv) try {
             if (restir) {
                 HybridRestirOptions ropt;
                 ropt.candidates = 16;
-                ropt.adaptive_candidates = true;
                 ropt.neighbors = 3;
                 ropt.spatial_passes = 1;
                 ropt.seed = 11u + static_cast<uint32_t>(f);
