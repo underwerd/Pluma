@@ -1,0 +1,9 @@
+#version 460
+#include "operator_full.glsl"
+// Only private-to-OUT terms remain in these rows. G owns the complementary share.
+void main() {
+    uint i=index1D();
+    if(i>=pc.nodes || nodes[i].patchId>=0) return;
+    float scale=exitScale[i];
+    for(uint k=ptr[i];k<ptr[i+1];k++) value[k].xyz*=scale;
+}
