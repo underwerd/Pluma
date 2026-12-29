@@ -1,0 +1,131 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#include "gaze_native_asset.glsl"
+#extension GL_EXT_shader_atomic_float : require
+#include "gaze_native_lamps.glsl"
+#include "gaze_native_deposit.glsl"
+#include "gaze_native_path.glsl"
+layout(local_size_x=128) in;
+
+vec2 samplePiece(Data a,uint h,inout uint seed) {
+    float p = rand01(seed);
+    uint j = h+3;
+    for(uint l=1;l<a.words[h+2];++l) {
+        p -= uintBitsToFloat(a.words[j+1]);
+        if (p<=0) break;
+        j+=2+2*a.words[j];
+    }
+    uint n = a.words[j];
+    j+=2;
+    vec2 start = pointAt(a,j), b = pointAt(a,j+2), c = pointAt(a,j+4);
+    // Area-weighted fan triangle reservoir.
+    float sum = 0;
+    for(uint k=2;k<n;++k) {
+        vec2 v = pointAt(a,j+2*k-2), w = pointAt(a,j+2*k);
+        float area = abs(wedge(v-start,w-start));
+        sum+=area;
+        if (rand01(seed)*sum<area) { b=v; c=w; }
+    }
+    float x = sqrt(rand01(seed)), y = rand01(seed);
+    return mix(start,mix(b,c,y),x);
+}
+
+uvec2 traceEdge(Cell cell,uint id,uint i) {
+    uint col = i/pc.rays;
+    uint seed = mixBits(i^mixBits(id));
+    Data a = cell.data;
+    uint h = cell.base.w+a.words[cell.base.z+col];
+    uint f = directory[id].x+a.words[h];
+    GpuRegionFace face = faces[f];
+    vec2 st = samplePiece(a,h,seed);
+    vec3 o = face.origin_uu.xyz+st.x*face.eu_vv.xyz+st.y*face.ev_area.xyz;
+    uint bin = col-a.words[h+1], K = cell.shape.z;
+    float x = 2*(bin%K+rand01(seed))/K-1;
+    float y = 2*(bin/K+rand01(seed))/K-1;
+    float r = abs(x)>abs(y) ? x : y;
+    float angle = r==0 ? 0 : (abs(x)>abs(y) ? y/x : 2-x/y)*BOLT_PI/4;
+    vec3 d = r*(cos(angle)*normalize(face.eu_vv.xyz)+sin(angle)*normalize(face.ev_area.xyz))+
+             sqrt(max(0,1-r*r))*normal[f].xyz;
+    vec3 w=vec3(1);
+    uint prev=BOLT_INVALID_ID;
+    float lo=0;
+    for (uint depth=0;depth<pc.limit;++depth) {
+        float t=pc.camera.up_zfar.w;
+        uint target;
+        if(depth==0 && a.words[h-2]!=BOLT_INVALID_ID) {
+            target=directory[a.words[h-2]].x+a.words[h-1];
+            t=0;
+        } else target=enterRegion(o,d,lo,t,id);
+        if (target==BOLT_INVALID_ID) break;
+        id=faces[target].ids.x;
+        if (!demanded(id)) break;
+        if (ranges[id].pad0==0) {
+            uint row=entryAt(target,o+t*d,d);
+            if (row==BOLT_INVALID_ID) break;
+            uvec3 q=uvec3(clamp(w,vec3(0),vec3(1))*1023);
+            return uvec2(slotOf(id)|(row<<16),q.x|(q.y<<10)|(q.z<<20));
+        }
+        // A cell with only sharp interactions has no broad response.
+        // Continue a physical miss in the same direction, or follow its
+        // internal reflections and transmission before visiting more faces.
+        lo=t;
+        for(uint j=0;j<pc.limit;++j) {
+            vec2 bary;
+            float hi;
+            uint tri=endpoint(o,d,prev,hi,bary,seed);
+            if(tri==BOLT_INVALID_ID || tris[tri].ids0.y!=id) break;
+            vec3 hit=o+hi*d;
+            if(!turn(tri,bary,hi,d,w,seed)) return uvec2(BOLT_INVALID_ID);
+            o=hit;
+            prev=tri;
+            lo=0;
+            if (j+1==pc.limit) return uvec2(BOLT_INVALID_ID);
+        }
+    }
+    return uvec2(BOLT_INVALID_ID);
+}
+
+// A subset keeps the original samples intact for a later return. Filter the
+// same destinations in the count and scatter passes to keep CSR compact.
+bool included(uvec2 dest) {
+    if (dest.x==BOLT_INVALID_ID) return false;
+    return pc.iteration==0 || directory[slots[dest.x&65535].x-1].w==pc.epoch;
+}
+
+// Count, reserve tightly packed row spans, scatter. Each outgoing sample
+// owns 1/R of a column and can reach at most one receiving bin.
+void main() {
+    uint id = frame.ids[gl_WorkGroupID.y];
+    uint slot = slotOf(id);
+    Cell c = assets[slot];
+    if(pc.phase==0 && gl_GlobalInvocationID.x==0) {
+        bool sharp=first[id]<first[id+1];
+        for(uint j=first[id];sharp && j<first[id+1];++j)
+            sharp=byLine(materials[tris[j].ids0.x],c.shape.z);
+        ranges[id].pad0=uint(sharp);
+    }
+    uint count = c.shape.x*((pc.phase==1 || pc.phase==3) ? pc.rays : 1);
+    for (uint i=gl_GlobalInvocationID.x;i<count;i+=gl_NumWorkGroups.x*128) {
+        if (pc.phase==0) c.rows.items[i]=uvec2(0);
+        if (pc.phase==1) {
+            uvec2 dest;
+            if (pc.iteration==0) {
+                dest=traceEdge(c,id,i);
+                c.scratch.items[i]=dest;
+            } else dest=c.scratch.items[i];
+            if (included(dest)) atomicAdd(assets[dest.x&65535].rows.items[dest.x>>16].y,1);
+        }
+        if (pc.phase==2) {
+            uint n = c.rows.items[i].y;
+            uint start = n>0 ? atomicAdd(frame.edges,n) : 0;
+            c.rows.items[i]=uvec2(start,0);
+        }
+        if (pc.phase==3) {
+            uvec2 dest = c.scratch.items[i];
+            if(!included(dest)) continue;
+            Links dst = assets[dest.x&65535].rows;
+            uint index = dst.items[dest.x>>16].x+atomicAdd(dst.items[dest.x>>16].y,1);
+            edges[index]=uvec2(slot|((i/pc.rays)<<16),dest.y);
+        }
+    }
+}

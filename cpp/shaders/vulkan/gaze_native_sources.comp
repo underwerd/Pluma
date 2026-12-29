@@ -1,0 +1,140 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_shader_atomic_float : require
+#include "gaze_native_asset.glsl"
+#include "gaze_native_lamps.glsl"
+#include "gaze_native_deposit.glsl"
+#include "gaze_native_path.glsl"
+layout(local_size_x=128) in;
+struct Path { vec4 originLo, directionHi, fluxSkip; };
+layout(std430,binding=24) buffer Paths { Path paths[]; };
+
+vec3 about(vec3 n,float z,float a) {
+    vec3 t=normalize(cross(n,abs(n.x)<0.8 ? vec3(1,0,0) : vec3(0,1,0)));
+    return n*z+sqrt(max(0,1-z*z))*(cos(a)*t+sin(a)*cross(n,t));
+}
+
+Path launch(uint index) {
+    // In this pass rays counts batches and phase-2 selects the random stream.
+    uint seed=mixBits(index^mixBits(pc.phase-2));
+    float pick=(index+rand01(seed))*lampCount()/pc.samples;
+    uint i=min(uint(pick),lampCount()-1);
+    if (fract(pick)>=table[i].threshold) i=table[i].other;
+    float pdf=table[i].probability*pc.samples*pc.rays;
+    bool analytic=i>=info.counts0.w && i<info.counts0.w+info.counts1.x+info.counts1.y+info.counts1.z;
+    vec3 o,d,power;
+    uint skip=BOLT_INVALID_ID, emitter=BOLT_INVALID_ID;
+    float u=rand01(seed), v=rand01(seed), a=rand01(seed), b=rand01(seed);
+    if (i<info.counts0.w) {
+        GpuAreaLight l=area[i];
+        emitter=l.ids.x;
+        skip=l.ids.y;
+        GpuTriangleMeta t=tris[emitter];
+        o=mix(t.p0_u0.xyz,mix(t.p1_v0.xyz,t.p2_u1.xyz,v),sqrt(u));
+        d=cosineRay(t.geo_n_v1.xyz,a,b);
+        power=BOLT_PI*l.metrics.x*materials[l.ids.z].emitted_roughness.rgb;
+    } else if ((i-=info.counts0.w)<info.counts1.x) {
+        o=points[i].pos_pad.xyz;
+        d=about(vec3(0,1,0),1-2*u,2*BOLT_PI*v);
+        power=4*BOLT_PI*points[i].intensity_pad.rgb;
+    } else if ((i-=info.counts1.x)<info.counts1.y) {
+        GpuSpotLamp l=spots[i];
+        float ci=l.pos_cos_inner.w, co=l.axis_cos_outer.w;
+        float solid=1-ci+(ci-co)/3;
+        float t=u*solid;
+        float z=t<1-ci ? 1-t : co+(ci-co)*pow(max(0,1-v),1.0/3);
+        o=l.pos_cos_inner.xyz;
+        d=about(l.axis_cos_outer.xyz,z,2*BOLT_PI*b);
+        power=2*BOLT_PI*solid*l.intensity_pad.rgb;
+    } else {
+        i-=info.counts1.y;
+        if (i<info.counts1.z) {
+            GpuDirectionalLamp sun=suns[i];
+            d=about(sun.dir_half_angle.xyz,mix(cos(sun.dir_half_angle.w),1,u),2*BOLT_PI*v);
+            power=disk()*sun.irradiance_pad.rgb;
+        } else {
+            float phi=2*BOLT_PI*v, y=1-2*u, r=sqrt(1-y*y);
+            d=-vec3(r*cos(phi),y,r*sin(phi));
+            vec3 L=info.env_light_area.rgb;
+            if (info.counts2.x>0) {
+                uint t=3*(min(uint(acos(y)/BOLT_PI*info.counts2.y),info.counts2.y-1)*info.counts2.x+
+                          min(uint(v*info.counts2.x),info.counts2.x-1));
+                L+=vec3(sky[t],sky[t+1],sky[t+2]);
+            }
+            power=disk()*4*BOLT_PI*L;
+        }
+        o=(info.aabb_min_radius.xyz+info.aabb_max_pad.xyz)*0.5+
+          info.aabb_min_radius.w*(sqrt(a)*about(d,0,2*BOLT_PI*b)-d);
+    }
+    vec3 flux=power/pdf;
+    for(uint depth=0;depth<pc.limit;++depth) {
+        vec2 bary;
+        float hi;
+        uint tri=endpoint(o,d,emitter,hi,bary,seed);
+        if(tri!=BOLT_INVALID_ID) {
+            uint id=tris[tri].ids0.y;
+            vec3 hit=o+hi*d;
+            if(turn(tri,bary,hi,d,flux,seed)) {
+                o=hit;
+                emitter=tri;
+                skip=id;
+                continue;
+            }
+            bool local=id==skip && demanded(id) && assets[slotOf(id)].atlas.z==0;
+            if ((analytic || depth>0 || local) && land(tri,hit,d,bary,flux))
+                return Path(vec4(0),vec4(0),vec4(0));
+        }
+        return Path(vec4(o,0),vec4(d,hi),vec4(flux,uintBitsToFloat(skip)));
+    }
+    atomicAdd(frame.truncated,1);
+    return Path(vec4(0),vec4(0),vec4(0));
+}
+
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if (pc.phase==0) {
+        Cell c=assets[slotOf(frame.ids[gl_WorkGroupID.y])];
+        for(uint j=i;j<c.shape.x;j+=gl_NumWorkGroups.x*128) c.field.x[3*c.shape.x+2*c.shape.y+j]=vec4(0);
+        for(uint j=i;j<c.shape.y;j+=gl_NumWorkGroups.x*128) c.field.x[5*c.shape.x+2*c.shape.y+j]=vec4(0);
+        return;
+    }
+    uint q=pc.iteration&1;
+    if (pc.phase==1) {
+        if(i==0) {
+            frame.paths[1-q]=0;
+            frame.groups=uvec4((frame.paths[q]+127)/128,1,1,0);
+        }
+        return;
+    }
+    if(i>=(pc.iteration==0 ? pc.samples : frame.paths[q]) || lampCount()==0) return;
+    Path ray;
+    if (pc.iteration==0) ray=launch(i);
+    else ray=paths[q*pc.samples+i];
+    if (all(equal(ray.fluxSkip.rgb,vec3(0)))) return;
+    vec3 o=ray.originLo.xyz,d=ray.directionHi.xyz;
+    float bound=ray.directionHi.w;
+    float t=bound*(1+pc.planeTolerance);
+    uint f=enterRegion(o,d,ray.originLo.w,t,floatBitsToUint(ray.fluxSkip.w));
+    if (f==BOLT_INVALID_ID) return;
+    uint id=faces[f].ids.x;
+    uint entry=entryAt(f,o+t*d,d);
+    if(entry!=BOLT_INVALID_ID) {
+        Cell c=assets[slotOf(id)];
+        uint dst=3*c.shape.x+2*c.shape.y+entry;
+        for(uint k=0;k<3;++k) atomicAdd(c.field.x[dst][k],ray.fluxSkip[k]);
+        if(pc.iteration==0) atomicAdd(frame.openHits,1);
+        else atomicAdd(frame.continued,1);
+        // Never re-spend the fraction captured by this cell. K is scalar.
+        if (ranges[id].pad0==0) ray.fluxSkip.rgb*=uintBitsToFloat(c.data.words[c.base.z-c.shape.x+entry]);
+    }
+    if (t<bound*(1-pc.planeTolerance) && any(greaterThan(ray.fluxSkip.rgb,vec3(0)))) {
+        if(pc.iteration+1>=pc.limit) {
+            atomicAdd(frame.truncated,1);
+            return;
+        }
+        ray.originLo.w=t;
+        ray.fluxSkip.w=uintBitsToFloat(id);
+        uint next=atomicAdd(frame.paths[1-q],1);
+        paths[(1-q)*pc.samples+next]=ray;
+    }
+}

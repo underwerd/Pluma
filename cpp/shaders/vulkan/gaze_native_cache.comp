@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#include "gaze_native_state.glsl"
+layout(local_size_x=1) in;
+layout(std430,binding=16) buffer Ranges { GpuCellFieldRange ranges[]; };
+
+// Pin every hit before selecting any victims. A tied epoch is broken by slot.
+void main() {
+    if (frame.count>pc.capacity) {
+        frame.faults |= 2;
+        return;
+    }
+    // In a static scene a smaller request is already fully covered by
+    // the previous solution. Keep its support and avoid dropping links
+    // to indirect emitters outside this camera's breadth-first frontier.
+    bool covered=pc.epoch>1 && frame.count>0;
+    for (uint i=0; i<frame.count && covered; ++i)
+        covered=directory[frame.ids[i]].w==pc.epoch-1;
+    if (covered) {
+        frame.tail[0]=0;
+        for (uint i=0; i<pc.capacity; ++i) {
+            if (slots[i].x!=0 && slots[i].y==pc.epoch-1) insertCell(slots[i].x-1,0);
+        }
+    }
+    for (uint i=0; i<pc.capacity; ++i) {
+        if (slots[i].x!=0 && slots[i].y+1==pc.epoch) ranges[slots[i].x-1].has_complement=0;
+    }
+    for (uint i=0; i<frame.count; ++i) {
+        uint id = frame.ids[i];
+        uint old = directory[id].z;
+        directory[id].w = pc.epoch;
+        if (old != 0) slots[old-1].y = pc.epoch;
+        else frame.requests[frame.misses++].x = id;
+    }
+    for (uint i=0; i<frame.misses; ++i) {
+        uint best = 0;
+        for (uint j=1; j<pc.capacity && slots[best].y!=0; ++j)
+            if (slots[j].y < slots[best].y) best = j;
+        uint victim = slots[best].x;
+        if (victim!=0) directory[victim-1].z = 0;
+        uint id = frame.requests[i].x;
+        directory[id].z = best+1;
+        slots[best] = uvec2(id+1,pc.epoch);
+        frame.requests[i].y = best;
+    }
+}

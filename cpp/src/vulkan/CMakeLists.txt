@@ -183,7 +183,6 @@ include("${BOLT_ROOT}/src/vulkan/p7_w1_amortized.cmake")
 include("${BOLT_ROOT}/src/vulkan/p7_w3_actor.cmake")
 include("${BOLT_ROOT}/src/vulkan/p7_hybrid_realtime.cmake")
 include("${BOLT_ROOT}/src/vulkan/p8_web_roam.cmake")
-
 add_library(bolt_vulkan_operator_full STATIC
             "${BOLT_ROOT}/src/vulkan/operator_full_gpu.cpp"
             "${BOLT_ROOT}/src/vulkan/operator_full_layout.cpp")
@@ -200,3 +199,4 @@ target_link_libraries(vk_operator_full_check PRIVATE bolt_vulkan_operator_full b
                       bolt_vulkan_read bolt_backend_pencil_fp32 bolt_backend_lamp_fp32
                       bolt_frontend_empty_fp32 bolt_frontend_handmade_fp32 bolt_io_fp32)
 include("${BOLT_ROOT}/src/vulkan/p10_w3_adaptive_k.cmake")
+include("${BOLT_ROOT}/src/vulkan/p10_w2_gaze_native.cmake")
