@@ -5,7 +5,7 @@
 #include <stdexcept>
 
 #include "bolt/backend/gaze/row.hpp"
-#include "gaze_native_full.hpp"
+#include "gaze_native_projection.hpp"
 #include "bolt/core/squares.hpp"
 #include "bolt/core/numerics.hpp"
 
@@ -227,7 +227,12 @@ namespace bolt::vk {
                 : ctx(context), scene(s), gpu(g), carrier(c), space(c), kind(choice), k(squares), builder(counts) {}
 
             void prepare(std::span<const int> ids) override {
-                native::FullBatch batch(ctx, scene, gpu, carrier, space, ids, kind, k, builder);
+                auto owner =
+                    std::make_shared<native::FullBatch>(ctx, scene, gpu, carrier, space, ids, kind, k, builder);
+                auto& batch = *owner;
+                for (int id : ids) {
+                    batches[id] = owner;
+                }
                 packed.clear();
                 packed.resize(ids.size());
                 index.clear();
@@ -279,9 +284,30 @@ namespace bolt::vk {
                         field.area = patch.area;
                         field.radius = std::sqrt(patch.area / PI);
                     }
+                    CellVectors support;
+                    std::vector<char> dark(m);
+                    support.dark_private.push_back(dark);
+                    cell.callbacks.items.at("support").run(support);
                     pack(rows, op, data);
                     geometry(cell.geometry, e, op, data);
                 });
+                batch.ptr = {};
+                batch.value = {};
+                batch.col = {};
+                batch.ops = {};
+            }
+            void evict(int id) override { batches.erase(id); }
+            GpuFlightField project(const VkContext&, const GpuScene&, std::span<const NativeField> fields) override {
+                std::map<native::FullBatch*, std::map<int, NativeField>> active;
+                for (auto f : fields) {
+                    active[batches.at(f.id).get()].emplace(f.id, f);
+                }
+                front::Complement light;
+                light.cells.resize(carrier.count());
+                for (auto& [batch, slots] : active) {
+                    native::gpu_arrivals(*batch, slots, light);
+                }
+                return upload_flight_field(ctx, scene, carrier, {}, {}, &light, gpu);
             }
             NativeOperator supply(const VkContext& context, int id) override {
                 auto& [op, data] = packed.at(index.at(id));
@@ -299,12 +325,17 @@ namespace bolt::vk {
             KindChoice kind;
             int k;
             FieldBuildCounts builder;
+            std::map<int, std::shared_ptr<native::FullBatch>> batches;
             std::map<int, size_t> index;
             std::vector<std::pair<NativeOperator, Words>> packed;
         };
         class Measured final : public CellOperatorProvider {
         public:
-            explicit Measured(gaze::World& w) : world(w) {}
+            Measured(gaze::World& w, const Scene* s) : world(w), scene(s) {}
+            GpuFlightField project(const VkContext& ctx, const GpuScene& gpu,
+                                   std::span<const NativeField> fields) override {
+                return scene ? native::host_projection(ctx, *scene, gpu, world, fields) : GpuFlightField{};
+            }
             void prepare(std::span<const int> ids) override { world.make_assets({ids.begin(), ids.end()}); }
             NativeOperator supply(const VkContext& ctx, int id) override {
                 const auto& a = world.asset(id);
@@ -334,6 +365,7 @@ namespace bolt::vk {
 
         private:
             gaze::World& world;
+            const Scene* scene;
         };
     }  // namespace
     std::shared_ptr<bolt::detail::FormulaBatch> native_batch(const VkContext& ctx, const Scene& scene,
@@ -351,7 +383,7 @@ namespace bolt::vk {
                                                                  KindChoice kind, int k, FieldBuildCounts counts) {
         return std::make_unique<Accelerated>(ctx, scene, gpu, carrier, kind, k, counts);
     }
-    std::unique_ptr<CellOperatorProvider> native_provider(gaze::World& world) {
-        return std::make_unique<Measured>(world);
+    std::unique_ptr<CellOperatorProvider> native_provider(gaze::World& world, const Scene* scene) {
+        return std::make_unique<Measured>(world, scene);
     }
 }  // namespace bolt::vk

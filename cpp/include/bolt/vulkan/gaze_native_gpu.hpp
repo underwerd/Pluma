@@ -26,16 +26,25 @@ namespace bolt::vk {
         uint32_t excess_rows;
     };
 
+    struct NativeField {
+        int id;
+        uint32_t entries, unknowns;
+        GpuBuffer field;
+    };
+
     class CellOperatorProvider {
     public:
         virtual ~CellOperatorProvider() = default;
+        // Optional refresh of chart and triangle support after a change in light.
+        virtual GpuFlightField project(const VkContext&, const GpuScene&, std::span<const NativeField>) { return {}; }
+        virtual void evict(int) {}
         virtual void prepare(std::span<const int> cells) = 0;
         // Transfer ownership of a device-addressable immutable cell to the cache.
         virtual NativeOperator supply(const VkContext& ctx, int cell) = 0;
     };
 
     // Measure missing cells with the existing per-cell builder.
-    std::unique_ptr<CellOperatorProvider> native_provider(gaze::World& world);
+    std::unique_ptr<CellOperatorProvider> native_provider(gaze::World& world, const Scene* scene = nullptr);
 
     // Install before unified_scene. A null binding requests the measured CPU path.
     std::shared_ptr<bolt::detail::FormulaBatch> native_batch(const VkContext&, const Scene&, const GpuScene&,
@@ -46,7 +55,7 @@ namespace bolt::vk {
     struct NativeFrame {
         uint32_t visible, active, misses, edges, direct, continued, truncated, landed, rounds, excess_rows;
         Real largest_column, largest_row, raster_vis, bfs_region, cache_miss_measure, transport, gpu_sources,
-            warm_solve, readout, total_frame_ms;
+            warm_solve, projection, readout, total_frame_ms;
         std::vector<Real> rgb;
     };
 

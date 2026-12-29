@@ -149,6 +149,12 @@ namespace bolt::vk::native {
                 ids.push_back(s.requests[i][0]);
             }
             std::sort(ids.begin(), ids.end());
+            for (uint32_t i = 0; i < s.misses; ++i) {
+                auto& a = assets.at(s.requests[i][1]);
+                if (a.op.storage) {
+                    provider.evict(a.id);
+                }
+            }
             provider.prepare(ids);
             for (uint32_t i = 0; i < s.misses; ++i) {
                 auto [id, slot] = s.requests[i];

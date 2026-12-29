@@ -46,6 +46,7 @@ namespace bolt::vk {
         NativeCounts counts;
         CameraPass camera;
         AssetCache cache;
+        GpuFlightField projected{};
         FlightReaderGpu reader;
         TimestampProfiler timer;
         GpuBuffer state{}, host{}, directory{}, normals{}, indirect{}, edges{}, alias{}, queue{};
@@ -59,6 +60,7 @@ namespace bolt::vk {
             : ctx(context), scene(gpu), provider(source), counts(config), camera(ctx), cache(ctx), reader(ctx),
               timer(ctx.create_profiler()) {}
         ~Impl() {
+            destroy_flight_field(ctx, projected);
             for (auto& p : pipes) {
                 ctx.destroy_compute_pipeline(p);
             }
@@ -368,11 +370,25 @@ namespace bolt::vk {
             f.transport = stages[0].milliseconds;
             f.gpu_sources = stages[1].milliseconds;
             f.warm_solve = stages[2].milliseconds;
+            if (update != GraphUpdate::Keep) {
+                begin = Clock::now();
+                destroy_flight_field(ctx, projected);
+                std::vector<NativeField> fields;
+                for (auto slot : active_slots) {
+                    const auto& a = cache.assets[slot];
+                    fields.push_back({int(a.id), a.op.entries, a.op.unknowns, a.field});
+                }
+                if (!fields.empty()) {
+                    projected = provider.project(ctx, scene, fields);
+                }
+                f.projection = elapsed(begin);
+            }
             GpuReadOptions opts;
             opts.g = counts.gather;
             opts.stream = counts.stream;
             opts.download_rgb = download;
-            auto image = reader.read(scene, pc.camera, camera.vis, cache.flight, opts);
+            auto image =
+                reader.read(scene, pc.camera, camera.vis, projected.cell_ranges ? projected : cache.flight, opts);
             f.total_frame_ms = elapsed(start);
             f.readout = image.total_read_gpu_ms;
             f.rgb = std::move(image.rgb);
