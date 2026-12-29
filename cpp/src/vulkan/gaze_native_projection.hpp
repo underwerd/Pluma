@@ -107,6 +107,7 @@ namespace bolt::vk::native {
                     if (!(x.x >= 0 && x.y >= 0 && x.z >= 0 && std::isfinite(x.x + x.y + x.z)))
                         throw std::runtime_error("Invalid native arrival");
                     r.arriving.push_back(x);
+                    r.open.push_back(a[3] != 0);
                 }
                 r.slopes.resize(2 * f.unknowns);
                 if (f.op->directional)

@@ -305,6 +305,8 @@ namespace bolt::vk {
                         auto normal = cell.placement.to_world_direction(patch.frame.m);
                         auto u = cell.placement.to_world_direction(patch.frame.t1);
                         auto v = cell.placement.to_world_direction(patch.frame.t2);
+                        // Interior and perforated surfaces cannot seal a face.
+                        field.pad2 = patch.face >= 0 && !scene.materials.at(patch.material).opacity.partial();
                         field.pad0 = set.leaving_first(p);
                         field.pad1 = patch.uniform ? 1 : set.square_count();
                         op.directional |= !patch.uniform;

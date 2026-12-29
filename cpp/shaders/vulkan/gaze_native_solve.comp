@@ -98,7 +98,7 @@ void main() {
             sum=reduceRow(sum);
             if (lane!=0) continue;
             if (!surface && i>=2*n) sum+=field.x[5*n+2*m+(i-2*n)].rgb;
-            if (surface && deviceRows) field.x[6*n+4*m+i]=vec4(sum,0);
+            if (surface && deviceRows) field.x[6*n+4*m+i].rgb=sum;
             else if (surface) patches[c.atlas.x+i].irradiance_pad=vec4(sum,0);
             else field.x[n+i+(i>=2*n ? (1-(pc.iteration&1))*m : 0)]=vec4(sum,0);
         }

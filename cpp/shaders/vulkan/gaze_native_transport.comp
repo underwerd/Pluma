@@ -135,6 +135,41 @@ bool included(uvec2 dest) {
     return pc.iteration==0 || directory[slots[dest.x&255].x-1].w==pc.epoch;
 }
 
+// Classify the incident side of a planar face, not the whole cell.
+// Probe the eye directly and via points in the free hemisphere. Start
+// just inside the source to catch a coincident neighbour at zero range.
+// Cutouts are potential openings, never proof that a side is sealed.
+float clearance(vec3 o,vec3 d,float reach,uint skip) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q,scene,gl_RayFlagsNoOpaqueEXT,255,o,0,d,reach);
+    while(rayQueryProceedEXT(q)) {
+        uint cell=rayQueryGetIntersectionInstanceCustomIndexEXT(q,false);
+        uint tri=first[cell]+rayQueryGetIntersectionPrimitiveIndexEXT(q,false);
+        if(cell!=skip && materials[tris[tri].ids0.x].tex1.y==0)
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    return rayQueryGetIntersectionTypeEXT(q,true)==gl_RayQueryCommittedIntersectionNoneEXT ?
+        reach : rayQueryGetIntersectionTEXT(q,true);
+}
+bool connected(uint id,GpuPatchField p) {
+    if(p.irradiance_pad.w==0) return true;
+    vec3 o=p.centroid_radius.xyz, n=p.normal_area.xyz;
+    float epsilon=pc.planeTolerance*info.aabb_min_radius.w;
+    vec3 dir=pc.camera.eye_tanx.xyz-o;
+    if(length(dir)<=epsilon) return true;
+    for(uint j=0;j<64;j++) {
+        vec3 d=j==0 ? normalize(dir) : cosineRay(n,(j-.5)/63,fract(j*.618033989));
+        if(dot(n,d)<=0) continue;
+        float t=clearance(o-epsilon*d,d,length(dir)+epsilon,id)-epsilon;
+        if(t<=epsilon) continue;
+        if(j==0 && t>=length(dir)-epsilon) return true;
+        vec3 x=o+.8*t*d;
+        vec3 v=pc.camera.eye_tanx.xyz-x;
+        if(length(v)<=epsilon || clearance(x,normalize(v),length(v),BOLT_INVALID_ID)>=length(v)) return true;
+    }
+    return false;
+}
+
 // Count, reserve tightly packed row spans and fill each receiving row.
 // A missing sample contributes zero, with the original denominator R.
 void main() {
@@ -146,6 +181,14 @@ void main() {
         for(uint j=first[id];sharp && j<first[id+1];++j)
             sharp=byLine(materials[tris[j].ids0.x],c.shape.z);
         ranges[id].pad0=uint(sharp);
+    }
+    if(pc.phase==0 && c.shape.w!=0) {
+        for(uint j=gl_GlobalInvocationID.x;j<c.atlas.y;j+=gl_NumWorkGroups.x*128) {
+            GpuPatchField p=patches[c.atlas.x+j];
+            bool known=connected(id,p);
+            uint base=6*c.shape.x+4*c.shape.y+uint(p.u_axis_pad.w);
+            for(uint k=0;k<uint(p.v_axis_pad.w);k++) c.field.x[base+k].w=known?0:1;
+        }
     }
     uint count = c.shape.x*((pc.phase==1 || pc.phase==3) ? pc.rays : 1);
     for (uint i=gl_GlobalInvocationID.x;i<count;i+=gl_NumWorkGroups.x*128) {
