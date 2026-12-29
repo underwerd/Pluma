@@ -17,7 +17,7 @@ namespace bolt::vk::native {
         Pair requests[CAP];
         uint32_t keys[CAP * 2], bits[CAP / 16], tail[2], queue[2][CAP], prefix[CAP];
         alignas(16) Quad draw, groups;
-        uint32_t paths[2], direct, continued, edges, truncated;
+        uint32_t paths[2], direct, continued, edges, truncated, landed;
     };
 
     inline GpuBuffer storage(const VkContext& ctx, VkDeviceSize size, bool address = false) {
@@ -158,7 +158,7 @@ namespace bolt::vk::native {
                 a.op = provider.supply(ctx, id);
                 auto& op = a.op;
                 uint32_t n = op.entries;
-                a.field = storage(ctx, 16ull * (5 * n + 2 * op.unknowns), true);
+                a.field = storage(ctx, 16ull * (5 * n + 3 * op.unknowns), true);
                 clear(ctx, a.field);
                 a.rows = storage(ctx, 8ull * n, true);
                 a.scratch = storage(ctx, 8ull * n * rays, true);

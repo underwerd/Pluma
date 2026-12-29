@@ -60,6 +60,10 @@ namespace bolt::vk {
                 GpuPatchField patch{};
                 store(patch.centroid, placement.to_world(place.at));
                 store(patch.normal, placement.to_world_direction(place.normal));
+                store(patch.u_axis, placement.to_world_direction(place.u));
+                store(patch.v_axis, placement.to_world_direction(place.v));
+                patch.pad0 = place.first;
+                patch.pad1 = place.count;
                 patch.area = place.area;
                 patch.radius = std::sqrt(place.area / PI);
                 op.patches.push_back(patch);
@@ -261,10 +265,16 @@ namespace bolt::vk {
                         const auto& patch = set.patch(p);
                         auto& field = op.patches.emplace_back();
                         auto at = cell.placement.to_world(patch.centroid);
-                        auto normal = cell.placement.to_world_direction(patch.normal);
+                        auto normal = cell.placement.to_world_direction(patch.frame.m);
+                        auto u = cell.placement.to_world_direction(patch.frame.t1);
+                        auto v = cell.placement.to_world_direction(patch.frame.t2);
+                        field.pad0 = set.leaving_first(p);
+                        field.pad1 = patch.uniform ? 1 : set.square_count();
                         for (int d = 0; d < 3; ++d) {
                             field.centroid[d] = at[d];
                             field.normal[d] = normal[d];
+                            field.u_axis[d] = u[d];
+                            field.v_axis[d] = v[d];
                         }
                         field.area = patch.area;
                         field.radius = std::sqrt(patch.area / PI);

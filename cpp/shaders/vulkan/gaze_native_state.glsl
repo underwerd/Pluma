@@ -19,7 +19,7 @@ buffer Frame {
     uvec4 draw;
     uvec4 groups;
     uint paths[2];
-    uint openHits, continued, edges, truncated;
+    uint openHits, continued, edges, truncated, landed;
 } frame;
 layout(std430,binding=1) readonly buffer Metadata { GpuTriangleMeta tris[]; };
 layout(std430,binding=2) readonly buffer Offsets { uint first[]; };

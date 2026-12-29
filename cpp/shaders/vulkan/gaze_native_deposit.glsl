@@ -1,0 +1,74 @@
+// The Flight support grid is also a local index for analytic lamp landings.
+// Direct lines cross interfaces without entering x. Deposit B at the hit
+// and let E and M, never K, carry the result onwards.
+struct SupportGrid { vec4 origin, scale; uvec4 dims; };
+layout(std430,binding=25) readonly buffer Grids { SupportGrid grids[]; };
+layout(std430,binding=26) readonly buffer Pointers { uint ptr[]; };
+layout(std430,binding=27) readonly buffer Indices { uint refs[]; };
+layout(std430,binding=28) readonly buffer Textures { GpuTextureDesc textures[]; };
+layout(std430,binding=29) readonly buffer Texels { uint texels[]; };
+layout(std430,binding=30) readonly buffer Lut { float srgb[]; };
+layout(std430,binding=31) readonly buffer Rough { float rough[]; };
+#define BOLT_ROUGH_TABLE_AT(i) rough[i]
+#define BOLT_SRGB_LUT_AT(c) srgb[c]
+#include "material_eval.glsl"
+
+vec4 texelAt(int tex, vec2 uv, bool linear) {
+    if(tex<0) return vec4(1);
+    GpuTextureDesc desc=textures[tex];
+    BoltTextureTaps t=bolt_texture_taps(desc,uv);
+    return bolt_combine_taps(desc,linear,t,texels[bolt_texel_word_index(desc,t.i00)],
+        texels[bolt_texel_word_index(desc,t.i10)],texels[bolt_texel_word_index(desc,t.i01)],
+        texels[bolt_texel_word_index(desc,t.i11)]);
+}
+
+uint supportAt(uint id,vec3 x,vec3 n) {
+    if (!demanded(id) || assets[slotOf(id)].atlas.y==0) return BOLT_INVALID_ID;
+    SupportGrid g=grids[id];
+    vec3 v=(x-g.origin.xyz)*vec3(g.origin.w,g.scale.xy);
+    uvec3 q=uvec3(clamp(v,vec3(0),vec3(g.dims.xyz-1)));
+    uint at=g.dims.w+q.x+g.dims.x*(q.y+g.dims.y*q.z);
+    uint best=BOLT_INVALID_ID;
+    float least=pc.camera.up_zfar.w;
+    for(uint i=ptr[at];i<ptr[at+1];++i) {
+        uint index=refs[i];
+        GpuPatchField p=patches[index];
+        if (dot(p.normal_area.xyz,n)<=0) continue;
+        vec3 d=p.centroid_radius.xyz-x;
+        // Prefer the supporting plane over a nearby parallel sheet.
+        float dist=length(d)+abs(dot(d,p.normal_area.xyz))/pc.planeTolerance;
+        if (dist<least) { best=index; least=dist; }
+    }
+    return best;
+}
+
+bool land(uint tri,vec3 x,vec3 d,vec2 bary,vec3 flux) {
+    GpuTriangleMeta hit=tris[tri];
+    uint id=hit.ids0.y;
+    vec3 normal=faceforward(hit.geo_n_v1.xyz,d,hit.geo_n_v1.xyz);
+    uint support=supportAt(id,x,normal);
+    if (support==BOLT_INVALID_ID) return false;
+    Cell c=assets[slotOf(id)];
+    GpuPatchField p=patches[support];
+    GpuMaterial m=materials[hit.ids0.x];
+    vec2 uv=(1-bary.x-bary.y)*vec2(hit.p0_u0.w,hit.p1_v0.w)+
+            bary.x*vec2(hit.p2_u1.w,hit.geo_n_v1.w)+bary.y*vec2(hit.n0_u2.w,hit.n1_v2.w);
+    vec3 rho=m.rho_metallic.rgb*texelAt(m.tex0.x,uv,true).rgb;
+    uint begin=uint(p.u_axis_pad.w), count=uint(p.v_axis_pad.w);
+    uint base=5*c.shape.x+2*c.shape.y+begin;
+    vec3 spec=vec3(0), diffuse=rho;
+    if ((m.tex1.z & MAT_FLAG_ROUGH_LAW)!=0) {
+        BoltRoughPrepared law=bolt_rough_prepare(m,rho,bolt_frame_about_normal(normal),-d);
+        vec3 scatter;
+        bolt_term_albedos(law.l,law.ao,spec,scatter,diffuse);
+        diffuse+=scatter;
+    }
+    vec3 refl=reflect(d,normal);
+    uint peak=count==1?0:binOf(vec2(dot(refl,p.u_axis_pad.xyz),dot(refl,p.v_axis_pad.xyz)),c.shape.z);
+    for (uint j=0;j<count;++j) {
+        vec3 share=flux*(diffuse/count+(j==peak?spec:vec3(0)));
+        for(uint k=0;k<3;++k) atomicAdd(c.field.x[base+j][k],share[k]);
+    }
+    atomicAdd(frame.landed,1);
+    return true;
+}

@@ -3,6 +3,7 @@
 #extension GL_EXT_shader_atomic_float : require
 #include "gaze_native_asset.glsl"
 #include "gaze_native_lamps.glsl"
+#include "gaze_native_deposit.glsl"
 layout(local_size_x=128) in;
 struct Path { vec4 originLo, directionHi, fluxSkip; };
 layout(std430,binding=24) buffer Paths { Path paths[]; };
@@ -18,6 +19,7 @@ Path launch(uint index) {
     uint i=min(uint(pick),lampCount()-1);
     if (fract(pick)>=table[i].threshold) i=table[i].other;
     float pdf=table[i].probability*pc.samples;
+    bool analytic=i>=info.counts0.w && i<info.counts0.w+info.counts1.x+info.counts1.y+info.counts1.z;
     vec3 o,d,power;
     uint skip=BOLT_INVALID_ID, emitter=BOLT_INVALID_ID;
     float u=rand01(seed), v=rand01(seed), a=rand01(seed), b=rand01(seed);
@@ -73,7 +75,13 @@ Path launch(uint index) {
         if(tri!=emitter) rayQueryConfirmIntersectionEXT(rq);
     }
     if (rayQueryGetIntersectionTypeEXT(rq,true)!=gl_RayQueryCommittedIntersectionNoneEXT)
+    {
         hi=rayQueryGetIntersectionTEXT(rq,true);
+        uint id=rayQueryGetIntersectionInstanceCustomIndexEXT(rq,true);
+        uint tri=first[id]+rayQueryGetIntersectionPrimitiveIndexEXT(rq,true);
+        if (analytic && land(tri,o+hi*d,d,rayQueryGetIntersectionBarycentricsEXT(rq,true),power/pdf))
+            return Path(vec4(0),vec4(0),vec4(0));
+    }
     return Path(vec4(o,0),vec4(d,hi),vec4(power/pdf,uintBitsToFloat(skip)));
 }
 
@@ -81,7 +89,8 @@ void main() {
     uint i=gl_GlobalInvocationID.x;
     if (pc.phase==0) {
         Cell c=assets[slotOf(frame.ids[gl_WorkGroupID.y])];
-        for(;i<c.shape.x;i+=gl_NumWorkGroups.x*128) c.field.x[3*c.shape.x+2*c.shape.y+i]=vec4(0);
+        for(uint j=i;j<c.shape.x;j+=gl_NumWorkGroups.x*128) c.field.x[3*c.shape.x+2*c.shape.y+j]=vec4(0);
+        for(uint j=i;j<c.shape.y;j+=gl_NumWorkGroups.x*128) c.field.x[5*c.shape.x+2*c.shape.y+j]=vec4(0);
         return;
     }
     uint q=pc.iteration&1;
@@ -96,6 +105,7 @@ void main() {
     Path ray;
     if (pc.iteration==0) ray=launch(i);
     else ray=paths[q*pc.samples+i];
+    if (all(equal(ray.fluxSkip.rgb,vec3(0)))) return;
     vec3 o=ray.originLo.xyz,d=ray.directionHi.xyz;
     float bound=ray.directionHi.w;
     float t=bound*(1+pc.planeTolerance);

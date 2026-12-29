@@ -36,7 +36,7 @@ namespace bolt::vk {
         enum Pass { VISIBILITY, PREPARE, BFS, CACHE, ALIAS, TRANSPORT, SOURCES, SOLVE, PASS_COUNT };
         constexpr const char* NAMES[] = {"visibility", "prepare",   "bfs",     "cache",
                                          "alias",      "transport", "sources", "solve"};
-        constexpr uint32_t BINDINGS = 25;
+        constexpr uint32_t BINDINGS = 32;
     }  // namespace
 
     struct GazeNativeGpu::Impl {
@@ -94,7 +94,14 @@ namespace bolt::vk {
                                                   &scene.materials,
                                                   &scene.sky_rgb,
                                                   &alias,
-                                                  &queue};
+                                                  &queue,
+                                                  &f.grid_descs,
+                                                  &f.grid_voxel_ptr,
+                                                  &f.grid_patch_idx,
+                                                  &scene.textures,
+                                                  &scene.texels,
+                                                  &scene.srgb_lut,
+                                                  &scene.rough_tables};
             for (uint32_t i = 0; i < BINDINGS; ++i) {
                 VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
                 w.dstSet = set();
@@ -357,6 +364,7 @@ namespace bolt::vk {
             f.direct = s.direct;
             f.continued = s.continued;
             f.truncated = s.truncated;
+            f.landed = s.landed;
             f.transport = stages[0].milliseconds;
             f.gpu_sources = stages[1].milliseconds;
             f.warm_solve = stages[2].milliseconds;

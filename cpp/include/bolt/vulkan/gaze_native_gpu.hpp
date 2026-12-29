@@ -44,7 +44,7 @@ namespace bolt::vk {
                                                                  const Carrier&, KindChoice, int k, FieldBuildCounts);
 
     struct NativeFrame {
-        uint32_t visible, active, misses, edges, direct, continued, truncated, rounds, excess_rows;
+        uint32_t visible, active, misses, edges, direct, continued, truncated, landed, rounds, excess_rows;
         Real largest_column, largest_row, raster_vis, bfs_region, cache_miss_measure, transport, gpu_sources,
             warm_solve, readout, total_frame_ms;
         std::vector<Real> rgb;
