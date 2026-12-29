@@ -292,6 +292,10 @@ namespace bolt::vk::frame {
             step = Clock::now();
             auto options = o.transport.value_or(TransportGpuOptions{3136});
             options.receiver_spread = true;
+            // Match the projected footprints of the high-flux primary columns.
+            for (const auto& cell : cells) {
+                options.emitting_cells.push_back(cell.callbacks.express_source || !cell.source.field.empty());
+            }
             transport.emplace(ctx, v.gpu, assembled, options);
             auto stats = transport->run();
             std::printf("cold_h_ms=%.3f columns=%u samples=%u rays=%llu\n", ms(step), stats.exposed_out_count,

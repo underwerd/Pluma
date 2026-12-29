@@ -36,7 +36,7 @@ struct GpuTransportFace {
 struct GpuTransportPiece {
     vec4 bbox;  // s_lo, t_lo, s_hi, t_hi
     ivec4 tri;  // tri_start, tri_count, poly_start, poly_count
-    ivec4 ids;  // in_base, reserved, median s/t bits
+    ivec4 ids;  // in_base, adaptive, median s/t bits
 };
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT region_tlas;
@@ -268,6 +268,99 @@ void observe(uint face, uint quarter) {
     atomicAdd(tally[128][quarter],1);
 }
 
+// Follow the subrectangle containing the sample, with the same
+// projected-displacement criterion as the analytic empty-space table.
+vec3 worldDir(GpuTransportFace f, vec2 a) {
+    vec2 d=square_to_disc_g(.5*(a+1));
+    return normalize(d.x*f.u_axis_pad.xyz+d.y*f.v_axis_pad.xyz+sqrt(max(0,1-dot(d,d)))*f.normal_area.xyz);
+}
+int projectRegion(vec3 x,vec3 d,out vec3 y) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q,region_tlas,gl_RayFlagsOpaqueEXT,255,x,pc.tmin,d,pc.tmax);
+    while(rayQueryProceedEXT(q)) {}
+    if(rayQueryGetIntersectionTypeEXT(q,true)==gl_RayQueryCommittedIntersectionNoneEXT) return -1;
+    y=rayQueryGetIntersectionTEXT(q,true)*d;
+    uint c=rayQueryGetIntersectionInstanceCustomIndexEXT(q,true);
+    return region_face_of_tri.v[cell_region_tri_offset.v[c]+rayQueryGetIntersectionPrimitiveIndexEXT(q,true)];
+}
+int slices(GpuTransportFace f,vec3 x,vec2 a,vec2 b,int face,int room) {
+    if(room<2) return 1;
+    vec3 l,r;
+    if(projectRegion(x,worldDir(f,a),l)!=face || projectRegion(x,worldDir(f,b),r)!=face) return 2;
+    if(face<0) return 1;
+    float unit=sqrt(faces.v[face].normal_area.w);
+    return unit>0 ? int(clamp(ceil(2*length(l-r)/unit),1,room)) : 2;
+}
+float dn(float r) {
+    return sqrt(max(0,1-r*r));
+}
+float meanNormal(float a,float b) {
+    // Average of the normal component along a radial interval.
+    float m=.5*(a+b), h=.5*(b-a)*.774596669;
+    return (5*(dn(m-h)+dn(m+h))+8*dn(m))/18;
+}
+vec2 nodeOf(GpuTransportFace f,vec3 x,vec2 s,int K,out vec2 sub) {
+    vec2 q=abs(s*2-1), signs=sign(s-.5);
+    vec2 low=2*floor(q*(K*.5))/K, high=low+2.0/K;
+    float lower=0,upper=1;
+    ivec2 rooms=ivec2(16);
+    int radial=16;
+    // Each split consumes at least one of four bits of resolution in
+    // x, y or d_n. At most twelve splits and one leaf visit.
+    for(int level=0;level<13;level++) {
+        vec2 a=clamp(vec2(lower),low,high);
+        vec2 b=clamp(vec2(upper),low,high);
+        // Intersect the current rectangle with a band of max(|x|,|y|).
+        // The two remaining rectangles carry the angular mass w.x, w.y.
+        vec2 width=b-low;
+        vec2 w=vec2((b.x-a.x)*width.y,(b.y-a.y)*(a.x-low.x));
+        float mass=w.x+w.y;
+        if(mass<=0) break;
+        vec2 center=.5*(w.x*(vec2(a.x,low.y)+b)+w.y*(vec2(low.x,a.y)+vec2(a.x,b.y)))/mass;
+        float lo=max(lower,max(low.x,low.y)), hi=min(upper,max(high.x,high.y));
+        float edge=min(hi,max(lo,min(high.x,high.y)));
+        float overlap=clamp((edge-low.x)*(edge-low.y)-(lo-low.x)*(lo-low.y),0,mass);
+        // Integrate the normal component over the band. The radial
+        // density is approximated as constant on each side of edge.
+        float normal=(overlap*meanNormal(lo,edge)+(mass-overlap)*meanNormal(edge,hi))/mass;
+        vec2 radialAxis=signs*center/max(center.x,center.y);
+        vec2 p=dn(normal)*radialAxis;
+        int t=center.x>=center.y?1:0;
+        vec2 l=p,r=p;
+        l[t]=signs[t]*low[t];r[t]=signs[t]*b[t];
+        vec3 hit;
+        int face=projectRegion(x,worldDir(f,p),hit);
+        int nx=slices(f,x,l,r,face,rooms[t]);
+        int nr=slices(f,x,radialAxis*lo,radialAxis*hi,face,radial);
+        if(nx==1 && nr==1) {
+            // Project at the transport node, bin with the 8x8 subrule.
+            vec2 start=q.x>=a.x?vec2(a.x,low.y):vec2(low.x,a.y);
+            vec2 end=q.x>=a.x?b:vec2(a.x,b.y);
+            vec2 count=max(vec2(1),ceil((end-start)*K*4-.0001));
+            vec2 scaled=clamp((q-start)/max(vec2(1e-8),end-start),vec2(0),vec2(.999999));
+            sub=.5*(signs*mix(start,end,(floor(scaled*count)+.5)/count)+1);
+            return .5*(p+1);
+        }
+        if(nx>1) {
+            float stepSize=(b[t]-low[t])/nx;
+            if(stepSize<=0) break;
+            low[t]+=stepSize*clamp(floor((q[t]-low[t])/stepSize),0,nx-1);
+            high[t]=low[t]+stepSize;
+            rooms[t]/=nx;
+        }
+        if(nr>1) {
+            float d0=dn(min(upper,max(high.x,high.y))),d1=dn(max(lower,max(low.x,low.y)));
+            float size=(d1-d0)/nr;
+            if(size<=0) break;
+            float d=d0+clamp(floor((dn(max(q.x,q.y))-d0)/size),0,nr-1)*size;
+            lower=dn(d+size); upper=dn(d);
+            radial/=nr;
+        }
+    }
+    sub=s;
+    return s;
+}
+
 int trace_ray_entry(GpuTransportFace of, int piece_id, int square_k, uint out_global, uint r, out uint quarter, out uint receiver) {
     quarter=0; receiver=0;
     GpuTransportPiece p = pieces.v[piece_id];
@@ -319,6 +412,13 @@ int trace_ray_entry(GpuTransportFace of, int piece_id, int square_k, uint out_gl
     float kx = float(square_k % K);
     float ky = float(square_k / K);
     vec2 sq_s = vec2((kx + su) / float(K), (ky + sv) / float(K));
+    vec2 sub=sq_s;
+    bool adaptive=K==4 && p.ids.y!=0;
+    if(adaptive) {
+        vec2 centre=.5*(p.bbox.xy+p.bbox.zw);
+        vec3 x=of.origin_invuu.xyz+centre.x*of.eu_invvv.xyz+centre.y*of.ev_area.xyz;
+        sq_s=nodeOf(of,x,sq_s,K,sub);
+    }
     vec2 dxy = square_to_disc_g(sq_s);
     float z = sqrt(max(0.0, 1.0 - dxy.x * dxy.x - dxy.y * dxy.y));
     vec3 dir = normalize(dxy.x * of.u_axis_pad.xyz + dxy.y * of.v_axis_pad.xyz + z * of.normal_area.xyz);
@@ -350,7 +450,7 @@ int trace_ray_entry(GpuTransportFace of, int piece_id, int square_k, uint out_gl
     }
     vec3 hit_pos = origin + t * dir;
     receiver=uint(fidx+1);
-    return locate_in_entry(hf, dir, hit_pos);
+    return locate_in_entry(hf, adaptive ? worldDir(of,sub*2-1) : dir, hit_pos);
 }
 
 uint group_index() {

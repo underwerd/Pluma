@@ -370,6 +370,9 @@ namespace bolt::vk {
             out.poly_start = poly_start;
             out.poly_count = poly_count;
             out.in_base = itf.entry(pid, SIDE_IN, 0);
+            if (!options_.emitting_cells.empty()) {
+                out.adaptive = options_.emitting_cells.at(scene.cell_of_face_cell.at(pp.cell));
+            }
             if (options_.receiver_spread) {
                 const auto m = piece_medians(pp.polygons);
                 out.median_s = m.x;
