@@ -37,6 +37,9 @@ namespace bolt::vk::frame {
         GpuReadOptions read{};
         std::string out;
     };
+    struct StageTimes {
+        Real load{}, init{}, cut{}, assembly{}, channels{}, upload{}, lamp{}, relation{}, assets{}, links{}, support{};
+    };
     struct Sources {
         LampSide lamp;
         EntryRelation relation;
@@ -71,7 +74,10 @@ namespace bolt::vk::frame {
 
     inline void sources(Sources& result, std::vector<UnifiedCell>& cells, const AssembledScene& assembled,
                         const Carrier& carrier, const Channels& channels, const Operators& ops,
-                        const FieldBuildCounts& builder) {
+                        const FieldBuildCounts& builder, StageTimes* profile = nullptr) {
+        StageTimes ignored;
+        auto& times = profile ? *profile : ignored;
+        auto begin = Clock::now();
         std::vector<char> chosen(cells.size());
         for (std::size_t i = 0; i < cells.size(); ++i) {
             auto& c = cells[i];
@@ -94,6 +100,8 @@ namespace bolt::vk::frame {
         lamp.event_share = 0;
         lamp.event_depth = 1;
         result.lamp = lamp_side(carrier, assembled, lamp, {}, &channels, &ops.spread, &ops.fine);
+        times.lamp = ms(begin);
+        begin = Clock::now();
         KeptCounts kept;
         kept.l_p = builder.l_p;
         kept.l_d = builder.l_d;
@@ -103,6 +111,7 @@ namespace bolt::vk::frame {
         kept.share = ShareSetting::NEEDED;
         result.relation = exit_relation(carrier, assembled, ops, chosen, kept, nullptr, &channels);
         result.private_first = assembled.numbering.private_first;
+        times.relation = ms(begin);
     }
 
     // Evaluate the formula callback on the GPU solver vectors for the CPU-built control.
@@ -202,7 +211,9 @@ namespace bolt::vk::frame {
                       AssembledScene* cache = nullptr) {
         auto start = Clock::now();
         Result out;
+        StageTimes times;
         auto scene = std::make_shared<const Scene>(load_scene(name, o.width, o.height));
+        times.load = ms(start);
         Resources v(ctx);
         KindChoice kind;
         kind.lattice.l_p = kind.lattice.l_d = 1;
@@ -218,8 +229,14 @@ namespace bolt::vk::frame {
             }
             require(out.accelerated == supported, "Unexpected operator route");
         }
+        auto step = Clock::now();
+        times.init = ms(start) - times.load;
         auto cells = unified_scene(scene, o.n, o.k, {}, kind).cells;
+        times.cut = ms(step);
+        step = Clock::now();
         auto assembled = geometry ? *geometry : assemble(cells, 8, 8);
+        times.assembly = ms(step);
+        step = Clock::now();
         if (cache) {
             *cache = assembled;
         }
@@ -229,7 +246,18 @@ namespace bolt::vk::frame {
         }
         Carrier carrier(pointers);
         Channels channels(carrier, assembled);
+        times.channels = ms(step);
+        step = Clock::now();
         v.gpu = upload_scene(ctx, *scene, &assembled, &carrier);
+        times.upload = ms(step);
+        const auto& counts = assembled.table.counts;
+        std::printf("load_ms=%.3f init_ms=%.3f unified_cut_ms=%.3f assembly_ms=%.3f empty_setup_ms=%.3f "
+                    "empty_loop_ms=%.3f empty_merge_ms=%.3f channels_ms=%.3f upload_scene_ms=%.3f entries=%d "
+                    "empty_nodes=%ld empty_terms=%zu shared_terms=%zu cached=%d\n",
+                    times.load, times.init, times.cut, times.assembly, 1000 * counts.set_up_seconds,
+                    1000 * counts.loop_seconds, 1000 * counts.merge_seconds, times.channels, times.upload,
+                    assembled.numbering.entry_count, counts.directions, assembled.table.G.vals.size(),
+                    assembled.handover.vals.size(), geometry != nullptr);
         FieldBuildCounts builder;
         builder.l_p = builder.l_d = 1;
         builder.max_events = walk_cut(largest_albedo(*scene));
@@ -267,14 +295,17 @@ namespace bolt::vk::frame {
         }
         begin = Clock::now();
         if (!reuse) {
-            sources(light, cells, assembled, carrier, channels, ops, builder);
+            sources(light, cells, assembled, carrier, channels, ops, builder, &times);
         }
         require(light.private_first == assembled.numbering.private_first, "Private numbering mismatch");
+        step = Clock::now();
         const auto& r = light.relation;
         if (!out.accelerated) {
             v.cpu = upload_cell_assets(ctx, ops, assembled, &r);
         }
         const auto& assets = out.accelerated ? full.assets(r) : v.cpu;
+        times.assets = ms(step);
+        step = Clock::now();
         if (o.transport) {
             TransportBuilderGpu transport(ctx, v.gpu, assembled, *o.transport);
             transport.run();
@@ -282,6 +313,7 @@ namespace bolt::vk::frame {
         } else {
             v.links = upload_transport_links(ctx, make_transport(assembled, ops.mode), assembled, &r);
         }
+        times.links = ms(step);
         Real source_ms = ms(begin);
         begin = Clock::now();
         // SolverGpu visits all rows. Run the same unpruned support callback on both worlds.
@@ -294,6 +326,7 @@ namespace bolt::vk::frame {
             input.dark_private.emplace_back(dark);
             cells[i].callbacks.items.at("support").run(input);
         }
+        times.support = ms(begin);
         SolverGpu solver(ctx);
         GpuSolveOptions solve_options;
         solve_options.check_interval = o.check_interval;
@@ -312,6 +345,14 @@ namespace bolt::vk::frame {
         out.rgb = flight.read(v.gpu, camera, v.vis, v.field, o.read).rgb;
         const auto read_ms = ms(begin);
         out.wall = ms(start);
+        std::printf("lamp_ms=%.3f relation_ms=%.3f assets_ms=%.3f links_ms=%.3f support_ms=%.3f solver_ms=%.3f "
+                    "lamp_lines=%ld lamp_pilot=%ld lamp_asked=%ld relation_lines=%ld answers=%ld "
+                    "g_terms=%u incident_terms=%zu private_g_terms=%d scaled_exits=%zu\n",
+                    times.lamp, times.relation, times.assets, times.links, times.support, solve_ms - times.support,
+                    light.lamp.ledger.lines, light.lamp.ledger.pilot_lines, light.lamp.ledger.asked_lines, r.made.lines,
+                    r.made.answers, v.links.g_nnz, r.inc_in.size(),
+                    r.row_start.empty() ? 0 : r.row_start.back() - r.row_start.at(r.entries),
+                    size_t(std::count_if(r.exit_scale.begin(), r.exit_scale.end(), [](Real x) { return x != 1; })));
         size_t bad = invalid(solved.u) + invalid(solved.xu) + invalid(solved.in_field);
         for (auto& p : products.products) {
             if (p.contains("arrival_field")) {
