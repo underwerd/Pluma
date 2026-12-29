@@ -193,6 +193,7 @@ namespace bolt::vk {
                     }
                     // Coincident faces have an exact neighbour from the contact cut.
                     // Store it before the polygon header so all other offsets stay local.
+                    planes.push_back(std::bit_cast<uint32_t>(e.in_measure.at(group.first)));
                     planes.push_back(uint32_t(across.at(i).cell));
                     planes.push_back(uint32_t(across.at(i).face));
                     uint32_t offset = planes.size();

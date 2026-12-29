@@ -22,8 +22,9 @@ namespace bolt::vk {
             GpuCamera camera;
             uint32_t phase, epoch, capacity, rays, samples, iteration, limit;
             Real tolerance;
+            uint64_t stream;
         };
-        static_assert(sizeof(Push) == 112 && offsetof(State, draw) == 8288);
+        static_assert(sizeof(Push) == 128 && offsetof(Push, stream) == 112 && offsetof(State, draw) == 8288);
 
         // Includes physical storage buffer accesses and indirect argument copies.
         void barrier(VkCommandBuffer cmd) {
@@ -141,6 +142,7 @@ namespace bolt::vk {
                 !ctx.features().shader_atomic_float || !scene.region_tlas || !scene.scene_tlas) {
                 throw std::invalid_argument("invalid gaze counts, odd relaxation count or missing Vulkan capability");
             }
+            pc.stream = counts.stream;
             pc.capacity = counts.capacity;
             pc.rays = counts.transport_samples;
             pc.samples = counts.photons;

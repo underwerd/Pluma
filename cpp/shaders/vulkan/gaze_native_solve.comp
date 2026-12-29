@@ -57,9 +57,11 @@ void main() {
             uvec2 row = c.rows.items[i];
             for(uint j=lane;j<row.y;j+=WIDTH) {
                 uvec2 e = edges[row.x+j];
-                Cell from = assets[e.x&65535];
+                Cell from = assets[e.x&255];
                 uint bin=e.x>>16;
-                vec3 w=vec3(uvec3(e.y,e.y>>10,e.y>>20)&1023)/1023;
+                uint exponent=(e.x>>8)&255;
+                vec3 w=exponent==0 ? vec3(uintBitsToFloat(e.y)) :
+                    vec3(uvec3(e.y,e.y>>10,e.y>>20)&1023)*(uintBitsToFloat(exponent<<23)/512);
                 sum+=w*(from.field.x[from.shape.x+bin].rgb+from.field.x[2*from.shape.x+bin].rgb);
                 if (from.atlas.z!=0) {
                     uint at=from.atlas.z+3*bin;
