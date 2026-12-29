@@ -34,22 +34,29 @@ void storeKey(bool flip, uint j, uvec2 v) {
     else sorted[j] = v;
 }
 
-// First sort register tiles. Merge adjacent runs by ranking each key
-// against the opposite run, alternating two linear scratch arrays.
-void order(uint start, uint n) {
-    uint lane = gl_SubgroupInvocationID;
-    uint width = gl_SubgroupSize;
-    bool flip = ((findMSB(n-1) + 1 - findMSB(width)) & 1) != 0 && n > width;
-    for (uint j=gl_SubgroupID*width; j<n; j+=128) {
-        uint i = j+lane;
-        uvec2 v = i<n ? uvec2(col[start+i],start+i) : uvec2(~0u);
-        for (uint k=2; k<=min(width,2*n-1); k*=2) {
-            for (uint d=k/2; d>0; d/=2) {
-                uvec2 other = subgroupShuffleXor(v,d);
-                bool takeMax = ((lane & k)!=0) != ((lane & d)!=0);
-                if (lessKey(v,other) == takeMax) v = other;
-            }
+// Compare both the column and source position. All lanes participate
+// in the network, with a high sentinel outside the actual tile.
+uvec2 tile(uint start, uint n) {
+    uint lane=gl_SubgroupInvocationID;
+    uvec2 v=lane<n ? uvec2(col[start+lane],start+lane) : uvec2(~0u);
+    for (uint k=2; k<=min(gl_SubgroupSize,2*n-1); k*=2) {
+        for (uint d=k/2; d>0; d/=2) {
+            uvec2 other=subgroupShuffleXor(v,d);
+            bool takeMax=((lane&k)!=0) != ((lane&d)!=0);
+            if (lessKey(v,other)==takeMax) v=other;
         }
+    }
+    return v;
+}
+
+// Merge adjacent runs by ranking each key against the opposite run,
+// alternating two linear scratch arrays so the last pass lands in sorted.
+void order(uint start, uint n) {
+    uint width=gl_SubgroupSize;
+    bool flip=((findMSB(n-1)+1-findMSB(width))&1)!=0;
+    for (uint j=gl_SubgroupID*width; j<n; j+=128) {
+        uint i=j+gl_SubgroupInvocationID;
+        uvec2 v=tile(start+j,min(width,n-j));
         if (i<n) storeKey(flip,start+i,v);
     }
     for (uint run=width; run<n; run*=2) {
@@ -101,19 +108,34 @@ void main() {
         return;
     }
     if (n==0) return;
-    order(start,n);
-    uint wide = 0;
-    for (uint i=gl_LocalInvocationIndex; i<n; i+=128) {
-        uint c = sorted[start+i].x;
-        if (c>=pc.unknowns) atomicOr(stat.fault,2);
-        if (i%16!=0 && c-sorted[start+i-1].x>=65535) ++wide;
+    uint wide=0;
+    if (n<=gl_SubgroupSize) {
+        // Most rows fit a single register tile. Count the wide gaps
+        // before storing, avoiding a workgroup barrier and a reread.
+        if (gl_SubgroupID!=0) return;
+        uint lane=gl_SubgroupInvocationID;
+        uvec2 v=tile(start,n);
+        uint prior=subgroupShuffle(v.x,max(lane,1u)-1);
+        if (lane<n) {
+            if (v.x>=pc.unknowns) atomicOr(stat.fault,2);
+            sorted[start+lane]=v;
+        }
+        wide=subgroupAdd(uint(lane<n && lane%16!=0 && v.x-prior>=65535));
+        if (lane!=0) return;
+    } else {
+        order(start,n);
+        for (uint i=gl_LocalInvocationIndex; i<n; i+=128) {
+            uint c=sorted[start+i].x;
+            if (c>=pc.unknowns) atomicOr(stat.fault,2);
+            if (i%16!=0 && c-sorted[start+i-1].x>=65535) ++wide;
+        }
+        wide=subgroupAdd(wide);
+        if (gl_SubgroupInvocationID==0) totals[gl_SubgroupID]=wide;
+        barrier();
+        if (gl_LocalInvocationIndex!=0) return;
+        wide=0;
+        for (uint j=0;j<gl_NumSubgroups;++j) wide+=totals[j];
     }
-    wide = subgroupAdd(wide);
-    if (gl_SubgroupInvocationID==0) totals[gl_SubgroupID] = wide;
-    barrier();
-    if (gl_LocalInvocationIndex!=0) return;
-    wide = 0;
-    for (uint j=0; j<gl_NumSubgroups; ++j) wide+=totals[j];
     uint tail=n%16;
     uint count=(n/16)*24 + (tail==0 ? 0 : 4+(tail+1)/2+(3*tail+3)/4) + wide;
     uint bin=n<=128 ? n : 122+findMSB(n-1);
@@ -121,9 +143,7 @@ void main() {
     uint record=atomicAdd(stat.bins[bin].x,1);
     uint word=atomicAdd(stat.bins[bin].y,count);
     meta[r].xyz=uvec3(record,word,bin);
-    atomicAdd(stat.words,count);
-    atomicAdd(stat.escapes,wide);
-    if (n<=4) atomicAdd(stat.shortTerms,n);
-    else if (n<=16) atomicAdd(stat.mediumTerms,n);
-    else atomicAdd(stat.longTerms,n);
+    if (wide!=0) atomicAdd(stat.escapes,wide);
+    // Exact length bins supply both counts and terms in the prefix pass.
+    if (n>128) atomicAdd(stat.longTerms,n);
 }

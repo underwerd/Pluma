@@ -29,9 +29,13 @@ void prefix() {
         uvec2 size=stat.bins[j];
         stat.bins[j]=offset;
         offset+=size;
+        if (j<=4) stat.shortTerms+=j*size.x;
+        else if (j<=16) stat.mediumTerms+=j*size.x;
+        else if (j<=128) stat.longTerms+=j*size.x;
         if (j==4) stat.shortRows=offset.x;
         if (j==16) stat.mediumRows=offset.x-stat.shortRows;
     }
+    stat.words=offset.y;
     stat.longRows=offset.x-stat.shortRows-stat.mediumRows;
 }
 
