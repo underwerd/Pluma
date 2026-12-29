@@ -20,45 +20,16 @@ layout(std430, binding = 4) readonly buffer ExtraLight { float direct_rgb[]; };
 const vec3 luma = vec3(0.2126, 1.0 - 0.2126 - 0.0722, 0.0722);
 const float kernel[5] = float[](1.0, 4.0, 6.0, 4.0, 1.0);
 
-// For strides one and two the largest footprint is (16+8) x (8+8).
-// Keep normals/slope in their original half pairs, depth/key in full bits.
-// A negative packed deviation marks HDR overflow for an exact global reread.
-shared uvec4 tile_geom[384];
-shared uvec2 tile_signal[384];
-
-void load_tile(int pitch, int halo) {
-    ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) - halo;
-    int count = pitch * (8 + 2 * halo);
-    for (int k = int(gl_LocalInvocationIndex); k < count; k += 128) {
-        ivec2 q = clamp(origin + ivec2(k % pitch, k / pitch), ivec2(0), pc.size - 1);
-        int j = q.y * pc.size.x + q.x;
-        tile_geom[k] = geom[j];
-        vec4 v = src[j];
-        // Store the standard deviation to preserve small variances.
-        v.w = sqrt(v.w);
-        tile_signal[k] = any(greaterThan(v, vec4(65504.0))) ? uvec2(0u, packHalf2x16(vec2(0,-1)))
-                                                          : uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
-    }
-    barrier();
-}
-
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    int halo = 2 * pc.stride;
-    int pitch = 16 + 2 * halo;
-    bool tiled = pc.stride <= 2;
-    // Partial workgroups must finish their cooperative loads before returning.
-    if (tiled) load_tile(pitch, halo);
     if (any(greaterThanEqual(p, pc.size))) return;
     int i = p.y * pc.size.x + p.x;
-    ivec2 local = ivec2(gl_LocalInvocationID.xy) + halo;
-    int center = local.y * pitch + local.x;
-    uvec4 g = tiled ? tile_geom[center] : geom[i];
+    uvec4 g = geom[i];
     vec4 c = src[i];
     // The propagated variance contracts at each scale. Avoid gathering
-    // another 24 taps below 2% noise, or 4% at the wide scales.
+    // another 24 taps once the estimated noise is below 2% of the signal.
     float l = dot(c.rgb, luma);
-    float threshold = max(1e-6, (tiled ? 0.02 : 0.04) * l);
+    float threshold = max(1e-6, 0.02 * l);
     if (g.w != 0xffffffffu && c.w > threshold * threshold) {
         vec4 ng = vec4(unpackHalf2x16(g.x), unpackHalf2x16(g.y));
         float z = uintBitsToFloat(g.z);
@@ -70,25 +41,10 @@ void main() {
         [[unroll]] for (int y = -2; y <= 2; ++y) {
             [[unroll]] for (int x = -2; x <= 2; ++x) {
                 if (x == 0 && y == 0) continue;
-                uvec4 h;
-                vec4 s;
-                if (tiled) {
-                    int k = center + pc.stride * (y * pitch + x);
-                    h = tile_geom[k];
-                    uvec2 v = tile_signal[k];
-                    s = vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
-                    if (s.w < 0.0) {
-                        ivec2 q = clamp(p + pc.stride * ivec2(x,y), ivec2(0), pc.size - 1);
-                        s = src[q.y * pc.size.x + q.x];
-                    } else {
-                        s.w *= s.w;
-                    }
-                } else {
-                    ivec2 q = clamp(p + pc.stride * ivec2(x,y), ivec2(0), pc.size - 1);
-                    int j = q.y * pc.size.x + q.x;
-                    h = geom[j];
-                    s = src[j];
-                }
+                ivec2 q = clamp(p + pc.stride * ivec2(x,y), ivec2(0), pc.size - 1);
+                int j = q.y * pc.size.x + q.x;
+                uvec4 h = geom[j];
+                vec4 s = src[j];
                 vec3 n = vec3(unpackHalf2x16(h.x), unpackHalf2x16(h.y).x);
                 float dz = abs(z - uintBitsToFloat(h.z));
                 float dl = abs(l - dot(s.rgb, luma));
