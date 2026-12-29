@@ -16,11 +16,24 @@ namespace bolt::vk {
             return n / size + (n % size != 0);
         }
 
-        void barrier(VkCommandBuffer cmd, VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) {
+        constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+
+        void barrier(VkCommandBuffer cmd, VkPipelineStageFlags src = compute, VkPipelineStageFlags dst = compute) {
             VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-            b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-            vkCmdPipelineBarrier(cmd, stages, stages, 0, 1, &b, 0, nullptr, 0, nullptr);
+            if (src & compute) {
+                b.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
+            }
+            if (src & transfer) {
+                b.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+            }
+            if (dst & compute) {
+                b.dstAccessMask |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            }
+            if (dst & transfer) {
+                b.dstAccessMask |= VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            }
+            vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &b, 0, nullptr, 0, nullptr);
         }
 
         // Own handles centrally, including during a partially completed construction.
@@ -80,14 +93,17 @@ namespace bolt::vk {
             }
         };
 
-        template <class T> void dispatch(VkCommandBuffer cmd, const ComputePipeline& p, const T& push, uint32_t count) {
+        template <class T>
+        void dispatch(VkCommandBuffer cmd, const ComputePipeline& p, const T& push, uint32_t count, bool sync = true) {
             if (!count)
                 return;
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &p.desc_set, 0, nullptr);
             vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(T), &push);
             vkCmdDispatch(cmd, count, 1, 1);
-            barrier(cmd);
+            if (sync) {
+                barrier(cmd);
+            }
         }
 
         struct Matrix {
@@ -171,7 +187,7 @@ namespace bolt::vk {
                 ctx.immediate_submit([&](VkCommandBuffer cmd) {
                     if (scalar)
                         vkCmdFillBuffer(cmd, m.weights.handle, 0, VK_WHOLE_SIZE, 0);
-                    barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    barrier(cmd, compute | transfer, compute | transfer);
                     dispatch(cmd, p, pc, groups(std::max(nr, mask_count)));
                 });
                 return m;
@@ -380,9 +396,9 @@ namespace bolt::vk {
                                        f.patches,
                                        f.tri_field_irradiance});
                 ctx.immediate_submit([&](VkCommandBuffer cmd) {
-                    barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    barrier(cmd, compute | transfer, compute | transfer);
                     update(cmd, true, true);
-                    barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    barrier(cmd, compute | transfer, compute | transfer);
                 });
             }
 
@@ -403,9 +419,9 @@ namespace bolt::vk {
             void calibrate(const GpuFlightField& unit) {
                 bind_unit(unit);
                 owned.ctx.immediate_submit([&](VkCommandBuffer cmd) {
-                    barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    barrier(cmd, compute | transfer, compute | transfer);
                     update(cmd, false, false, true);
-                    barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    barrier(cmd, compute | transfer, compute | transfer);
                 });
                 ++calibrated;
             }
@@ -414,7 +430,8 @@ namespace bolt::vk {
                 auto run = [&](uint32_t mode, uint32_t size) {
                     const std::array<uint32_t, 8> pc{
                         mode, cells, lights, capture, calibrated, stride, field.total_patches, calibrated};
-                    dispatch(cmd, pipe, pc, size);
+                    // The caller publishes the last write to compute and readback.
+                    dispatch(cmd, pipe, pc, size, mode < 2 || (mode == 2 && changed));
                 };
                 run(0, tiles);
                 run(1, cells);
@@ -532,11 +549,11 @@ namespace bolt::vk {
                     step(bake, unit, true);
                     unit.groups[g] = {};
                     owned.ctx.immediate_submit([&](VkCommandBuffer cmd) {
-                        barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                        barrier(cmd, compute | transfer, compute | transfer);
                         const VkBufferCopy copy{0, x.size * g, x.size};
                         vkCmdCopyBuffer(cmd, x.handle, response_x.handle, 1, &copy);
                         vkCmdCopyBuffer(cmd, b.handle, response_b.handle, 1, &copy);
-                        barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                        barrier(cmd, compute | transfer, compute | transfer);
                     });
                 }
                 cached = true;
@@ -553,7 +570,7 @@ namespace bolt::vk {
             auto& frame = frames[slot];
             frame.begin();
             const auto cmd = frame.cmd;
-            barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            barrier(cmd, compute | transfer, changed ? compute | transfer : compute);
             const auto solve = frame.timer.begin(cmd, "solve_step", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             uint32_t p = parity;
             Float4 gain{1, 1, 1, 1};
@@ -562,7 +579,7 @@ namespace bolt::vk {
             };
             if (changed) {
                 vkCmdUpdateBuffer(cmd, scales.handle, 0, scales.size, values.data());
-                barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                barrier(cmd, transfer, compute);
                 if (cached)
                     run(lights.predict && !restart ? VectorPush::Predict : VectorPush::RhsOnly);
                 else {
@@ -593,7 +610,7 @@ namespace bolt::vk {
                 flight->update(cmd, changed);
                 frame.timer.end(cmd, update);
             }
-            barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            barrier(cmd, compute, compute | transfer);
             frame.submit();
             parity = p;
             previous = std::move(values);
