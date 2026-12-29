@@ -12,6 +12,7 @@ namespace bolt::vk::native {
         Scene subset;
         OperatorFullGpu builder;
         std::vector<int> ids;
+        std::vector<std::vector<gaze::OtherSide>> across;
         AssembledScene assembly;
         std::vector<UnifiedCell> cells;
         std::shared_ptr<full::Layout> layout;
@@ -24,7 +25,7 @@ namespace bolt::vk::native {
                   const gaze::SpaceIndex& space, std::span<const int> misses, KindChoice kind, int k,
                   FieldBuildCounts build)
             : ctx(context), subset(scene), builder(ctx, subset, gpu), ids(misses.begin(), misses.end()),
-              assembly(local_entries(carrier, space, misses)), counts(build) {
+              assembly(local_entries(carrier, space, misses, across)), counts(build) {
             subset.regions.clear();
             for (int id : ids) {
                 subset.regions.push_back(scene.regions.at(id));

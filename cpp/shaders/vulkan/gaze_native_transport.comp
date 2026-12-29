@@ -51,7 +51,11 @@ uvec2 traceEdge(Cell cell,uint id,uint i) {
     float lo=0;
     for (uint depth=0;depth<pc.limit;++depth) {
         float t=pc.camera.up_zfar.w;
-        uint target=enterRegion(o,d,lo,t,id);
+        uint target;
+        if(depth==0 && a.words[h-2]!=BOLT_INVALID_ID) {
+            target=directory[a.words[h-2]].x+a.words[h-1];
+            t=0;
+        } else target=enterRegion(o,d,lo,t,id);
         if (target==BOLT_INVALID_ID) break;
         id=faces[target].ids.x;
         if (!demanded(id)) break;

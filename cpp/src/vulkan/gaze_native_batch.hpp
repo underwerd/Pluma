@@ -40,25 +40,31 @@ namespace bolt::vk::native {
 
     // Use the same contact cuts as World without measuring any CPU operators
     // or building a second transport table. Only F and K use this numbering.
-    inline AssembledScene local_entries(const Carrier& carrier, const gaze::SpaceIndex& space,
-                                        std::span<const int> ids) {
+    inline gaze::CutCell cut(const Carrier& carrier, const gaze::SpaceIndex& space, int id) {
+        std::map<std::pair<int, int>, gaze::FaceContacts> contacts;
+        auto faces = [&](CellFace f) -> const gaze::FaceContacts& {
+            auto [it, fresh] = contacts.try_emplace(std::pair{f.cell, f.face});
+            if (fresh) {
+                it->second = gaze::contacts_of(carrier, space, f);
+            }
+            return it->second;
+        };
+        auto near = gaze::cells_that_cut(carrier, id, faces);
+        return gaze::cut_by(carrier, id, near);
+    }
+    inline AssembledScene local_entries(const Carrier& carrier, const gaze::SpaceIndex& space, std::span<const int> ids,
+                                        std::vector<std::vector<gaze::OtherSide>>& across) {
         AssembledScene out;
         auto& num = out.numbering;
         out.cell_entries.resize(ids.size());
         out.face_cell_of.resize(ids.size(), -1);
         num.in_global.resize(ids.size());
         num.out_global.resize(ids.size());
+        across.resize(ids.size());
         for_cells(ids.size(), [&](size_t j) {
-            std::map<std::pair<int, int>, gaze::FaceContacts> contacts;
-            auto faces = [&](CellFace f) -> const gaze::FaceContacts& {
-                auto [it, fresh] = contacts.try_emplace(std::pair{f.cell, f.face});
-                if (fresh) {
-                    it->second = gaze::contacts_of(carrier, space, f);
-                }
-                return it->second;
-            };
-            auto near = gaze::cells_that_cut(carrier, ids[j], faces);
-            out.cell_entries[j] = gaze::cut_by(carrier, ids[j], near).entries;
+            auto c = cut(carrier, space, ids[j]);
+            across[j] = std::move(c.across);
+            out.cell_entries[j] = std::move(c.entries);
         });
         for (size_t i = 0; i < ids.size(); ++i) {
             const auto& e = out.cell_entries[i];

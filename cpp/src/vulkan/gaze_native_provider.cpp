@@ -168,7 +168,8 @@ namespace bolt::vk {
 
         // Each entry points to its source piece. Each face grid bucket
         // indexes just the contact polygons intersecting that bucket.
-        void geometry(const CellGeometry& g, const CellEntries& e, NativeOperator& op, Words& data) {
+        void geometry(const CellGeometry& g, const CellEntries& e, NativeOperator& op, Words& data,
+                      const std::vector<gaze::OtherSide>& across) {
             op.pieces = data.size();
             data.resize(data.size() + op.entries);
             op.faces = data.size();
@@ -189,6 +190,10 @@ namespace bolt::vk {
                     if (group.first != e.in_group[i].first || group.count != int(op.squares * op.squares)) {
                         throw std::runtime_error("native provider requires paired directional bins");
                     }
+                    // Coincident faces have an exact neighbour from the contact cut.
+                    // Store it before the polygon header so all other offsets stay local.
+                    planes.push_back(uint32_t(across.at(i).cell));
+                    planes.push_back(uint32_t(across.at(i).face));
                     uint32_t offset = planes.size();
                     for (int j = 0; j < group.count; ++j) {
                         data[op.pieces + group.first + j] = offset;
@@ -289,7 +294,7 @@ namespace bolt::vk {
                     support.dark_private.push_back(dark);
                     cell.callbacks.items.at("support").run(support);
                     pack(rows, op, data);
-                    geometry(cell.geometry, e, op, data);
+                    geometry(cell.geometry, e, op, data, batch.across[j]);
                 });
                 batch.ptr = {};
                 batch.value = {};
@@ -331,7 +336,7 @@ namespace bolt::vk {
         };
         class Measured final : public CellOperatorProvider {
         public:
-            Measured(gaze::World& w, const Scene* s) : world(w), scene(s) {}
+            Measured(gaze::World& w, const Scene* s) : world(w), scene(s), space(w.carrier()) {}
             GpuFlightField project(const VkContext& ctx, const GpuScene& gpu,
                                    std::span<const NativeField> fields) override {
                 return scene ? native::host_projection(ctx, *scene, gpu, world, fields) : GpuFlightField{};
@@ -348,7 +353,7 @@ namespace bolt::vk {
                 op.excess_rows = a.rows_above_one;
                 Words data;
                 encode(a, c.placement, op, data);
-                geometry(c.geometry, a.entries, op, data);
+                geometry(c.geometry, a.entries, op, data, native::cut(world.carrier(), space, id).across);
                 // Direct light leaves via the photon queue. Only light with
                 // an event inside the emitting cell enters diffuse transport.
                 const auto& again = a.emitted_apart[gaze::SCATTERED];
@@ -366,6 +371,7 @@ namespace bolt::vk {
         private:
             gaze::World& world;
             const Scene* scene;
+            gaze::SpaceIndex space;
         };
     }  // namespace
     std::shared_ptr<bolt::detail::FormulaBatch> native_batch(const VkContext& ctx, const Scene& scene,
