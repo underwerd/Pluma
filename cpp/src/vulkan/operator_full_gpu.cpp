@@ -435,7 +435,13 @@ namespace bolt::vk {
         std::vector<Quad> flux(a.table.unknown_count);
         a.ctx.download_buffer(a.buffer[36], flux.data(), flux.size() * sizeof(Quad));
         std::vector<Colour> landed(flux.size());
-        apply_relation_incident(r, solved.in_field, landed);
+        auto input = solved.u;
+        for (const auto& n : a.layout->nodes) {
+            if (n.patch < 0) {
+                input[n.col] = solved.in_field[n.col];
+            }
+        }
+        apply_relation_incident(r, input, landed);
         FieldSolution out;
         out.products.resize(a.table.cell_count);
         for (U i = 0; i < a.pc.cells; i++) {
