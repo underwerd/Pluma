@@ -19,10 +19,10 @@
 using namespace bolt;
 
 namespace {
-    constexpr auto USAGE =
-        "vk_gaze_native --device N [--validation] [--then-cam EX,EY,EZ,TX,TY,TZ,FOV[,v]] "
-        "[--capacity N] [--waves N] [--transport N] [--photons N] [--crossings N] [--cold N] [--warm N] "
-        "[--n N] [--K N] [--g N] [--repeat N] [--dump DIR] SCENE WIDTH HEIGHT";
+    constexpr auto USAGE = "vk_gaze_native --device N [--validation] [--then-cam EX,EY,EZ,TX,TY,TZ,FOV[,v]] "
+                           "[--provider cpu|gpu] [--capacity N] [--waves N] [--transport N] [--photons N] [--crossings "
+                           "N] [--cold N] [--warm N] "
+                           "[--n N] [--K N] [--g N] [--repeat N] [--dump DIR] SCENE WIDTH HEIGHT";
 
     int number(const std::string& s) {
         int value{};
@@ -65,6 +65,7 @@ namespace {
                                                 {"arrival", "connect"}, {"lampdraws", "0"}, {"reps", "1"}};
         std::vector<std::string> pos, specs;
         int repeat = 1;
+        bool use_gpu = false;
         std::string out;
         for (int i = 1; i < argc; ++i) {
             std::string key = argv[i];
@@ -82,6 +83,8 @@ namespace {
                 std::string val = argv[i];
                 if (key == "--device") {
                     cfg.device_index = number(val);
+                } else if (key == "--provider" && (val == "gpu" || val == "cpu")) {
+                    use_gpu = val == "gpu";
                 } else if (key == "--dump") {
                     out = val;
                 } else if (key == "--then-cam") {
@@ -113,16 +116,28 @@ namespace {
         if (!setup::check_read_keys(rk, stderr, argv[0], USAGE)) {
             return 2;
         }
-        setup::ReadFrame rf;
-        setup::cut_cells(rf, pos[0], w, h, rk);
-        counts.stream = rf.stream;
+        const int n = rk.key("n"), k = rk.key("K");
+        auto scene = std::make_shared<const Scene>(load_scene(pos[0], w, h));
+        counts.stream = rk.key("stream");
+        OwnedScene uploaded{ctx, {}};
+        KindChoice kind;
+        kind.lattice.l_p = rk.key("lp");
+        kind.lattice.l_d = rk.key("ld");
+        kind.lattice.l_u = rk.key("lu");
+        kind.lattice.order = rk.key("order");
+        auto binding = use_gpu ? vk::native_batch(ctx, *scene, uploaded.gpu, kind, k) : nullptr;
+        auto cut = unified_scene(scene, n, k, {}, kind);
+        if (binding && std::ranges::any_of(cut.kinds, [](const auto& name) { return name != "formula"; })) {
+            binding.reset();
+        }
         std::vector<const UnifiedCell*> cells;
-        for (auto& c : rf.cells) {
+        for (auto& c : cut.cells) {
             cells.push_back(&c);
         }
         Carrier carrier(cells);
-        OwnedScene scene{ctx, vk::upload_scene(ctx, *rf.scene, nullptr, &carrier)};
-        std::vector<Camera> cameras{rf.scene->camera};
+        uploaded.gpu = vk::upload_scene(ctx, *scene, nullptr, &carrier);
+        std::printf("provider=%s fallback=%d\n", binding ? "gpu" : "cpu", use_gpu && !binding);
+        std::vector<Camera> cameras{scene->camera};
         for (auto& spec : specs) {
             Real params[7]{};
             const char* end = parse_numbers(spec.c_str(), params, 7);
@@ -140,8 +155,8 @@ namespace {
         FieldBuildCounts builder{};
         builder.l_p = rk.key("lp");
         builder.l_d = rk.key("ld");
-        builder.max_events = rf.events;
-        builder.stream = rf.stream;
+        builder.max_events = walk_cut(largest_albedo(*scene));
+        builder.stream = counts.stream;
         builder.further_lines = 256;
         builder.private_places = true;
         std::printf("native scene=%s device=%d validation=%d capacity=%u photons=%u transport=%u waves=%u g=%u\n",
@@ -150,8 +165,9 @@ namespace {
         for (int run = 1; run <= repeat; ++run) {
             gaze::AssetStore store;
             gaze::World world(carrier, builder, store);
-            auto provider = vk::native_provider(world);
-            vk::GazeNativeGpu engine(ctx, scene.gpu, carrier, *provider, counts, w, h);
+            auto provider = binding ? vk::operator_full_provider(ctx, *scene, uploaded.gpu, carrier, kind, k, builder)
+                                    : vk::native_provider(world);
+            vk::GazeNativeGpu engine(ctx, uploaded.gpu, carrier, *provider, counts, w, h);
             for (size_t i = 0; i < cameras.size(); ++i) {
                 auto f = engine.render(cameras[i], !out.empty());
                 std::printf(
