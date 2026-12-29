@@ -40,7 +40,8 @@ int main(int argc, char** argv) try {
     o.read.use_cell_light_mask = o.read.use_spot_shadow_cull = false;
     ContextConfig cfg;
     cfg.device_index = 0;
-    std::string mode = "compare";
+    std::string mode;
+    bool explicit_mode = false;
     std::vector<std::string> scenes;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -64,6 +65,7 @@ int main(int argc, char** argv) try {
             o.out = value();
         } else if (a == "--mode") {
             mode = value();
+            explicit_mode = true;
         } else if (a == "--n") {
             o.n = std::stoi(value());
         } else if (a == "--K") {
@@ -80,12 +82,17 @@ int main(int argc, char** argv) try {
             std::puts("vk_operator_full_check [--mode compare|independent|full|cpu|synth] [--device N] [--validation] "
                       "[--audit] [--gpu-cold] "
                       "[--profile] [--operator-only] [--out DIR] [--n N] [--K K] [--order N] [--report] [--width W "
-                      "--height H] [scene ...]");
+                      "--height H] [scene ...]\n"
+                      "Defaults to compare. With --gpu-cold the default is full. "
+                      "Use --gpu-cold --mode independent for a fresh CPU comparison.");
             return 0;
         } else {
             require(!a.starts_with("-"), "Unknown option " + a);
             scenes.push_back(a);
         }
+    }
+    if (!explicit_mode) {
+        mode = o.gpu_cold ? "full" : "compare";
     }
     require(o.n > 0 && o.k > 0 && o.width > 0 && o.height > 0 &&
                 (mode == "compare" || mode == "independent" || mode == "cpu" || mode == "full" || mode == "synth"),
