@@ -1,0 +1,89 @@
+#version 460
+#extension GL_EXT_buffer_reference_uvec2 : require
+#include "operator_full.glsl"
+
+// Use the raw P9 graph while it is resident. Native rows use pairs of
+// offsets so Y and K can grow from opposite ends of one output row.
+layout(buffer_reference,std430,buffer_reference_align=4) buffer Output { uint words[]; };
+
+uint halfDown(float x) {
+    if(!(x>=0 && x<=65504)) {
+        atomicOr(stat.fault,64);
+        return 0;
+    }
+    return x<exp2(-14.) ? uint(x*16777216.) : (floatBitsToUint(x)-0x38000000u)>>13;
+}
+
+void main() {
+    uint i=index1D();
+    if(pc.step==0) {
+        if(i>=pc.cells) return;
+        Cell c=cells[i];
+        if(c.entryEnd<c.end) {
+            uint start=rows[c.entryEnd].first;
+            Row last=rows[c.end-1];
+            descs[4*i+2].xy=uvec2(start,last.first+last.count-start);
+        }
+        return;
+    }
+    if(i>=pc.nodes) return;
+    Node v=nodes[i];
+    Cell c=cells[v.cell];
+    uint n=c.entryEnd-c.first, m=c.end-c.entryEnd;
+    uint first=nodes[c.first].col, priv=m==0 ? 0 : nodes[c.entryEnd].col;
+    uint base=4*v.cell;
+    uvec4 offsets=descs[base+2], extra=descs[base+3];
+    Output dst=Output(extra.zw);
+    uint row=i<c.entryEnd ? v.target-first-n : 2*n+(i-c.entryEnd);
+    uint start=ptr[i], end=ptr[i+1];
+    uint left=2*(start-descs[base].z), right=left+2*(end-start);
+    if(row>=2*n+m || (i<c.entryEnd && row>=n) || end>pc.maxTerms) {
+        atomicOr(stat.fault,8);
+        return;
+    }
+    dst.words[offsets.z+2*row]=left;
+    if(i<c.entryEnd) dst.words[offsets.z+2*(n+row)+1]=right;
+    for(uint j=start;j<end;++j) {
+        uint source=column[j];
+        bool entry=source-first<n;
+        if(!entry && source-priv>=m) {
+            atomicOr(stat.fault,8);
+            return;
+        }
+        uint col=entry ? source-first : 3*n+(source-priv);
+        vec3 w=value[j].rgb;
+        uint at;
+        if(i<c.entryEnd && entry) {
+            right-=2;
+            at=right;
+        } else {
+            at=left;
+            left+=2;
+        }
+        dst.words[offsets.w+at]=col | (halfDown(w.r)<<16);
+        dst.words[offsets.w+at+1]=halfDown(w.g) | (halfDown(w.b)<<16);
+    }
+    dst.words[offsets.z+2*row+1]=left;
+    if(i<c.entryEnd) {
+        dst.words[offsets.z+2*(n+row)]=right;
+        // Passage is scalar. Spend only the actual decoded K share.
+        float share=0;
+        for(uint j=rows[i].first;j<rows[i].first+rows[i].count;++j)
+            if(edges[j].dest<c.entryEnd) share+=unpackHalf2x16(halfDown(edges[j].weight)).x;
+        dst.words[i-c.first]=floatBitsToUint(share);
+    } else {
+        // Keep reciprocal pre-material arrival rows. Flight needs these
+        // even on a black patch where dividing the response is impossible.
+        uint at=2*(rows[i].first-offsets.x);
+        uint r=offsets.z+2*(row+m);
+        dst.words[r]=at;
+        for(uint j=rows[i].first;j<rows[i].first+rows[i].count;++j) {
+            Edge e=edges[j];
+            float w=e.weight*(v.measure/nodes[e.dest].measure);
+            if(!(w>=0) || isinf(w) || e.dest<c.first || e.dest>=c.end) atomicOr(stat.fault,64);
+            dst.words[extra.x+at++]=e.dest-c.first+(e.dest<c.entryEnd ? 0 : 2*n);
+            dst.words[extra.x+at++]=floatBitsToUint(w);
+        }
+        dst.words[r+1]=at;
+    }
+}

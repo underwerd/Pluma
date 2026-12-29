@@ -191,9 +191,9 @@ namespace {
                             f.warm_solve, f.projection, f.readout, f.total_frame_ms, !out.empty());
                 const auto& p = provider->profile;
                 if (binding && (f.misses || f.projection)) {
-                    std::printf("profile build_ms=%.4f download_ms=%.4f pack_ms=%.4f upload_ms=%.4f arrivals_ms=%.4f "
+                    std::printf("profile build_ms=%.4f geometry_ms=%.4f device_pack_ms=%.4f arrivals_ms=%.4f "
                                 "flight_ms=%.4f\n",
-                                p.build, p.download, p.pack, p.upload, p.arrivals, p.flight);
+                                p.build, p.geometry, p.pack, p.arrivals, p.flight);
                 }
                 std::fflush(stdout);
                 if (!out.empty()) {

@@ -165,7 +165,7 @@ namespace bolt::vk::native {
                 a.op = provider.supply(ctx, id);
                 auto& op = a.op;
                 uint32_t n = op.entries;
-                a.field = storage(ctx, 16ull * (6 * n + 4 * op.unknowns), true);
+                a.field = storage(ctx, 16ull * (6 * n + (op.rows ? 5 : 4) * op.unknowns), true);
                 clear(ctx, a.field);
                 a.rows = storage(ctx, 8ull * n, true);
                 a.scratch = storage(ctx, 8ull * n * rays, true);

@@ -274,14 +274,15 @@ namespace bolt::vk {
                         KindChoice choice, int squares, FieldBuildCounts counts)
                 : ctx(context), scene(s), gpu(g), carrier(c), space(c), kind(choice), k(squares), builder(counts) {}
 
-            void prepare(std::span<const int> ids) override {
-                auto owner = std::make_shared<native::FullBatch>(ctx, scene, gpu, carrier, space, ids, kind, k, builder,
-                                                                 profile);
-                auto& batch = *owner;
-                for (int id : ids) {
-                    batches[id] = owner;
-                }
+            ~Accelerated() override { release(); }
+            void release() {
+                for (auto& cell : packed)
+                    ctx.destroy_buffer(cell.first.storage);
                 packed.clear();
+            }
+            void prepare(std::span<const int> ids) override {
+                release();
+                native::FullBatch batch(ctx, scene, gpu, carrier, space, ids, kind, k, builder, profile);
                 packed.resize(ids.size());
                 index.clear();
                 for (size_t j = 0; j < ids.size(); ++j) {
@@ -295,26 +296,7 @@ namespace bolt::vk {
                     const auto& set = *batch.layout->bindings[j].patches;
                     uint32_t n = op.entries = e.in_count(), m = op.unknowns = set.leaving_count();
                     op.squares = cell.geometry.K;
-                    Rows rows(2 * n + m + set.count());
-                    batch.rows(j, [&](uint32_t row, uint32_t col, Colour weight) {
-                        rows.at(row).push_back({col, weight});
-                        if (row < n && col >= 3 * n) {
-                            // Reverse E_z to recover S_x before material response,
-                            // including incidence at a perfectly absorbing patch.
-                            const int l = col - 3 * n, p = set.patch_of_leaving(l);
-                            uint32_t in =
-                                batch.layout
-                                    ->nodes[batch.layout->cells[j].first + e.out_group[e.out_ref[row].piece].first +
-                                            reversed_square(e.out_ref[row].square, op.squares)]
-                                    .col -
-                                batch.assembly.numbering.in_global[j].front();
-                            Real area = set.patch(p).measure;
-                            if (area > 0) {
-                                rows.at(2 * n + m + p)
-                                    .push_back({in, (set.state_measure(l) / e.in_measure[in] / area) * weight});
-                            }
-                        }
-                    });
+                    op.inverse_area.reserve(m);
                     for (int p = 0; p < set.count(); ++p) {
                         const auto& patch = set.patch(p);
                         auto& field = op.patches.emplace_back();
@@ -324,6 +306,9 @@ namespace bolt::vk {
                         auto v = cell.placement.to_world_direction(patch.frame.t2);
                         field.pad0 = set.leaving_first(p);
                         field.pad1 = patch.uniform ? 1 : set.square_count();
+                        op.directional |= !patch.uniform;
+                        op.inverse_area.insert(op.inverse_area.end(), patch.uniform ? 1 : set.square_count(),
+                                               patch.measure > 0 ? Real(1) / patch.measure : 0);
                         for (int d = 0; d < 3; ++d) {
                             field.centroid[d] = at[d];
                             field.normal[d] = normal[d];
@@ -337,41 +322,28 @@ namespace bolt::vk {
                     std::vector<char> dark(m);
                     support.dark_private.push_back(dark);
                     cell.callbacks.items.at("support").run(support);
-                    pack(rows, op, data);
+                    data.resize(n);  // K shares, filled by the pack kernel
                     geometry(cell.geometry, e, op, data, batch.across[j]);
                     landing_index(*batch.layout, j, op, data);
                 });
+                profile.geometry = timer.ms();
+                timer = {};
+                batch.device.pack(packed);
                 profile.pack = timer.ms();
-                batch.ptr = {};
-                batch.value = {};
-                batch.col = {};
-                batch.ops = {};
             }
-            void evict(int id) override { batches.erase(id); }
             GpuFlightField project(const VkContext&, const GpuScene&, std::span<const NativeField> fields) override {
-                std::map<native::FullBatch*, std::map<int, NativeField>> active;
-                for (auto f : fields) {
-                    active[batches.at(f.id).get()].emplace(f.id, f);
-                }
                 front::Complement light;
                 light.cells.resize(carrier.count());
                 native::Stopwatch timer;
-                for (auto& [batch, slots] : active) {
-                    native::gpu_arrivals(*batch, slots, light);
-                }
+                native::gpu_arrivals(ctx, fields, light);
                 profile.arrivals = timer.ms();
                 timer = {};
                 auto result = upload_flight_field(ctx, scene, carrier, {}, {}, &light, gpu);
                 profile.flight = timer.ms();
                 return result;
             }
-            NativeOperator supply(const VkContext& context, int id) override {
-                auto& [op, data] = packed.at(index.at(id));
-                native::Stopwatch timer;
-                op.storage = context.create_device_buffer(data, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
-                profile.upload += timer.ms();
-                Words{}.swap(data);
-                return std::move(op);
+            NativeOperator supply(const VkContext&, int id) override {
+                return std::exchange(packed.at(index.at(id)).first, NativeOperator{});
             }
 
         private:
@@ -383,9 +355,8 @@ namespace bolt::vk {
             KindChoice kind;
             int k;
             FieldBuildCounts builder;
-            std::map<int, std::shared_ptr<native::FullBatch>> batches;
             std::map<int, size_t> index;
-            std::vector<std::pair<NativeOperator, Words>> packed;
+            std::vector<native::PackedCell> packed;
         };
         class Measured final : public CellOperatorProvider {
         public:

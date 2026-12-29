@@ -396,7 +396,7 @@ namespace bolt::vk {
                 std::vector<NativeField> fields;
                 for (auto slot : active_slots) {
                     const auto& a = cache.assets[slot];
-                    fields.push_back({int(a.id), a.op.entries, a.op.unknowns, a.field});
+                    fields.push_back({int(a.id), a.op.entries, a.op.unknowns, a.field, &a.op});
                 }
                 if (!fields.empty()) {
                     projected = provider.project(ctx, scene, fields);
