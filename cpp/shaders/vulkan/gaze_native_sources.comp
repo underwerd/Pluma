@@ -80,7 +80,7 @@ Path launch(uint index) {
                 continue;
             }
             bool local=id==skip && demanded(id) && assets[slotOf(id)].atlas.z==0;
-            if ((analytic || local) && land(tri,hit,d,bary,flux))
+            if ((analytic || depth>0 || local) && land(tri,hit,d,bary,flux))
                 return Path(vec4(0),vec4(0),vec4(0));
         }
         return Path(vec4(o,0),vec4(d,hi),vec4(flux,uintBitsToFloat(skip)));
@@ -124,7 +124,7 @@ void main() {
         if(pc.iteration==0) atomicAdd(frame.openHits,1);
         else atomicAdd(frame.continued,1);
         // Never re-spend the fraction captured by this cell. K is scalar.
-        ray.fluxSkip.rgb*=uintBitsToFloat(c.data.words[c.base.z-c.shape.x+entry]);
+        if (ranges[id].pad0==0) ray.fluxSkip.rgb*=uintBitsToFloat(c.data.words[c.base.z-c.shape.x+entry]);
     }
     if (t<bound*(1-pc.planeTolerance) && any(greaterThan(ray.fluxSkip.rgb,vec3(0)))) {
         if(pc.iteration+1>=pc.limit) {
