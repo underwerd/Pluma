@@ -1,4 +1,5 @@
 #include "adaptive_k_probe.hpp"
+#include "bolt/vulkan/adaptive_k_transport.hpp"
 #include "operator_full_frame.hpp"
 #include "bolt/vulkan/adaptive_k_counts.hpp"
 #include "bolt/vulkan/solve_gpu.hpp"
@@ -50,8 +51,13 @@ namespace {
         return peak;
     }
 
+    struct Reference : Result {
+        SparseRows h;
+        EntryNumbering numbering;
+    };
+
     bool run(const VkContext& ctx, const std::shared_ptr<const Scene>& scene, const Options& o,
-             const std::string& policy, const std::vector<CellCounts>& counts, Result& ref) {
+             const std::string& policy, const std::vector<CellCounts>& counts, Reference& ref) {
         Resources v(ctx);
         KindChoice choice;
         choice.lattice.l_p = choice.lattice.l_d = 1;
@@ -91,9 +97,18 @@ namespace {
         const auto& raw = full.assets(light.relation);
         Real peak_h;
         {
-            auto transport = make_transport(assembled, ops.mode);
+            Transport transport;
+            if (policy == "projected") {
+                transport.H = adaptive_k_transport(ref.h, ref.numbering, assembled.numbering, counts);
+            } else {
+                transport = make_transport(assembled, ops.mode);
+            }
             peak_h = audit_h(transport.H);
             v.links = upload_transport_links(ctx, transport, assembled, &light.relation);
+            if (policy == "uniform") {
+                ref.h = std::move(transport.H);
+                ref.numbering = assembled.numbering;
+            }
         }
         for (size_t i = 0; i < cells.size(); ++i) {
             if (cells[i].callbacks.items.contains("support")) {
@@ -138,7 +153,7 @@ namespace {
             require(!bad && out.rgb.size() == size_t(o.width) * o.height * 3, "Invalid solve or image");
             save(scene->name + "_" + policy + "_" + label + ".ppm", o, out);
             if (ref.u.empty()) {
-                ref = out;
+                static_cast<Result&>(ref) = out;
             }
             auto m = compare(ref, out);
             std::printf(
@@ -205,10 +220,11 @@ int main(int argc, char** argv) try {
     for (const auto& name : scenes) {
         auto scene = std::make_shared<const Scene>(load_scene(name, o.width, o.height));
         auto owned = own_scene(*scene);
-        Result ref;
+        Reference ref;
         pass &= run(ctx, scene, o, "uniform", std::vector<CellCounts>(scene->regions.size(), {o.n, o.k}), ref);
-        pass &= run(ctx, scene, o, "balanced", adaptive_k_counts(*scene, owned, o.n, 2, Real(.6)), ref);
+        pass &= run(ctx, scene, o, "projected", adaptive_k_counts(*scene, owned, o.n, 1, Real(1)), ref);
         if (sweep) {
+            run(ctx, scene, o, "balanced", adaptive_k_counts(*scene, owned, o.n, 2, Real(.6)), ref);
             run(ctx, scene, o, "aggressive", adaptive_k_counts(*scene, owned, o.n, 1, Real(.5)), ref);
         }
     }
