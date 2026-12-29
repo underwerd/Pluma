@@ -1,0 +1,62 @@
+#version 460
+#include "operator_full.glsl"
+
+// Checkpoints are even. Accumulate refused mass by connected component,
+// never choosing different candidates for the two ends of the same edge.
+void main(){
+    uint i=index1D();
+    uint stage=pc.step&7, sweep=pc.step>>3;
+    if(stage==3) {
+        if(i>=pc.cells) return;
+        float now=account[i].loss;
+        float gain=account[i].previous-now;
+        if(sweep>16 && gain<=pc.gain*cells[i].measure) account[i].stop=1;
+        account[i].previous=now;
+        account[i].loss=0;
+        return;
+    }
+    if(i>=pc.nodes) return;
+    Node n=nodes[i];
+    uint root=rows[i].root;
+    if(stage<4 && account[n.cell].stop!=0) return;
+    if(stage==1) {
+        if(root!=i) return;
+        float loss=rows[i].componentLoss;
+        rows[i].componentLoss=0;
+        if(loss<rows[i].bestLoss) {
+            rows[i].bestLoss=loss;
+            rows[i].bestStep=sweep;
+        }
+        atomicAdd(account[n.cell].loss,rows[i].bestLoss);
+        return;
+    }
+    if(stage==2) {
+        if(rows[root].bestStep==sweep) {
+            rows[i].bestSum=rows[i].logSum;
+            rows[i].bestScale=rows[i].scale0;
+            rows[i].loss=uintBitsToFloat(rows[i].cursor);
+        }
+        return;
+    }
+    if(stage==4) {
+        bool ask=account[n.cell].previous>pc.lossShare*cells[n.cell].measure && rows[i].loss>pc.lossShare;
+        rows[i].refine=uint(ask);
+        return;
+    }
+    float lost=0;
+    uint begin=rows[i].first,end=begin+rows[i].count;
+    if(begin==end && rows[i].sink==0) lost=1;
+    for(uint j=begin;j<end;j++) {
+        Edge e=edges[j];
+        uint t=e.dest;
+        float a=exp2(e.weight+(stage==0?rows[t].scale0-rows[i].logSum:rows[t].bestScale-rows[i].bestSum));
+        float b=exp2(e.weight+(stage==0?rows[i].scale0-rows[t].logSum:rows[i].bestScale-rows[t].bestSum));
+        float h=min(a,b*(nodes[t].measure/n.measure));
+        lost+=a-h;
+        if(stage==5) edges[j].weight=h;
+    }
+    if(stage==0) {
+        rows[i].cursor=floatBitsToUint(lost);
+        atomicAdd(rows[root].componentLoss,lost*n.measure);
+    }
+}
