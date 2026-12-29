@@ -22,6 +22,11 @@ Traditional Chinese) goes from the first lamp and wall to the whole of Pluma, an
 **You want the solve that starts from the camera.** [`gaze.md`](gaze.md), and [`read_halves.md`](read_halves.md) for how the
 read joins it.
 
+**GPU / Vulkan.** Start with [the GPU architecture](gpu_architecture.md) for the two paths from
+cells to pixels, then [the decisions and limits](gpu_exploration_decisions.md) for what each
+experiment established. The [Chinese guide](gpu_guide_zh.md) goes from the equations to a first
+run. The [Vulkan baseline](vulkan_baseline.md) gives the earlier measurements and checks.
+
 **You want to choose a solver.** [`backend_choices.md`](backend_choices.md): `solve=standard|compressed`, what each is
 (the page also describes a direct reader that has been abandoned).
 
@@ -53,6 +58,14 @@ claimed. The programs and their arguments are in [`../cpp/README.md`](../cpp/REA
 | [`backend_choices.md`](backend_choices.md) | the two solves (`standard`, `compressed`), with the compressed solve's mathematics, framework, concept, logic and intuition; the page also describes a direct reader, which has been abandoned. |
 | [`getting_started.md`](getting_started.md) | prerequisites, build (with its time), the two real types and the numerics file, the order of a command line and the exit codes, the first picture and the programs one runs after it, what a run writes and how to look at it, pictures of a few scenes in under a minute, the cost table's columns. |
 | [`architecture.md`](architecture.md) | the chain as data flow, the answer of each kind of cell to each question of the cell contract, the folder rules. |
+| [`gpu_architecture.md`](gpu_architecture.md) | the Vulkan programs, the lifetimes of operators, fields and Flight patches, and the shaders for a fixed room and a moving view. |
+| [`gpu_exploration_decisions.md`](gpu_exploration_decisions.md) | the measurements behind the GPU design choices, the rejected alternatives and the remaining limits. |
+| [`gpu_guide_zh.md`](gpu_guide_zh.md) | 中文指南，从单元传光和光场迭代到两条渲染路线、实验取舍和校验命令。 |
+| [`vulkan_baseline.md`](vulkan_baseline.md) | the Vulkan baseline, component checks, timing studies, hybrid renderer and browser workbench. |
+| [`p9_w2_operator_full_gpu_report.md`](p9_w2_operator_full_gpu_report.md) | batched formula construction, resident and exported builds, and the independent image check. |
+| [`p10_w1_o1a_runtime_native_report.md`](p10_w1_o1a_runtime_native_report.md) | hybrid frame timings, queue selection, shader trials and image parity. |
+| [`p10_w2_gaze_native_report.md`](p10_w2_gaze_native_report.md) | native Gaze cell providers, cold and warm views, and image differences from the original Gaze. |
+| [`p10_w3_adaptive_k_u8_delta_report.md`](p10_w3_adaptive_k_u8_delta_report.md) | mixed direction grids, weight and index compression, passivity and memory accounting. |
 | [`cells.md`](cells.md) | how a kind of cell is written. |
 | [`gaze.md`](gaze.md) | the solve that starts from the camera: which cells join, which sources give light, the waves of demand and of light, what the read is given, the gaze and the read in one frame. |
 | [`read_halves.md`](read_halves.md) | the Ray and the Flight read in two halves, what asks the world and what reads the light, the record between them, the instrument. |
