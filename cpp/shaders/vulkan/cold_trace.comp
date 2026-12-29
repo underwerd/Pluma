@@ -65,7 +65,27 @@ void shade(uint c, uint frag, float distance) {
     vec2 uv=texcoord(t,b);
     vec3 rho=m.rho_metallic.xyz*lookup(m.tex0.x,uv,true).rgb;
     if(a.isUniform==1) {
-        if((ray.flags&HOME)==0) record(ray.source,nodes[a.first].col,ray.weight*rho,ray.weight);
+        if((ray.flags&HOME)!=0) return;
+        uint target=nodes[a.first].col;
+        if(ray.source==LAMP || (ray.flags&SHARED)!=0 || fr.pad0==0) {
+            record(ray.source,target,ray.weight*rho,ray.weight);
+            return;
+        }
+        uint i=atomicAdd(status.delayed,1);
+        if(i>=pc.maxEvents) { atomicOr(status.fault,32); return; }
+        uint piece=fr.pad0-1;
+        Receiver r=receivers[piece];
+        Face face=faces[r.face];
+        vec3 x=point-cell.origin-face.origin;
+        vec2 st=vec2(dot(x,face.u)/dot(face.u,face.u),dot(x,face.v)/dot(face.v,face.v));
+        uint quarter=uint(st.x>=r.median.x)+2*uint(st.y>=r.median.y);
+        uint h=uint(bolt_mix64(uint64_t(ray.source)<<32|uint64_t(piece)))%pc.maxEvents;
+        uint next=atomicExchange(headsByBundle[h],i+1);
+        vec2 u=vec2(bolt_keyed_uniform(pc.maxPairs,0,answerKey,100),bolt_keyed_uniform(pc.maxPairs,0,answerKey,101));
+        vec3 dir=bolt_cosine_sample(bolt_side_frame(Frame3(p.t1,p.t2,p.normal),back),u);
+        Line child=Line(point,ray.source,dir,primitive,ray.weight*rho,SHARED|(ray.flags&SECONDARY),
+                        bolt_mix64(answerKey^0x2545f4914f6cdd1dUL),ray.start,ray.depth+1);
+        landings[i]=Landing(child,ray.weight,target,piece,quarter,next,h);
         return;
     }
     base[0]=a.first;
@@ -211,7 +231,7 @@ void continuePath() {
         if(single && pick!=j) continue;
         vec3 w=single?total:ray.weight*branches[j];
         if(bolt_max3(w)<=0) continue;
-        uint flags=(ray.flags&HOME)!=0?FIRST:0;
+        uint flags=(ray.flags&HOME)!=0?FIRST:ray.flags&SHARED;
         if(j!=strongest || (ray.flags&SECONDARY)!=0) flags|=SECONDARY;
         uint64_t key=bolt_mix64(answerKey^(0x2545f4914f6cdd1dUL*uint64_t(j+1)));
         enqueue(Line(point,ray.source,directionsOut[j],primitive,w,flags,key,ray.start,ray.depth+1));

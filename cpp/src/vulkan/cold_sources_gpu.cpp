@@ -1,6 +1,7 @@
 #include "bolt/vulkan/cold_sources_gpu.hpp"
 #include "cold_solve.hpp"
 #include "cold_launch.hpp"
+#include "bolt/unified/ray_share.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -15,7 +16,7 @@ namespace bolt::vk {
             U lattice, depth;
         };
         struct Counts {
-            U next, terms, fault, reserved;
+            U next, terms, fault, delayed;
         };
         static_assert(sizeof(Push) == 48 && sizeof(Counts) == 16);
     }  // namespace
@@ -24,7 +25,7 @@ namespace bolt::vk {
         const GpuScene& gpu;
         const AssembledScene& scene;
         std::shared_ptr<full::Layout> layout;
-        std::array<GpuBuffer, 58> b{};
+        std::array<GpuBuffer, 62> b{};
         ComputePipeline trace{}, pack{};
         Push pc{};
         Counts status{};
@@ -42,6 +43,49 @@ namespace bolt::vk {
             pc.cutoff = numerics().walk_cut_weight;
             pc.capacity = std::max(65536u, pc.n * 4);
             pc.terms = std::max(65536u, pc.n * 64);
+        }
+        void receivers() {
+            struct Receiver {
+                Vec2 median;
+                U face, count;
+                Quad area;
+            };
+            static_assert(sizeof(Receiver) == 32);
+            const auto& h = *layout;
+            auto fragments = h.fragments;
+            std::vector<Receiver> receivers(scene.numbering.entry_count);
+            for (const auto& p : h.polygons) {
+                if (p.fragment < 0)
+                    continue;
+                const auto& n = h.nodes.at(p.node);
+                const auto& cell = h.cells[n.cell];
+                const auto& e = scene.cell_entries[n.cell];
+                int j = e.in_ref[p.node - cell.first].piece;
+                U g = scene.numbering.out_global[n.cell].at(e.out_group[j].first);
+                fragments[p.fragment].pad[0] = g + 1;
+                auto& r = receivers[g];
+                if (r.count)
+                    continue;
+                const auto& part = e.pieces[j];
+                r.face = cell.faces + part.face;
+                r.count = e.out_group[j].count;
+                r.median = piece_medians(part.polygons);
+                for (int k = 0; k < 4; k++) {
+                    for (const auto& polygon : part.polygons) {
+                        r.area[k] += quarter_area(polygon, r.median, k);
+                    }
+                }
+                Real total = std::accumulate(r.area.begin(), r.area.end(), Real(0));
+                if (!(total > 0))
+                    throw std::logic_error("Zero receiver area");
+                for (auto& w : r.area)
+                    w /= total;
+            }
+            b[15] = upload(fragments);
+            b[58] = upload(receivers);
+            b[59] = allocate(96ull * pc.capacity);
+            b[60] = allocate(4ull * pc.capacity);
+            b[61] = allocate(4ull * receivers.size());
         }
         void prepare(const Departures& d, const Lamps& lamps, const TransportBuilderGpu& transport) {
             auto& h = *layout;
@@ -76,7 +120,7 @@ namespace bolt::vk {
             b[10] = upload(h.faces);
             b[12] = upload(h.planes);
             b[14] = upload(h.pieces);
-            b[15] = upload(h.fragments);
+            receivers();
             b[16] = upload(h.patches);
             b[27] = allocate(4ull * ((pc.n + 127) / 128));
             b[42] = upload(d.exits);
@@ -99,7 +143,7 @@ namespace bolt::vk {
             pack = pipeline("cold_pack", sizeof(pc), b, gpu.scene_tlas.handle);
             ctx.immediate_submit([&](VkCommandBuffer cmd) {
                 barrier(cmd);
-                for (U j : {44, 49, 50, 57}) {
+                for (U j : {44, 49, 50, 57, 60, 61}) {
                     clear(cmd, j);
                 }
                 if (!lamps.sky.empty()) {
@@ -130,6 +174,28 @@ namespace bolt::vk {
             }
             ctx.upload_buffer(b[45], rays.data(), rays.size() * sizeof(Ray));
             pc.jobs = rays.size();
+            follow(depth);
+        }
+        void share() {
+            if (!status.delayed)
+                return;
+            const U depth = pc.depth;
+            pc.depth = scene.numbering.entry_count;
+            pc.phase = 1;
+            ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                barrier(cmd);
+                vkCmdFillBuffer(cmd, b[50].handle, 0, 4, 0);
+                stage(cmd, 9, status.delayed);
+                stage(cmd, 10, status.delayed);
+                barrier(cmd);
+            });
+            check();
+            pc.depth = depth;
+            pc.jobs = status.next;
+            std::printf("deposits=%u continued=%u\n", status.delayed, status.next);
+            follow(depth);
+        }
+        void follow(U depth) {
             for (U step = 0; step < depth && pc.jobs; step++) {
                 pc.phase = step % 2;
                 pc.step = step;
@@ -263,6 +329,7 @@ namespace bolt::vk {
         Real lamp = elapsed();
         a.pc.stream = builder.stream + 2000;
         a.walk(d.rays, builder.max_events + 1);
+        a.share();
         Real relation = elapsed();
         a.assemble(links);
         std::printf("prepare_ms=%.3f emit_ms=%.3f exits_ms=%.3f pack_ms=%.3f probes=%zu g_terms=%u\n", prep, lamp,

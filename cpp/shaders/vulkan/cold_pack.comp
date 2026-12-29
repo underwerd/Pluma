@@ -7,6 +7,46 @@ layout(std430,binding=55) buffer Sky { vec4 sky[]; };
 layout(std430,binding=56) buffer Laid { vec4 laid[]; };
 layout(std430,binding=57) buffer Pilot { float sum, squares, emitted; } pilot;
 
+// Position statistic on the four median quarters. Grid refinement is
+// unnecessary for a bundle with fewer than 45 effective samples.
+void survey(uint i) {
+    Landing a=landings[i];
+    vec3 bins[4];
+    for(int k=0;k<4;k++) bins[k]=vec3(0);
+    vec3 sum=vec3(0), squares=vec3(0);
+    bool first=true;
+    for(uint j=headsByBundle[a.head];j!=0;j=landings[j-1].next) {
+        Landing b=landings[j-1];
+        if(b.piece!=a.piece || b.child.source!=a.child.source) continue;
+        if(first && j!=i+1) return;
+        first=false;
+        sum+=b.flux; squares+=b.flux*b.flux;
+        bins[b.quarter]+=b.flux;
+    }
+    Receiver r=receivers[a.piece];
+    float spread=0;
+    for(uint k=0;k<r.count;k++) spread+=sink[pc.maxSweeps+a.piece+k];
+    spread/=r.count;
+    if(spread<=0) return;
+    for(int c=0;c<3;c++) {
+        if(squares[c]<=0) continue;
+        float eff=sum[c]*sum[c]/squares[c];
+        float chi=0, dof=-1;
+        for(int k=0;k<4;k++) {
+            if(r.area[k]<=0) continue;
+            float d=bins[k][c]/sum[c]-r.area[k];
+            chi+=d*d/r.area[k];
+            dof++;
+        }
+        float signal=chi*eff-dof;
+        float mass=signal*spread;
+        if(signal>2*sqrt(2*dof) && mass>1) {
+            float field=(spread+sqrt(max(0,mass+spread-mass*spread)))/(mass+spread);
+            atomicMax(shares[a.piece],floatBitsToUint(1-field));
+        }
+    }
+}
+
 // pc.nodes is the full unknown count. Each prefix tile owns 128 rows.
 void main() {
     uint i=index1D();
@@ -70,5 +110,15 @@ void main() {
         atomicAdd(pilot.sum,total.x);
         atomicAdd(pilot.squares,total.y);
         atomicAdd(pilot.emitted,total.z);
+    } else if(pc.step==9) {
+        survey(i);
+    } else if(pc.step==10) {
+        Landing a=landings[i];
+        float share=uintBitsToFloat(shares[a.piece]);
+        record(a.child.source,a.target,(1-share)*a.child.weight,(1-share)*a.flux);
+        if(share>0) {
+            a.child.weight*=share;
+            enqueue(a.child);
+        }
     }
 }

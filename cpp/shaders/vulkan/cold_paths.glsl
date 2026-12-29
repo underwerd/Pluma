@@ -28,7 +28,7 @@ layout(std430,binding=46) buffer QueueB { Line queueB[]; };
 layout(std430,binding=47) buffer Terms { Term terms[]; };
 layout(std430,binding=48) buffer Source { vec4 sourceFlux[]; };
 layout(std430,binding=49) buffer Incident { vec4 incidentFlux[]; };
-layout(std430,binding=50) buffer Counts { uint nextCount, termCount, fault, escaped; } status;
+layout(std430,binding=50) buffer Counts { uint nextCount, termCount, fault, delayed; } status;
 layout(std430,binding=51) readonly buffer TriRanges { uvec2 ranges[]; };
 layout(std430,binding=52) readonly buffer TriPieces { uvec2 piecesByTri[]; };
 const uint LAMP=0xffffffffu;
@@ -111,3 +111,20 @@ int closest(Line ray, float limit, out float distance, out uint cellId) {
     distance=rayQueryGetIntersectionTEXT(q,true);
     return locateSurface(t,ray.origin+distance*ray.dir,cellId);
 }
+
+// A diffuse event contributes once to the pilot for its (origin, piece)
+// bundle. Delay the deposit until the maximum share per piece is known.
+struct Receiver {
+    vec2 median; uint face; uint count;
+    vec4 area;
+};
+struct Landing {
+    Line child;
+    vec3 flux; uint target;
+    uint piece, quarter, next, head;
+};
+layout(std430,binding=58) readonly buffer Receivers { Receiver receivers[]; };
+layout(std430,binding=59) buffer Landings { Landing landings[]; };
+layout(std430,binding=60) buffer Lists { uint headsByBundle[]; };
+layout(std430,binding=61) buffer Shares { uint shares[]; };
+const uint SHARED=16;
