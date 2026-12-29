@@ -15,7 +15,7 @@ namespace bolt::vk {
             Real loss_share, gain;
             U lattice, max_sweeps;
         };
-        static_assert(sizeof(Push) == 48 && sizeof(OperatorFullStats) == 48);
+        static_assert(sizeof(Push) == 48 && sizeof(OperatorFullStats) == 72);
 
         void barrier(VkCommandBuffer cmd) {
             VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -180,7 +180,7 @@ namespace bolt::vk {
             allocate(24, 48ull * pc.max_events);
             allocate(25, 16ull * h.bin_count);
             allocate(26, 20 * n);
-            allocate(27, 4 * ((n + 127) / 128));
+            allocate(27, 4 * ((n + 127) / 128 + 130));
             allocate(28, 4 * (n + 1));
             allocate(29, 16 * n);
             allocate(30, 4ull * pc.max_terms);
@@ -224,7 +224,7 @@ namespace bolt::vk {
                             VkBufferCopy region{copy.offset, 0, copy.size};
                             vkCmdCopyBuffer(cmd, staging.handle, buffer[copy.binding].handle, 1, &region);
                         }
-                        for (U j : {20, 25, 26, 28, 37}) {
+                        for (U j : {20, 25, 26, 27, 28, 37}) {
                             clear(j);
                         }
                         barrier(cmd);
@@ -297,8 +297,22 @@ namespace bolt::vk {
             table.val_rgb = buffer[31];
             table.bucket_info = buffer[29];
             auto& buckets = table.buckets;
-            buckets.total_rows = buckets.non_empty_rows = buckets.b8_count = pc.nodes;
-            buckets.total_nnz = buckets.b8_nnz = stats.terms;
+            buckets.total_rows = pc.nodes;
+            buckets.b1_count = stats.bucket_rows[0];
+            buckets.b8_count = stats.bucket_rows[1];
+            buckets.b32_count = stats.bucket_rows[2];
+            buckets.b8_offset = buckets.b1_count;
+            buckets.b32_offset = buckets.b8_offset + buckets.b8_count;
+            buckets.non_empty_rows = buckets.b32_offset + buckets.b32_count;
+            buckets.empty_rows = pc.nodes - buckets.non_empty_rows;
+            buckets.b1_nnz = stats.bucket_terms[0];
+            buckets.b8_nnz = stats.bucket_terms[1];
+            buckets.b32_nnz = stats.bucket_terms[2];
+            buckets.total_nnz = stats.terms;
+            if (buckets.total_nnz != buckets.b1_nnz + buckets.b8_nnz + buckets.b32_nnz ||
+                buckets.non_empty_rows > pc.nodes) {
+                throw std::runtime_error("Inconsistent solver bucket counts");
+            }
             for (U j : {28, 29, 30, 31, 37, 38}) {
                 table.vram_bytes += buffer[j].size;
             }

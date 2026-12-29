@@ -18,8 +18,14 @@ uint prefix(uint x) {
 }
 void scan(uint i,uint stage,bool product) {
     uint lane=gl_LocalInvocationIndex,tile=i/128;
+    // The histogram follows the tile totals. Bin 129 holds all subgroup rows.
+    uint histogram=(pc.nodes+127)/128;
     if(stage==0) {
         uint x=i<pc.nodes ? (product?ptr[i]:rows[i].count) : 0;
+        if(product && x!=0) {
+            atomicAdd(offsets[histogram+min(x,129)],1);
+            atomicAdd(stat.bucketTerms[x<=16?0:x<=128?1:2],x);
+        }
         uint p=prefix(x);
         if(i<pc.nodes) rows[i].cursor=p;
         if(lane==127 && tile<(pc.nodes+127)/128) offsets[tile]=p+x;
@@ -35,6 +41,13 @@ void scan(uint i,uint stage,bool product) {
         }
         if(product && lane==0) {
             if(sum>pc.maxTerms) atomicOr(stat.fault,8);
+            uint start=0;
+            for(uint k=1;k<=129;k++) {
+                uint count=offsets[histogram+k];
+                offsets[histogram+k]=start;
+                start+=count;
+                stat.bucketRows[k<=16?0:k<=128?1:2]+=count;
+            }
             stat.terms=sum;
             ptr[pc.nodes]=sum;
         }
@@ -43,7 +56,10 @@ void scan(uint i,uint stage,bool product) {
         rows[i].cursor=p;
         if(product) {
             Node node=nodes[i];
-            buckets[i]=uvec4(p,p+ptr[i],node.target,node.cell);
+            if(ptr[i]!=0) {
+                uint pos=atomicAdd(offsets[histogram+min(ptr[i],129)],1);
+                buckets[pos]=uvec4(p,p+ptr[i],node.target,node.cell);
+            }
             targets[i]=node.target;
             ptr[i]=p;
         } else rows[i].first=p;

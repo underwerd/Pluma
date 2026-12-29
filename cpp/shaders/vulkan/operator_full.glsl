@@ -86,6 +86,7 @@ layout(std430,binding=20) buffer Stats {
     uint pairs, arrivals, fault, terms;
     uint maxColumn, rays, refined, exits;
     uint glass, coat, alpha, mapped;
+    uint bucketRows[3], bucketTerms[3];
 } stat;
 layout(std430,binding=21) buffer Pairs { uvec3 pairs[]; };
 layout(std430,binding=22) buffer Graph { Edge edges[]; };

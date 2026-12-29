@@ -9,6 +9,7 @@ namespace bolt::vk {
         Real max_column;
         uint32_t rays, refined, exits;
         uint32_t glass, coat, alpha, mapped;
+        std::array<uint32_t, 3> bucket_rows, bucket_terms;
     };
 
     // Single static scene. Attach before unified_scene, then build once on the resulting cells.
