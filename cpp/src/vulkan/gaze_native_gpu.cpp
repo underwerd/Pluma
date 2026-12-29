@@ -125,7 +125,7 @@ namespace bolt::vk {
             if (!counts.capacity || counts.capacity > CAP || counts.waves < 3 || counts.waves > 4 ||
                 counts.warm_rounds < 2 || counts.warm_rounds > 8 || !counts.cold_rounds ||
                 (counts.cold_rounds | counts.warm_rounds) % 2 || !counts.crossings || !counts.photons ||
-                counts.photons > 4194304 || !counts.transport_samples || counts.transport_samples > 128 ||
+                counts.photons > 4194304 || !counts.transport_samples || counts.transport_samples > 512 ||
                 !counts.gather || !ctx.features().shader_atomic_float || !scene.region_tlas || !scene.scene_tlas) {
                 throw std::invalid_argument("invalid gaze counts, odd relaxation count or missing Vulkan capability");
             }
