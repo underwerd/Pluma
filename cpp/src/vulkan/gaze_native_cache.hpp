@@ -34,7 +34,8 @@ namespace bolt::vk::native {
 
     struct Asset {
         NativeOperator op{};
-        GpuBuffer field{}, rows{}, scratch{};
+        GpuBuffer field{};
+        VkDeviceSize field_bytes{};
         uint32_t id{};
     };
     struct GpuAsset {
@@ -74,8 +75,6 @@ namespace bolt::vk::native {
         void release(Asset& a) {
             ctx.destroy_buffer(a.op.storage);
             ctx.destroy_buffer(a.field);
-            ctx.destroy_buffer(a.rows);
-            ctx.destroy_buffer(a.scratch);
         }
         ~AssetCache() {
             for (auto& a : assets) {
@@ -180,10 +179,10 @@ namespace bolt::vk::native {
                 a.op = provider.supply(ctx, id);
                 auto& op = a.op;
                 uint32_t n = op.entries;
-                a.field = storage(ctx, 16ull * (6 * n + (op.rows ? 5 : 4) * op.unknowns), true);
-
-                a.rows = storage(ctx, 8ull * n, true);
-                a.scratch = storage(ctx, 8ull * n * rays, true);
+                // These three address ranges always have the same lifetime.
+                // The CSR and its sample cache require only 8-byte alignment.
+                a.field_bytes = 16ull * (6 * n + (op.rows ? 5 : 4) * op.unknowns);
+                a.field = storage(ctx, a.field_bytes + 8ull * n * (1 + rays), true);
             }
             ctx.immediate_submit([&](VkCommandBuffer cmd) {
                 for (uint32_t i = 0; i < s.misses; ++i) {
@@ -191,12 +190,12 @@ namespace bolt::vk::native {
                     auto& a = assets.at(slot);
                     auto& op = a.op;
                     uint32_t n = op.entries;
-                    vkCmdFillBuffer(cmd, a.field.handle, 0, VK_WHOLE_SIZE, 0);
+                    vkCmdFillBuffer(cmd, a.field.handle, 0, a.field_bytes, 0);
                     grid(cmd, slot, id, op);
                     GpuAsset gpu{op.storage.address,
                                  a.field.address,
-                                 a.rows.address,
-                                 a.scratch.address,
+                                 a.field.address + a.field_bytes,
+                                 a.field.address + a.field_bytes + 8ull * n,
                                  {n, op.unknowns, op.squares, op.rows},
                                  {op.terms, op.faces, op.pieces, op.planes},
                                  {slot * PATCHES, uint32_t(op.patches.size()), op.emission, op.landing}};
