@@ -670,14 +670,28 @@ namespace bolt::vk {
             VkDeviceSize compact_copy_bytes = 0u;
             VkDeviceSize mask_copy_bytes = 0u;
 
+            // Device-packed tables omit host mirrors. Only masked solves need
+            // bucket records on the host for filtering or active NNZ accounting.
+            const auto sub_t0 = has_mask ? Clock::now() : Clock::time_point{};
+            GpuCellAssetTable mirror;
+            const bool fetch_records =
+                compact && has_mask && assets.host_bucket_info.empty() && assets.buckets.non_empty_rows != 0;
+            if (fetch_records) {
+                mirror.cell_count = assets.cell_count;
+                mirror.total_rows = assets.total_rows;
+                mirror.buckets = assets.buckets;
+                mirror.host_bucket_info.resize(assets.buckets.non_empty_rows);
+                ctx.download_buffer(assets.bucket_info, mirror.host_bucket_info.data(),
+                                    sizeof(GpuBucketRecord) * mirror.host_bucket_info.size());
+            }
+            const auto& subset = fetch_records ? mirror : assets;
             if (use_compact) {
                 const VkDeviceSize need_bytes = static_cast<VkDeviceSize>(std::max<uint32_t>(1u, assets.buckets.non_empty_rows)) *
                                                 sizeof(GpuBucketRecord);
                 ensure_active_bucket_capacity(need_bytes);
-                const auto sub_t0 = Clock::now();
-                detail::filter_active_bucket_records(
-                    assets, options.active_cell_mask, static_cast<GpuBucketRecord*>(stage_active_buckets.mapped),
-                    compact_rb, subset_active_cells);
+                detail::filter_active_bucket_records(subset, options.active_cell_mask,
+                                                     static_cast<GpuBucketRecord*>(stage_active_buckets.mapped),
+                                                     compact_rb, subset_active_cells);
                 subset_host_ms = ms_since(sub_t0);
                 if (compact_rb.non_empty_rows == 0u) {
                     static_cast<GpuBucketRecord*>(stage_active_buckets.mapped)[0] = GpuBucketRecord{};
@@ -686,7 +700,6 @@ namespace bolt::vk {
                     compact_copy_bytes = static_cast<VkDeviceSize>(compact_rb.non_empty_rows) * sizeof(GpuBucketRecord);
                 }
             } else if (use_direct_mask) {
-                const auto sub_t0 = Clock::now();
                 const VkDeviceSize need_bytes = static_cast<VkDeviceSize>(std::max<uint32_t>(4u, assets.cell_count)) *
                                                 sizeof(uint32_t);
                 ensure_mask_capacity(need_bytes);
@@ -700,7 +713,7 @@ namespace bolt::vk {
                 for (uint8_t v : options.active_cell_mask) {
                     active_cells += v != 0u ? 1u : 0u;
                 }
-                for (const GpuBucketRecord& r : assets.host_bucket_info) {
+                for (const GpuBucketRecord& r : subset.host_bucket_info) {
                     if (r.cell < assets.cell_count && options.active_cell_mask[r.cell] != 0u) {
                         nnz_sum += static_cast<uint64_t>(r.end - r.begin);
                     }
