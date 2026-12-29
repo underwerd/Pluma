@@ -2,7 +2,8 @@ add_library(bolt_vulkan_gaze_native STATIC
             "${BOLT_ROOT}/src/vulkan/gaze_native_gpu.cpp"
             "${BOLT_ROOT}/src/vulkan/gaze_native_provider.cpp")
 bolt_vk_configure(bolt_vulkan_gaze_native)
-target_link_libraries(bolt_vulkan_gaze_native PUBLIC bolt_vulkan_read bolt_backend_gaze_fp32)
+target_link_libraries(bolt_vulkan_gaze_native PUBLIC bolt_vulkan_read bolt_backend_gaze_fp32
+                      bolt_vulkan_operator_full)
 
 add_executable(vk_gaze_native "${BOLT_ROOT}/apps/vulkan/vk_gaze_native.cpp")
 bolt_vk_configure(vk_gaze_native)
