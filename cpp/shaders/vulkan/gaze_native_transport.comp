@@ -48,11 +48,17 @@ uvec2 traceEdge(Cell cell,uint id,uint i) {
         uint row = entryAt(target,o+t*d,d);
         if (row!=BOLT_INVALID_ID) {
             uint slot = slotOf(faces[target].ids.x);
-            atomicAdd(assets[slot].rows.items[row].y,1);
             return uvec2(slot,row);
         }
     }
     return uvec2(BOLT_INVALID_ID);
+}
+
+// A subset keeps the original samples intact for a later return. Filter the
+// same destinations in the count and scatter passes to keep CSR compact.
+bool included(uvec2 dest) {
+    if (dest.x==BOLT_INVALID_ID) return false;
+    return pc.iteration==0 || directory[slots[dest.x].x-1].w==pc.epoch;
 }
 
 // Count, reserve tightly packed row spans, scatter. Each outgoing sample
@@ -64,7 +70,14 @@ void main() {
     uint count = c.shape.x*((pc.phase==1 || pc.phase==3) ? pc.rays : 1);
     for (uint i=gl_GlobalInvocationID.x;i<count;i+=gl_NumWorkGroups.x*128) {
         if (pc.phase==0) c.rows.items[i]=uvec2(0);
-        if (pc.phase==1) c.scratch.items[i]=traceEdge(c,id,i);
+        if (pc.phase==1) {
+            uvec2 dest;
+            if (pc.iteration==0) {
+                dest=traceEdge(c,id,i);
+                c.scratch.items[i]=dest;
+            } else dest=c.scratch.items[i];
+            if (included(dest)) atomicAdd(assets[dest.x].rows.items[dest.y].y,1);
+        }
         if (pc.phase==2) {
             uint n = c.rows.items[i].y;
             uint start = n>0 ? atomicAdd(frame.edges,n) : 0;
@@ -72,7 +85,7 @@ void main() {
         }
         if (pc.phase==3) {
             uvec2 dest = c.scratch.items[i];
-            if(dest.x==BOLT_INVALID_ID) continue;
+            if(!included(dest)) continue;
             Links dst = assets[dest.x].rows;
             uint index = dst.items[dest.y].x+atomicAdd(dst.items[dest.y].y,1);
             edges[index]=uvec2(slot,i/pc.rays);

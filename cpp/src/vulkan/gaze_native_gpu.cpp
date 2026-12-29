@@ -1,5 +1,6 @@
 #include "bolt/vulkan/gaze_native_gpu.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -50,7 +51,8 @@ namespace bolt::vk {
         GpuBuffer state{}, host{}, directory{}, normals{}, indirect{}, edges{}, alias{}, queue{};
         ComputePipeline pipes[PASS_COUNT]{};
         Push pc{};
-        std::vector<uint32_t> previous;
+        enum class GraphUpdate { Keep, Compact, Trace };
+        std::vector<uint32_t> previous, sampled;
         std::vector<uint32_t> active_slots;
         uint32_t graph_edges{};
         Impl(const VkContext& context, const GpuScene& gpu, CellOperatorProvider& source, NativeCounts config)
@@ -246,14 +248,24 @@ namespace bolt::vk {
 
         // Only the compact frontier crosses the provider boundary. The
         // geometric H rows are reusable until membership or slot IDs change.
-        bool populate(const State& s, NativeFrame& f) {
+        GraphUpdate populate(const State& s, NativeFrame& f) {
             if (s.faults) {
                 throw std::runtime_error("native visibility or working set exceeds capacity");
             }
             cache.populate(s, provider, pc.rays);
             std::vector<uint32_t> ids(s.ids, s.ids + s.count);
             std::sort(ids.begin(), ids.end());
-            bool rebuild = s.misses || previous != ids;
+            GraphUpdate update = GraphUpdate::Keep;
+            if (s.misses || previous != ids) {
+                // A hit-only subset can filter the previous ray destinations.
+                // Any eviction invalidates slot references, even on re-entry.
+                if (!s.misses && std::includes(sampled.begin(), sampled.end(), ids.begin(), ids.end())) {
+                    update = GraphUpdate::Compact;
+                } else {
+                    update = GraphUpdate::Trace;
+                    sampled = ids;
+                }
+            }
             previous = std::move(ids);
             active_slots.clear();
             uint64_t entries = 0;
@@ -281,14 +293,15 @@ namespace bolt::vk {
                 edges = storage(ctx, needed);
                 descriptors();
             }
-            return rebuild;
+            return update;
         }
 
-        void lighting(VkCommandBuffer cmd, const NativeFrame& f, bool rebuild) {
+        void lighting(VkCommandBuffer cmd, const NativeFrame& f, GraphUpdate update) {
             timer.reset(cmd);
             barrier(cmd);
             auto scope = timer.begin(cmd, "transport");
-            if (rebuild) {
+            if (update != GraphUpdate::Keep) {
+                pc.iteration = update == GraphUpdate::Compact;
                 for (uint32_t step = 0; step < 4; ++step) {
                     dispatch(cmd, TRANSPORT, step, (step & 1) ? 256 : 32, f.active);
                 }
@@ -329,15 +342,15 @@ namespace bolt::vk {
             f.misses = s.misses;
             f.raster_vis = stages[0].milliseconds;
             f.bfs_region = stages[1].milliseconds;
-            bool rebuild = populate(s, f);
+            auto update = populate(s, f);
             f.cache_miss_measure = elapsed(begin);
             f.rounds = pc.epoch == 1 ? counts.cold_rounds : counts.warm_rounds;
-            ctx.immediate_submit([&](auto cmd) { lighting(cmd, f, rebuild); });
+            ctx.immediate_submit([&](auto cmd) { lighting(cmd, f, update); });
             stages = timer.resolve();
             if (s.faults) {
                 throw std::runtime_error("invalid GPU flux");
             }
-            if (rebuild) {
+            if (update != GraphUpdate::Keep) {
                 graph_edges = s.edges;
             }
             f.edges = graph_edges;
