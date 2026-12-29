@@ -24,6 +24,9 @@ namespace bolt::vk {
                         const Channels&, bool export_exits, bool timestamps);
         // Apply the independent relation's private exit shares once before solving.
         const GpuCellAssetTable& assets(const EntryRelation&);
+        // After packing independent solver assets and completing any raw uses,
+        // invalidate assets() and release build buffers. Flight and lift_flux remain valid.
+        void release_build_storage();
         FieldSolution flight(const GpuSolveResult&, const GpuSolveBuffers&, const EntryRelation&,
                              const std::vector<Colour>& incident);
         // In cell order, lift OUT and private flux to the same square grid, retaining

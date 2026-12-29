@@ -435,6 +435,24 @@ namespace bolt::vk {
         return a.table;
     }
 
+    void OperatorFullGpu::release_build_storage() {
+        auto& a = *impl_;
+        if (!a.scaled || !a.table.val_rgb) {
+            throw std::logic_error("Expected live, scaled FP32 assets");
+        }
+        // ARRIVAL reads nodes, rows and edges and writes the pre-response flux.
+        // Keep the small stats buffer as the descriptor fallback for unused bindings.
+        for (U j = 8; j < COUNT; ++j) {
+            if (j != 9 && j != 19 && j != 20 && j != 22 && j != 36) {
+                a.bytes -= a.buffer[j].size;
+                a.ctx.destroy_buffer(a.buffer[j]);
+            }
+        }
+        auto& t = a.table;
+        t.cell_descs = t.row_target = t.row_ptr = t.col_idx = t.val_rgb = t.bucket_info = {};
+        t.vram_bytes = 0;
+    }
+
     FieldSolution OperatorFullGpu::flight(const GpuSolveResult& solved, const GpuSolveBuffers& buffers,
                                           const EntryRelation& r, const std::vector<Colour>& incident) {
         auto& a = *impl_;
