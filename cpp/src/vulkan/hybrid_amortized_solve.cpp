@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <exception>
 #include <numeric>
 
 namespace bolt::vk {
@@ -146,10 +147,10 @@ namespace bolt::vk {
                     &spec);
             }
 
-            void run(VkCommandBuffer cmd, bool publish = false) const {
+            void run(VkCommandBuffer cmd, bool publish = false, bool sync = true) const {
                 auto params = push;
                 params.back() = publish;
-                dispatch(cmd, pipe, params, count);
+                dispatch(cmd, pipe, params, count, sync);
             }
         };
     }  // namespace
@@ -255,16 +256,98 @@ namespace bolt::vk {
                 VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                 begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
                 BOLT_VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
-                timer.reset(cmd);
             }
-            void submit() {
+            void submit(VkSemaphore wait_for = VK_NULL_HANDLE, VkSemaphore signal = VK_NULL_HANDLE) {
                 BOLT_VK_CHECK(vkEndCommandBuffer(cmd));
                 BOLT_VK_CHECK(vkResetFences(ctx.device(), 1, &fence));
                 VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                // Legacy queue-family transfers require the semaphore wait
+                // to include the acquisition operation itself.
+                const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                if (wait_for) {
+                    info.waitSemaphoreCount = 1;
+                    info.pWaitSemaphores = &wait_for;
+                    info.pWaitDstStageMask = &stages;
+                }
+                if (signal) {
+                    info.signalSemaphoreCount = 1;
+                    info.pSignalSemaphores = &signal;
+                }
                 info.commandBufferCount = 1;
                 info.pCommandBuffers = &cmd;
                 BOLT_VK_CHECK(vkQueueSubmit(ctx.queue(), 1, &info, fence));
                 pending = true;
+            }
+        };
+
+        struct Semaphore {
+            VkDevice device;
+            VkSemaphore handle{};
+            explicit Semaphore(VkDevice d) : device(d) {
+                VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+                BOLT_VK_CHECK(vkCreateSemaphore(device, &info, nullptr, &handle));
+            }
+            ~Semaphore() { vkDestroySemaphore(device, handle, nullptr); }
+            Semaphore(const Semaphore&) = delete;
+            Semaphore& operator=(const Semaphore&) = delete;
+        };
+
+        struct AsyncSolve {
+            VkContext secondary;
+            Semaphore ready, solved;
+            Submission release, work;
+            const Submission* join = nullptr;
+            std::vector<VkBufferMemoryBarrier> buffers;
+
+            AsyncSolve(const Resources& matrices, const Resources& state)
+                : secondary(state.ctx.async_context()), ready(state.ctx.device()), solved(state.ctx.device()),
+                  release(state.ctx), work(secondary) {
+                // All solver allocations are exclusive. The two borrowed Flight
+                // views and the underlying scene always stay on graphics.
+                for (const auto* r : {&matrices, &state}) {
+                    for (const auto& b : r->buffers) {
+                        VkBufferMemoryBarrier edge{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+                        edge.buffer = b.handle;
+                        edge.size = VK_WHOLE_SIZE;
+                        buffers.push_back(edge);
+                    }
+                }
+            }
+
+            void handoff(const Submission& from, const Submission& to) {
+                for (auto& edge : buffers) {
+                    edge.srcQueueFamilyIndex = from.ctx.queue_family();
+                    edge.dstQueueFamilyIndex = to.ctx.queue_family();
+                    edge.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                    edge.dstAccessMask = 0;
+                }
+                vkCmdPipelineBarrier(from.cmd, compute | transfer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr,
+                                     uint32_t(buffers.size()), buffers.data(), 0, nullptr);
+                for (auto& edge : buffers) {
+                    edge.srcAccessMask = 0;
+                    edge.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                }
+                vkCmdPipelineBarrier(to.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, compute | transfer, 0, 0, nullptr,
+                                     uint32_t(buffers.size()), buffers.data(), 0, nullptr);
+            }
+
+            void begin() {
+                // The previous graphics submission must have consumed solved
+                // before another frame can reuse the same binary semaphore.
+                if (join) {
+                    join->wait();
+                }
+                release.begin();
+                work.begin();
+                handoff(release, work);
+            }
+
+            void launch(Submission& graphics) {
+                handoff(work, graphics);
+                release.submit(VK_NULL_HANDLE, ready.handle);
+                work.submit(ready.handle, solved.handle);
+                join = &graphics;
             }
         };
 
@@ -493,7 +576,9 @@ namespace bolt::vk {
         Apply f[2], g[2], h[2], rhs_f, rhs_g;
         std::vector<Float4> previous;
         uint32_t parity = 0, slot = 0;
+        const Resources& matrices;
         std::unique_ptr<LiveFlight> flight;
+        std::unique_ptr<AsyncSolve> async;
         std::array<Submission, 3> frames;
 
         const LiveFlight& view() const {
@@ -504,8 +589,8 @@ namespace bolt::vk {
 
         Impl(const GpuU8OperatorAssets::Impl& a, uint32_t count, const std::vector<DynamicSource>& sources,
              uint32_t bake)
-            : owned(a.owned.ctx), n(a.n),
-              group_count(count), frames{Submission(owned.ctx), Submission(owned.ctx), Submission(owned.ctx)} {
+            : owned(a.owned.ctx), n(a.n), group_count(count),
+              matrices(a.owned), frames{Submission(owned.ctx), Submission(owned.ctx), Submission(owned.ctx)} {
             if (!count || count > 4096 || sources.size() > UINT32_MAX)
                 throw std::invalid_argument("invalid dynamic source dimensions");
             std::vector<uint32_t> ptr(n + 1);
@@ -561,7 +646,8 @@ namespace bolt::vk {
             }
         }
 
-        void step(uint32_t rounds, const DynamicLightScale& lights, bool restart) {
+        void step(uint32_t rounds, const DynamicLightScale& lights, bool restart,
+                  const std::function<void()>& graphics = {}) {
             if (!rounds)
                 throw std::invalid_argument("at least one hybrid round required");
             auto values = gains(lights, group_count);
@@ -569,8 +655,18 @@ namespace bolt::vk {
             restart |= previous.empty();
             auto& frame = frames[slot];
             frame.begin();
-            const auto cmd = frame.cmd;
-            barrier(cmd, compute | transfer, changed ? compute | transfer : compute);
+            const auto& ctx = owned.ctx;
+            const bool overlap = graphics && ctx.async_queue() && ctx.async_queue_family() != ctx.queue_family();
+            if (overlap) {
+                if (!async) {
+                    async = std::make_unique<AsyncSolve>(matrices, owned);
+                }
+                async->begin();
+            } else {
+                barrier(frame.cmd, compute | transfer, changed ? compute | transfer : compute);
+            }
+            const auto cmd = overlap ? async->work.cmd : frame.cmd;
+            frame.timer.reset(cmd);
             const auto solve = frame.timer.begin(cmd, "solve_step", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             uint32_t p = parity;
             Float4 gain{1, 1, 1, 1};
@@ -602,19 +698,37 @@ namespace bolt::vk {
                 f[p].run(cmd);
                 g[p].run(cmd);
                 p = 1 - p;
-                h[p].run(cmd, i == rounds - 1);
+                const bool last = i == rounds - 1;
+                // The outgoing release publishes the final solve on the async path.
+                h[p].run(cmd, last, !last || !overlap);
             }
             frame.timer.end(cmd, solve);
-            if (flight) {
-                const auto update = frame.timer.begin(cmd, "patch_update", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-                flight->update(cmd, changed);
-                frame.timer.end(cmd, update);
+            std::exception_ptr failure;
+            if (overlap) {
+                async->launch(frame);
+                try {
+                    graphics();
+                } catch (...) {
+                    // Reacquire all exclusive buffers even on a failed room draw.
+                    failure = std::current_exception();
+                }
             }
-            barrier(cmd, compute, compute | transfer);
-            frame.submit();
+            if (flight) {
+                const auto update = frame.timer.begin(frame.cmd, "patch_update", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+                flight->update(frame.cmd, changed);
+                frame.timer.end(frame.cmd, update);
+            }
+            barrier(frame.cmd, compute, compute | transfer);
+            frame.submit(overlap ? async->solved.handle : VK_NULL_HANDLE);
             parity = p;
             previous = std::move(values);
             slot = (slot + 1) % frames.size();
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+            if (graphics && !overlap) {
+                graphics();
+            }
         }
     };
 
@@ -634,6 +748,10 @@ namespace bolt::vk {
     }
     void AmortizedSolverGpu::step_frame(uint32_t rounds, const DynamicLightScale& s, bool restart) {
         impl_->step(rounds, s, restart);
+    }
+    void AmortizedSolverGpu::step_with_graphics(uint32_t rounds, const DynamicLightScale& lights,
+                                                const std::function<void()>& graphics) {
+        impl_->step(rounds, lights, false, graphics);
     }
     void AmortizedSolverGpu::attach_flight(const AssembledScene& a, const GpuScene& scene, const GpuFlightField& field,
                                            const FlightLightGroups& mapping,

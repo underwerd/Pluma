@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "bolt/vulkan/read_gpu.hpp"
 
 namespace bolt::vk {
@@ -66,6 +68,11 @@ namespace bolt::vk {
         // The first call and restart begin at the current b. Later calls retain the full
         // iterate including G's IN deposits. Round counts are independent of frame parity.
         void step_frame(uint32_t rounds_per_frame, const DynamicLightScale&, bool restart = false);
+
+        // Run independent room work on the main queue while the secondary
+        // compute family solves. The callback must not access solver storage.
+        // The patch update and all returned views remain on the main queue.
+        void step_with_graphics(uint32_t rounds, const DynamicLightScale&, const std::function<void()>& graphics);
 
         // Stable vec4 buffers for same-queue consumers. IN slots in u are zero.
         const GpuBuffer& u() const;
