@@ -289,8 +289,10 @@ namespace bolt::vk {
             !(o.light_scale >= 0 && std::isfinite(o.light_scale)) || o.max_history > (1u << 24))
             throw std::invalid_argument("Invalid ReSTIR camera or options");
         const bool reuse = o.temporal && history_ && !o.reset_history && o.max_history > 0;
-        Push pc{camera,          frame_,           o.seed, sampled_count_, o.candidates,  reuse ? o.max_history : 0u,
-                o.neighbors,     o.spatial_passes, 0,      o.radius,       o.light_scale, o.temporal,
+        Push pc{camera,          frame_,           o.seed,
+                sampled_count_,  o.candidates,     reuse ? o.max_history : 0u,
+                o.neighbors,     o.spatial_passes, o.adaptive_candidates,
+                o.radius,        o.light_scale,    o.temporal,
                 o.test_neighbors};
         constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         constexpr auto all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;

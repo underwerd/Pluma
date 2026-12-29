@@ -4,19 +4,21 @@
 #ifndef RESTIR_REFERENCE
 #include "hybrid_restir_common.glsl"
 
-vec3 estimate(Surface s, Reservoir r) {
+vec3 estimate(Surface s, Reservoir r, bool pending) {
     if (r.W <= 0.0 || r.visible_W == 0.0) return vec3(0);
     Light l = lights[r.light];
     float w = r.visible_W;
     float b;
     vec3 value = contribution(s, l, r.uv, b);
-    if (w < 0.0 && any(greaterThan(value, vec3(0))))
+    if (pending && w < 0.0 && any(greaterThan(value, vec3(0))))
         w = r.W * visibility(s.p, s.tri, s.plane, light_position(l, r.uv), l.triangle);
     return max(w, 0.0) * value;
 }
 
 vec3 sampled_lights(Surface s, uint i) {
-    vec3 local = estimate(s, initial[i]);
+    Reservoir first = initial[i];
+    bool deferred = first.M < pc.candidates;
+    vec3 local = deferred ? vec3(0) : estimate(s, first, false);
     Reservoir r;
     if (pc.spatial_passes == 2u) r = previous[i];
     else if (pc.spatial_passes == 1u) r = spatial[i];
@@ -24,7 +26,8 @@ vec3 sampled_lights(Surface s, uint i) {
     else return local;
     // Retain the already traced local estimate as a second unbiased observation.
     // A fixed mixture is valid even when the two reservoirs are correlated.
-    return 0.5 * (local + estimate(s, r));
+    vec3 reused = estimate(s, r, true);
+    return deferred ? reused : 0.5 * (local + reused);
 }
 
 vec3 shade(uvec2 pixel, uint i) {
