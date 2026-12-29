@@ -84,39 +84,12 @@ namespace bolt::vk {
         // Store cell-local CSR. The low half of word 0 holds the column,
         // the remaining three halves the RGB response. Projection rows use
         // full precision because irradiance involves an inverse patch area.
-        void encode(const gaze::Asset& a, const Placement& placement, NativeOperator& op, Words& data) {
-            uint32_t n = op.entries;
-            if (a.broad.sets.size() > 1 || 3 * n + op.unknowns > 65536 ||
-                a.entries.in_count() != a.entries.out_count()) {
-                throw std::runtime_error("native provider needs one private set and 16-bit local indices");
+        void pack(const Rows& rows, NativeOperator& op, Words& data) {
+            const uint32_t n = op.entries;
+            const size_t projection = 2 * n + op.unknowns;
+            if (3 * n + op.unknowns > 65536) {
+                throw std::runtime_error("native provider needs 16-bit local indices");
             }
-            Rows rows(2 * n + op.unknowns);
-            auto add = [&](const SparseBlock& block, uint32_t dst, uint32_t src) {
-                for (size_t i = 0; i < block.vals.size(); ++i) {
-                    rows.at(dst + block.rows[i]).push_back({src + block.cols[i], block.vals[i]});
-                }
-            };
-            // A closed-form ring stores many revisits in one coefficient.
-            // Recover the one-event blocks so every GPU step is passive.
-            auto append = [&](const std::vector<Block>& blocks) {
-                for (const auto& b : blocks) {
-                    if (b.arrival == Arrival::KEPT || b.from.kind == SetKind::PRODUCT ||
-                        b.to.kind == SetKind::PRODUCT) {
-                        continue;
-                    }
-                    add(std::get<SparseBlock>(b.payload), b.to.kind == SetKind::OUT ? 0 : 2 * n,
-                        b.from.kind == SetKind::IN ? 0 : 3 * n);
-                }
-            };
-            if (a.rings.empty()) {
-                append(a.broad.blocks);
-            } else {
-                append(a.bound.field.blocks);
-                append(a.turned);
-            }
-            add(a.through, n, 0);
-            size_t projection = rows.size();
-            surface_rows(a, placement, op, rows);
             // The transfer column of an incident bin includes free passage.
             // Only this share may be spent again at a later line crossing.
             std::vector<std::array<StoredWide, 3>> columns(3 * n + op.unknowns);
@@ -152,6 +125,40 @@ namespace bolt::vk {
             for (Real share : onward) {
                 data.push_back(std::bit_cast<uint32_t>(share));
             }
+        }
+
+        void encode(const gaze::Asset& a, const Placement& placement, NativeOperator& op, Words& data) {
+            uint32_t n = op.entries;
+            if (a.broad.sets.size() > 1 || a.entries.in_count() != a.entries.out_count()) {
+                throw std::runtime_error("native provider needs one private set and paired entries");
+            }
+            Rows rows(2 * n + op.unknowns);
+            auto add = [&](const SparseBlock& block, uint32_t dst, uint32_t src) {
+                for (size_t i = 0; i < block.vals.size(); ++i) {
+                    rows.at(dst + block.rows[i]).push_back({src + block.cols[i], block.vals[i]});
+                }
+            };
+            // A closed-form ring stores many revisits in one coefficient.
+            // Recover the one-event blocks so every GPU step is passive.
+            auto append = [&](const std::vector<Block>& blocks) {
+                for (const auto& b : blocks) {
+                    if (b.arrival == Arrival::KEPT || b.from.kind == SetKind::PRODUCT ||
+                        b.to.kind == SetKind::PRODUCT) {
+                        continue;
+                    }
+                    add(std::get<SparseBlock>(b.payload), b.to.kind == SetKind::OUT ? 0 : 2 * n,
+                        b.from.kind == SetKind::IN ? 0 : 3 * n);
+                }
+            };
+            if (a.rings.empty()) {
+                append(a.broad.blocks);
+            } else {
+                append(a.bound.field.blocks);
+                append(a.turned);
+            }
+            add(a.through, n, 0);
+            surface_rows(a, placement, op, rows);
+            pack(rows, op, data);
         }
 
         // Each entry points to its source piece. Each face grid bucket
