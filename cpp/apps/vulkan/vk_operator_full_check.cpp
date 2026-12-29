@@ -50,6 +50,8 @@ int main(int argc, char** argv) try {
         };
         if (a == "--device") {
             cfg.device_index = std::stoi(value());
+        } else if (a == "--gpu-cold") {
+            o.gpu_cold = true;
         } else if (a == "--validation") {
             cfg.enable_validation = true;
         } else if (a == "--operator-only") {
@@ -76,7 +78,7 @@ int main(int argc, char** argv) try {
             o.report = true;
         } else if (a == "--help") {
             std::puts("vk_operator_full_check [--mode compare|independent|full|cpu|synth] [--device N] [--validation] "
-                      "[--audit] "
+                      "[--audit] [--gpu-cold] "
                       "[--profile] [--operator-only] [--out DIR] [--n N] [--K K] [--order N] [--report] [--width W "
                       "--height H] [scene ...]");
             return 0;
@@ -90,6 +92,8 @@ int main(int argc, char** argv) try {
             "Invalid options");
     require(!o.operator_only || (mode != "independent" && !o.audit && o.out.empty()),
             "Operator-only timing skips exit export, the post-solve audit and image output");
+    require(!o.gpu_cold || (!o.operator_only && mode != "synth" && mode != "cpu"),
+            "Use --gpu-cold with full, compare or independent mode");
     VkContext ctx(cfg);
     std::printf("device=%d %s threads=%d n=%d K=%d size=%dx%d validation=%d\n", cfg.device_index,
                 ctx.features().device_name.c_str(), omp_get_max_threads(), o.n, o.k, o.width, o.height,
@@ -101,8 +105,9 @@ int main(int argc, char** argv) try {
         Sources light;
         if (mode == "compare" || mode == "independent") {
             AssembledScene cache;
-            auto ref = run(ctx, name, o, "cpu", light, false, nullptr, &cache);
-            auto gpu = run(ctx, name, o, "full", light, mode == "compare", &cache);
+            auto ref = run(ctx, name, o, "cpu", light, false, nullptr, o.gpu_cold ? nullptr : &cache);
+            auto gpu =
+                run(ctx, name, o, "full", light, !o.gpu_cold && mode == "compare", o.gpu_cold ? nullptr : &cache);
             if (o.operator_only) {
                 std::printf("paired_build_ms=%.3f/%.3f operator_speedup=%.3fx\n", ref.build, gpu.build,
                             ref.build / gpu.build);

@@ -8,7 +8,8 @@
 #include "bolt/core/sum.hpp"
 #include "bolt/scene/named_scenes.hpp"
 #include "bolt/scene/scenes.hpp"
-#include "bolt/vulkan/operator_full_gpu.hpp"
+#include "bolt/vulkan/cold_sources_gpu.hpp"
+#include "cold_assembly.hpp"
 #include "bolt/vulkan/operator_synth_gpu.hpp"
 #include "bolt/vulkan/raster_gpu.hpp"
 #include "bolt/vulkan/read_gpu.hpp"
@@ -32,6 +33,7 @@ namespace bolt::vk::frame {
     struct Options {
         int n = 8, k = 4, width = 1920, height = 1080, order = 0;
         bool audit = false, report = false, profile = false, operator_only = false;
+        bool gpu_cold = false;
         int check_interval = 1;
         std::optional<TransportGpuOptions> transport;
         GpuReadOptions read{};
@@ -258,7 +260,10 @@ namespace bolt::vk::frame {
         auto cells = unified_scene(scene, o.n, o.k, {}, kind).cells;
         times.cut = ms(step);
         step = Clock::now();
-        auto assembled = geometry ? *geometry : assemble(cells, 8, 8);
+        const bool cold = o.gpu_cold && mode == "full";
+        require(!cold || (out.accelerated && !reuse && !geometry && !o.operator_only),
+                "Cold mode requires an independent static FP32 formula frame");
+        auto assembled = cold ? cold_assembly(cells, 8) : geometry ? *geometry : assemble(cells, 8, 8);
         times.assembly = ms(step);
         step = Clock::now();
         if (cache) {
@@ -282,6 +287,16 @@ namespace bolt::vk::frame {
                     1000 * counts.loop_seconds, 1000 * counts.merge_seconds, times.channels, times.upload,
                     assembled.numbering.entry_count, counts.directions, assembled.table.G.vals.size(),
                     assembled.handover.vals.size(), geometry != nullptr);
+        std::optional<TransportBuilderGpu> transport;
+        if (cold) {
+            step = Clock::now();
+            auto options = o.transport.value_or(TransportGpuOptions{3136});
+            options.receiver_spread = true;
+            transport.emplace(ctx, v.gpu, assembled, options);
+            auto stats = transport->run();
+            std::printf("cold_h_ms=%.3f columns=%u samples=%u rays=%llu\n", ms(step), stats.exposed_out_count,
+                        stats.rays_per_entry, static_cast<unsigned long long>(stats.rays_traced));
+        }
         FieldBuildCounts builder;
         builder.l_p = builder.l_d = 1;
         builder.max_events = walk_cut(largest_albedo(*scene));
@@ -300,7 +315,7 @@ namespace bolt::vk::frame {
         }
         out.build = ms(begin);
         std::printf("scene=%s path=%s fallback=%d setup_ms=%.3f operator_ms=%.3f unknowns=%d\n", name.c_str(),
-                    mode.c_str(), mode == "full" && !out.accelerated, ms(start) - out.build, out.build,
+                    cold ? "cold" : mode.c_str(), mode == "full" && !out.accelerated, ms(start) - out.build, out.build,
                     assembled.numbering.unknown_count);
         if (out.accelerated) {
             auto s = full.stats();
@@ -318,7 +333,14 @@ namespace bolt::vk::frame {
             return out;
         }
         begin = Clock::now();
-        if (!reuse) {
+        std::optional<ColdSourcesGpu> device;
+        if (cold) {
+            light = {};
+            light.private_first = assembled.numbering.private_first;
+            light.relation.by_lines.assign(cells.size(), 1);
+            light.relation.entries = assembled.numbering.entry_count;
+            light.relation.unknowns = assembled.numbering.unknown_count;
+        } else if (!reuse) {
             sources(light, cells, assembled, carrier, channels, ops, builder, &times);
         }
         require(light.private_first == assembled.numbering.private_first, "Private numbering mismatch");
@@ -330,7 +352,12 @@ namespace bolt::vk::frame {
         const auto& assets = out.accelerated ? full.assets(r) : v.cpu;
         times.assets = ms(step);
         step = Clock::now();
-        if (o.transport) {
+        if (cold) {
+            v.links = transport->build_solver_links(assembled);
+            std::printf("pack_h_ms=%.3f h_terms=%u\n", ms(step), v.links.h_nnz);
+            device.emplace(ctx, v.gpu, kind, assembled);
+            device->build(carrier, ops, builder, *transport, v.links);
+        } else if (o.transport) {
             TransportBuilderGpu transport(ctx, v.gpu, assembled, *o.transport);
             transport.run();
             v.links = transport.build_solver_links(assembled, &r);
@@ -351,15 +378,23 @@ namespace bolt::vk::frame {
             cells[i].callbacks.items.at("support").run(input);
         }
         times.support = ms(begin);
-        SolverGpu solver(ctx);
+        std::optional<SolverGpu> solver;
+        if (!cold) {
+            solver.emplace(ctx);
+        }
         GpuSolveOptions solve_options;
         solve_options.check_interval = o.check_interval;
         solve_options.keep_gpu_buffers = false;
-        auto solved = solver.solve(assets, v.links, light.lamp.S, light.lamp.laid_in, solve_options);
+        auto solved = cold ? device->solve(assets, v.links, solve_options)
+                           : solver->solve(assets, v.links, light.lamp.S, light.lamp.laid_in, solve_options);
         Real solve_ms = ms(begin);
         out.rounds = solved.rounds;
         begin = Clock::now();
-        auto products = out.accelerated ? full.flight(solved, solver.working_buffers(), r, light.lamp.incident)
+        if (cold) {
+            light.lamp.incident = device->incident();
+        }
+        auto products = out.accelerated ? full.flight(solved, cold ? device->buffers() : solver->working_buffers(), r,
+                                                      light.lamp.incident)
                                         : host_field(cells, assembled, ops, light, solved);
         v.field = upload_flight_field(ctx, *scene, carrier, assembled, products, nullptr, v.gpu);
         v.vis = v.raster.create_visibility_buffer(o.width, o.height);
@@ -369,15 +404,33 @@ namespace bolt::vk::frame {
         out.rgb = flight.read(v.gpu, camera, v.vis, v.field, o.read).rgb;
         const auto read_ms = ms(begin);
         out.wall = ms(start);
-        std::printf("lamp_ms=%.3f relation_ms=%.3f assets_ms=%.3f links_ms=%.3f support_ms=%.3f solver_ms=%.3f "
-                    "lamp_lines=%ld lamp_pilot=%ld lamp_asked=%ld relation_lines=%ld answers=%ld "
-                    "g_terms=%u incident_terms=%zu private_g_terms=%d scaled_exits=%zu\n",
-                    times.lamp, times.relation, times.assets, times.links, times.support, solve_ms - times.support,
-                    light.lamp.ledger.lines, light.lamp.ledger.pilot_lines, light.lamp.ledger.asked_lines, r.made.lines,
-                    r.made.answers, v.links.g_nnz, r.inc_in.size(),
-                    r.row_start.empty() ? 0 : r.row_start.back() - r.row_start.at(r.entries),
-                    size_t(std::count_if(r.exit_scale.begin(), r.exit_scale.end(), [](Real x) { return x != 1; })));
-        size_t bad = invalid(solved.u) + invalid(solved.xu) + invalid(solved.in_field);
+        if (cold) {
+            std::printf("assets_ms=%.3f links_ms=%.3f support_ms=%.3f solver_ms=%.3f g_terms=%u\n", times.assets,
+                        times.links, times.support, solve_ms - times.support, v.links.g_nnz);
+        } else {
+            std::printf("lamp_ms=%.3f relation_ms=%.3f assets_ms=%.3f links_ms=%.3f support_ms=%.3f solver_ms=%.3f "
+                        "lamp_lines=%ld lamp_pilot=%ld lamp_asked=%ld relation_lines=%ld answers=%ld "
+                        "g_terms=%u incident_terms=%zu private_g_terms=%d scaled_exits=%zu\n",
+                        times.lamp, times.relation, times.assets, times.links, times.support, solve_ms - times.support,
+                        light.lamp.ledger.lines, light.lamp.ledger.pilot_lines, light.lamp.ledger.asked_lines,
+                        r.made.lines, r.made.answers, v.links.g_nnz, r.inc_in.size(),
+                        r.row_start.empty() ? 0 : r.row_start.back() - r.row_start.at(r.entries),
+                        size_t(std::count_if(r.exit_scale.begin(), r.exit_scale.end(), [](Real x) { return x != 1; })));
+        }
+        size_t bad = invalid(light.lamp.incident) + invalid(solved.u) + invalid(solved.xu) + invalid(solved.in_field);
+        if (cold && o.audit) {
+            const auto& work = device->buffers();
+            std::vector<std::array<Real, 4>> field(work.unknown_count);
+            for (auto buffer : {device->source(), work.laid_in, work.b}) {
+                ctx.download_buffer(buffer, field.data(), field.size() * sizeof(field[0]));
+                for (auto& colour : field) {
+                    for (int k = 0; k < 3; k++)
+                        bad += !std::isfinite(colour[k]) || colour[k] < 0;
+                }
+            }
+        } else if (!cold) {
+            bad += invalid(light.lamp.S) + invalid(light.lamp.laid_in);
+        }
         for (auto& p : products.products) {
             if (p.contains("arrival_field")) {
                 bad += invalid(p.at("arrival_field"));
@@ -388,8 +441,8 @@ namespace bolt::vk::frame {
         }
         std::printf("scene=%s path=%s matched=%d sources_links_ms=%.3f solve_ms=%.3f read_ms=%.3f wall_ms=%.3f "
                     "rounds=%d patches=%u bad=%zu\n",
-                    name.c_str(), mode.c_str(), reuse, source_ms, solve_ms, read_ms, out.wall, out.rounds,
-                    v.field.total_patches, bad);
+                    name.c_str(), cold ? "cold" : mode.c_str(), reuse, source_ms, solve_ms, read_ms, out.wall,
+                    out.rounds, v.field.total_patches, bad);
         require(!bad && out.rounds < solve_options.max_rounds && out.rgb.size() == size_t(o.width) * o.height * 3,
                 "Field, image or convergence");
         if (o.audit && out.accelerated) {
@@ -397,7 +450,7 @@ namespace bolt::vk::frame {
             require(v.field.total_patches > 0, "Flight produced an empty patch table");
         }
         out.u = std::move(solved.u);
-        save(name + "_" + mode + ".ppm", o, out);
+        save(name + "_" + (cold ? "cold" : mode) + ".ppm", o, out);
         return out;
     }
 }  // namespace bolt::vk::frame
