@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace bolt::vk {
@@ -121,14 +122,268 @@ namespace bolt::vk {
             ctx.download_buffer(b, v.data(), n * sizeof(T));
             return v;
         }
+
+        constexpr auto STORAGE =
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        constexpr Word BINDINGS = 14;
+
+        struct PackPush {
+            Word rows, terms, cells, unknowns, step, g_terms;
+        };
+
+        struct PackStats {
+            Word fault, words, escapes, peak, combined, short_terms, medium_terms, long_terms;
+            Word short_rows, medium_rows, long_rows, covered_rows;
+        };
+        static_assert(sizeof(PackStats) == 48);
+
+        void barrier(VkCommandBuffer cmd) {
+            VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            memory.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            memory.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
+                                 &memory, 0, nullptr, 0, nullptr);
+        }
+
+        // Only the two fixed-size summaries cross back to the host. The first
+        // sizes the exact allocation. The second returns the two column maxima.
+        struct DevicePack {
+            const VkContext& ctx;
+            ComputePipeline order{}, encode{};
+            std::array<GpuBuffer, BINDINGS> buffers{};
+            GpuBuffer receipt{};
+            Word max_range = 0;
+
+            explicit DevicePack(const VkContext& ctx) : ctx(ctx) {
+                VkPhysicalDeviceProperties props{};
+                vkGetPhysicalDeviceProperties(ctx.physical_device(), &props);
+                max_range = props.limits.maxStorageBufferRange;
+                if (ctx.features().subgroup_size < 16 || 128 % ctx.features().subgroup_size != 0) {
+                    throw std::runtime_error("U8 packing needs full subgroups of at least 16 lanes");
+                }
+            }
+
+            ~DevicePack() {
+                ctx.destroy_compute_pipeline(order);
+                ctx.destroy_compute_pipeline(encode);
+                ctx.destroy_buffer(receipt);
+                for (Word j : {4, 5, 6, 7, 11}) {
+                    ctx.destroy_buffer(buffers[j]);
+                }
+            }
+
+            GpuBuffer allocate(uint64_t bytes) const {
+                if (bytes > max_range) {
+                    throw std::length_error("U8 buffer exceeds storage range");
+                }
+                return ctx.create_buffer(std::max<uint64_t>(bytes, 16), STORAGE, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            }
+
+            void input(Word j, const GpuBuffer& b, uint64_t count, Word stride) {
+                if (count && (!b || count * stride > b.size || b.size > max_range)) {
+                    throw std::invalid_argument("Invalid U8 source buffer");
+                }
+                buffers[j] = b;
+            }
+
+            void descriptors(ComputePipeline& pipe) {
+                std::array<VkWriteDescriptorSet, BINDINGS> writes{};
+                std::array<VkDescriptorBufferInfo, BINDINGS> infos{};
+                for (Word j = 0; j < BINDINGS; ++j) {
+                    const auto& b = buffers[j] ? buffers[j] : buffers[7];
+                    infos[j] = {b.handle, 0, b.size};
+                    auto& w = writes[j];
+                    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w.dstSet = pipe.desc_set;
+                    w.dstBinding = j;
+                    w.descriptorCount = 1;
+                    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    w.pBufferInfo = &infos[j];
+                }
+                vkUpdateDescriptorSets(ctx.device(), BINDINGS, writes.data(), 0, nullptr);
+            }
+
+            void dispatch(VkCommandBuffer cmd, const ComputePipeline& pipe, PackPush pc, Word step, Word groups) {
+                if (!groups) {
+                    return;
+                }
+                pc.step = step;
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &pipe.desc_set, 0,
+                                        nullptr);
+                vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                Word y = (groups + 65534) / 65535;
+                vkCmdDispatch(cmd, (groups + y - 1) / y, y, 1);
+                barrier(cmd);
+            }
+
+            void read_stats(VkCommandBuffer cmd) const {
+                const VkBufferCopy copy{0, 0, sizeof(PackStats)};
+                vkCmdCopyBuffer(cmd, buffers[7].handle, receipt.handle, 1, &copy);
+            }
+
+            PackStats stats() const {
+                PackStats summary;
+                std::memcpy(&summary, receipt.mapped, sizeof(summary));
+                if (summary.fault) {
+                    throw std::runtime_error("Device U8 packing fault " + std::to_string(summary.fault));
+                }
+                return summary;
+            }
+
+            void pack(const GpuCellAssetTable& src, GpuCellAssetTable& dst, MatrixAudit& audit,
+                      const GpuTransportLinks* links) {
+                PackPush pc{src.total_rows, src.total_nnz, src.cell_count, src.unknown_count, 0, 0};
+                if ((!pc.rows && pc.terms) || (!pc.cells && pc.rows)) {
+                    throw std::invalid_argument("Missing matrix rows or cells");
+                }
+                input(0, src.row_ptr, uint64_t(pc.rows) + 1, 4);
+                input(1, src.row_target, pc.rows, 4);
+                input(2, src.cell_descs, pc.cells, sizeof(GpuCellDesc));
+                input(3, src.col_idx, pc.terms, 4);
+                input(8, src.val_rgb, pc.terms, sizeof(Weight));
+                if (links) {
+                    if (links->unknown_count != pc.unknowns || links->fp16_weights) {
+                        throw std::invalid_argument("U8 column audit expects matching FP32 links");
+                    }
+                    pc.g_terms = links->g_nnz;
+                    input(12, links->g_col_idx, pc.g_terms, 4);
+                    input(13, links->g_val_rgb, pc.g_terms, sizeof(Weight));
+                }
+                std::vector<VkDescriptorSetLayoutBinding> bindings(BINDINGS);
+                for (Word j = 0; j < BINDINGS; ++j) {
+                    bindings[j] = {j, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                }
+                order = ctx.create_compute_pipeline(VkContext::shader_path("solve_u8_pack_sort.comp.spv"), bindings,
+                                                    sizeof(pc));
+                encode =
+                    ctx.create_compute_pipeline(VkContext::shader_path("solve_u8_pack.comp.spv"), bindings, sizeof(pc));
+                buffers[4] = allocate(8ull * pc.terms);
+                buffers[5] = allocate(8ull * pc.terms);
+                buffers[6] = allocate(16ull * pc.rows);
+                buffers[7] = allocate(sizeof(PackStats) + 160 * 8);
+                buffers[11] = allocate(24ull * pc.unknowns);
+                receipt = ctx.create_buffer(sizeof(PackStats), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                dst.cell_count = pc.cells;
+                dst.total_rows = pc.rows;
+                dst.unknown_count = pc.unknowns;
+                dst.entry_count = src.entry_count;
+                dst.total_nnz = pc.terms;
+                dst.row_ptr = allocate(4ull * (pc.rows + 1));
+                dst.row_target = allocate(4ull * pc.rows);
+                dst.cell_descs = allocate(sizeof(GpuCellDesc) * pc.cells);
+                descriptors(order);
+                descriptors(encode);
+                ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                    barrier(cmd);
+                    auto copy = [&](Word index, const GpuBuffer& out, VkDeviceSize bytes) {
+                        if (bytes) {
+                            const VkBufferCopy region{0, 0, bytes};
+                            vkCmdCopyBuffer(cmd, buffers[index].handle, out.handle, 1, &region);
+                        }
+                    };
+                    copy(0, dst.row_ptr, 4ull * (pc.rows + 1));
+                    copy(1, dst.row_target, 4ull * pc.rows);
+                    copy(2, dst.cell_descs, sizeof(GpuCellDesc) * pc.cells);
+                    for (Word j : {7, 11}) {
+                        vkCmdFillBuffer(cmd, buffers[j].handle, 0, VK_WHOLE_SIZE, 0);
+                    }
+                    barrier(cmd);
+                    dispatch(cmd, order, pc, 1, pc.cells);
+                    dispatch(cmd, order, pc, 0, pc.rows);
+                    dispatch(cmd, encode, pc, 0, 1);
+                    read_stats(cmd);
+                });
+                const auto sizing = stats();
+                auto& b = dst.buckets;
+                b.total_rows = pc.rows;
+                b.total_nnz = pc.terms;
+                b.b1_count = sizing.short_rows;
+                b.b1_nnz = sizing.short_terms;
+                b.b8_offset = b.b32_offset = b.b1_count;
+                b.b32_count = sizing.medium_rows + sizing.long_rows;
+                b.b32_nnz = uint64_t(sizing.medium_terms) + sizing.long_terms;
+                b.non_empty_rows = b.b1_count + b.b32_count;
+                b.empty_rows = pc.rows - b.non_empty_rows;
+                if (sizing.covered_rows != pc.rows || b.b1_nnz + b.b32_nnz != pc.terms || b.non_empty_rows > pc.rows) {
+                    throw std::runtime_error("U8 bucket count mismatch");
+                }
+                buffers[9] = dst.col_idx = allocate(4ull * sizing.words);
+                buffers[10] = dst.bucket_info = allocate(sizeof(GpuBucketRecord) * b.non_empty_rows);
+                descriptors(encode);
+                ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                    barrier(cmd);
+                    Word rows_per_group = 128 / ctx.features().subgroup_size;
+                    dispatch(cmd, encode, pc, 1, (pc.rows + rows_per_group - 1) / rows_per_group);
+                    dispatch(cmd, encode, pc, 3, (3 * pc.unknowns + 127) / 128);
+                    if (pc.g_terms) {
+                        dispatch(cmd, encode, pc, 2, (pc.g_terms + 127) / 128);
+                        dispatch(cmd, encode, pc, 4, (3 * pc.unknowns + 127) / 128);
+                    }
+                    read_stats(cmd);
+                });
+                const auto result = stats();
+                audit.payload_bytes = 4ull * sizing.words;
+                audit.escapes = sizing.escapes;
+                audit.max_column = std::bit_cast<Real>(result.peak);
+                audit.max_with_relation = pc.g_terms ? std::bit_cast<Real>(result.combined) : audit.max_column;
+                if (!(audit.max_column <= Real(1.0001) && audit.max_with_relation <= Real(1.0001))) {
+                    throw std::runtime_error("Device packed column exceeds passivity bound");
+                }
+                dst.vram_bytes = dst.row_ptr.size + dst.row_target.size + dst.cell_descs.size + dst.col_idx.size +
+                                 dst.bucket_info.size;
+            }
+        };
     }  // namespace
 
     GpuCellAssetTable pack_solver_matrix(const VkContext& ctx, const GpuCellAssetTable& src, MatrixCompression format,
-                                         MatrixAudit& audit, const EntryRelation* relation) {
+                                         MatrixAudit& audit, const EntryRelation* relation,
+                                         const GpuTransportLinks* links) {
         if (src.fp16_weights || !src.val_rgb || !src.unknown_count) {
             throw std::invalid_argument("Expected an FP32 operator");
         }
         audit = {};
+        if (links && (relation || format != MatrixCompression::U8Delta16)) {
+            throw std::invalid_argument("Supply device links only for device packing without a host relation");
+        }
+        if (format == MatrixCompression::U8Delta16) {
+            DevicePack packer(ctx);
+            GpuCellAssetTable result;
+            GpuTransportLinks staging;
+            try {
+                // Compatibility for callers with only a host G. The resident path supplies links directly.
+                if (relation) {
+                    const auto& offsets = relation->row_start;
+                    if (offsets.size() != size_t(src.unknown_count) + 1 || offsets.front() != 0 ||
+                        size_t(offsets.back()) != relation->row_weight.size() ||
+                        !std::is_sorted(offsets.begin(), offsets.end())) {
+                        throw std::invalid_argument("Invalid relation offsets");
+                    }
+                    std::vector<Word> sources;
+                    std::vector<Weight> weights;
+                    for (Word i = 0; i < src.unknown_count; ++i) {
+                        for (int j = offsets[i]; j < offsets[i + 1]; ++j) {
+                            const auto w = relation->row_weight[j];
+                            sources.push_back(i);
+                            weights.push_back({w.x, w.y, w.z, 0});
+                        }
+                    }
+                    staging.unknown_count = src.unknown_count;
+                    staging.g_nnz = sources.size();
+                    staging.g_col_idx = ctx.create_device_buffer(sources, STORAGE);
+                    staging.g_val_rgb = ctx.create_device_buffer(weights, STORAGE);
+                    links = &staging;
+                }
+                packer.pack(src, result, audit, links);
+            } catch (...) {
+                destroy_cell_assets(ctx, result);
+                destroy_transport_links(ctx, staging);
+                throw;
+            }
+            destroy_transport_links(ctx, staging);
+            return result;
+        }
         auto ptr = read<Word>(ctx, src.row_ptr, size_t(src.total_rows) + 1);
         auto target = read<Word>(ctx, src.row_target, src.total_rows);
         auto cells = read<GpuCellDesc>(ctx, src.cell_descs, src.cell_count);
@@ -137,7 +392,7 @@ namespace bolt::vk {
         if (ptr.front() || ptr.back() != src.total_nnz || !std::is_sorted(ptr.begin(), ptr.end())) {
             throw std::invalid_argument("Invalid FP32 row offsets");
         }
-        const bool u8 = format == MatrixCompression::U8Delta16;
+        const bool u8 = format == MatrixCompression::U8Delta16Reference;
         GpuCellAssetTable dst;
         dst.cell_count = src.cell_count;
         dst.entry_count = src.entry_count;
@@ -193,7 +448,12 @@ namespace bolt::vk {
                     ++buckets.b32_count;
                     buckets.b32_nnz += n;
                 }
-                std::sort(row.begin(), row.end(), [](auto& a, auto& b) { return a.column < b.column; });
+                auto by_column = [](auto& a, auto& b) { return a.column < b.column; };
+                if (u8) {
+                    std::stable_sort(row.begin(), row.end(), by_column);
+                } else {
+                    std::sort(row.begin(), row.end(), by_column);
+                }
                 if (u8) {
                     for (size_t j = 0; j < n; j += BLOCK) {
                         size_t first = stream.size();
