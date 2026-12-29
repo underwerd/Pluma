@@ -61,7 +61,9 @@ namespace bolt::vk::native {
                 throw;
             }
             binding->layout.reset();
+            profile.prepare = timer.ms();
             layout->pack(subset, gpu, assembly);
+            profile.layout = timer.ms() - profile.prepare;
             device.build(gpu, *layout, kind);
             profile.build = timer.ms();
         }

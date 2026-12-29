@@ -38,7 +38,7 @@ namespace bolt::vk {
     };
 
     struct NativeProfile {
-        Real build{}, geometry{}, pack{}, arrivals{}, flight{};
+        Real build{}, prepare{}, layout{}, geometry{}, pack{}, arrivals{}, flight{};
     };
 
     class CellOperatorProvider {
@@ -71,7 +71,7 @@ namespace bolt::vk {
 
     struct NativeLight {
         uint32_t id, entries, unknowns;
-        std::vector<int32_t> faces;
+        std::vector<int32_t> faces, open;
         std::vector<Real> scattered;
         std::vector<Real> values;  // x, y, z, p in cell-local order
     };

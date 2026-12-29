@@ -37,16 +37,18 @@ namespace {
         write_picture(stem, cam.width, cam.height, frame.rgb);
         std::vector<int32_t> shape;
         std::vector<Real> light, scattered;
-        std::vector<int32_t> faces;
+        std::vector<int32_t> faces, open;
         for (auto& c : engine.light()) {
             shape.insert(shape.end(), {int(c.id), int(c.entries), int(c.unknowns)});
             faces.insert(faces.end(), c.faces.begin(), c.faces.end());
+            open.insert(open.end(), c.open.begin(), c.open.end());
             scattered.insert(scattered.end(), c.scattered.begin(), c.scattered.end());
             light.insert(light.end(), c.values.begin(), c.values.end());
         }
         write_npy(stem + "_shape.npy", shape);
         write_npy(stem + "_light.npy", light);
         write_npy(stem + "_faces.npy", faces);
+        write_npy(stem + "_open.npy", open);
         write_npy(stem + "_scattered.npy", scattered);
         write_npy(stem + "_visibility.npy", engine.visibility(), {size_t(cam.height), size_t(cam.width)});
     }
@@ -191,9 +193,10 @@ namespace {
                             f.warm_solve, f.projection, f.readout, f.total_frame_ms, !out.empty());
                 const auto& p = provider->profile;
                 if (binding && (f.misses || f.projection)) {
-                    std::printf("profile build_ms=%.4f geometry_ms=%.4f device_pack_ms=%.4f arrivals_ms=%.4f "
+                    std::printf("profile build_ms=%.4f prepare_ms=%.4f layout_ms=%.4f geometry_ms=%.4f "
+                                "device_pack_ms=%.4f arrivals_ms=%.4f "
                                 "flight_ms=%.4f\n",
-                                p.build, p.geometry, p.pack, p.arrivals, p.flight);
+                                p.build, p.prepare, p.layout, p.geometry, p.pack, p.arrivals, p.flight);
                 }
                 std::fflush(stdout);
                 if (!out.empty()) {

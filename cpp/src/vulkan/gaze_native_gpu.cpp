@@ -448,7 +448,7 @@ namespace bolt::vk {
         std::vector<NativeLight> cells;
         for (auto slot : impl_->active_slots) {
             const auto& a = impl_->cache.assets[slot];
-            NativeLight l{a.id, a.op.entries, a.op.unknowns, a.op.entry_faces, {}, {}};
+            NativeLight l{a.id, a.op.entries, a.op.unknowns, a.op.entry_faces, {}, {}, {}};
             std::vector<std::array<Real, 4>> data(3 * l.entries + l.unknowns);
             if (!data.empty()) {
                 impl_->ctx.download_buffer(a.field, data.data(), data.size() * 16);
@@ -461,6 +461,14 @@ namespace bolt::vk {
                                        16ull * (4 * l.entries + 2 * l.unknowns));
             for (auto row : data) {
                 l.scattered.insert(l.scattered.end(), row.begin(), row.begin() + 3);
+            }
+            l.open.resize(l.unknowns);
+            if (a.op.rows && l.unknowns) {
+                data.resize(l.unknowns);
+                impl_->ctx.download_buffer(a.field, data.data(), data.size() * 16,
+                                           16ull * (6 * l.entries + 4 * l.unknowns));
+                for (size_t i = 0; i < data.size(); ++i)
+                    l.open[i] = data[i][3] != 0;
             }
             cells.push_back(std::move(l));
         }
