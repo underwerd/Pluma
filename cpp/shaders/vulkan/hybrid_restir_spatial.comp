@@ -3,10 +3,6 @@
 #extension GL_EXT_ray_query : require
 #include "hybrid_restir_common.glsl"
 
-// Transpose variable-length neighbor lists so adjacent lanes access adjacent
-// words, without five dynamically indexed register pairs per invocation.
-shared uvec2 accepted[5][64];
-
 Reservoir source(uint i) {
     if (pc.iteration != 0u) return spatial[i];
     if (pc.use_temporal != 0u) return temporal[i];
@@ -23,7 +19,7 @@ Reservoir resample(uvec2 pixel, uint i) {
     // Each pixel still has an independent stream of replacement decisions.
     uint disk = stream(index_of(gl_WorkGroupID.xy), 2u + pc.iteration);
     uint coins = stream(i, 4u + pc.iteration);
-    uint lane = gl_LocalInvocationIndex;
+    uvec2 accepted[5];
     uint count = 0u;
     for (uint k = 0u; k < pc.neighbors; ++k) {
         vec2 u = random2(disk);
@@ -35,7 +31,7 @@ Reservoir resample(uvec2 pixel, uint i) {
         Hit neighbor = unpack_hit(hits[j], pc.cam);
         if (!similar(h, neighbor, h.z)) continue;
         Reservoir r = source(j);
-        accepted[count++][lane] = uvec2(j, r.M);
+        accepted[count++] = uvec2(j, r.M);
         merge_source(m, s, r, random01(coins), pc.test_neighbors != 0u);
     }
     if (count == 0u) return curr;
@@ -44,7 +40,7 @@ Reservoir resample(uvec2 pixel, uint i) {
     vec3 y = light_position(l, m.selected.uv);
     float denominator = float(curr.M) * m.selected.balance;
     for (uint k = 0u; k < count; ++k) {
-        uvec2 v = accepted[k][lane];
+        uvec2 v = accepted[k];
         denominator += float(v.y) * balance_at(l, y, unpack_hit(hits[v.x], pc.cam), pc.cam.eye_tanx.xyz);
     }
     return finish_merge(m, denominator);
