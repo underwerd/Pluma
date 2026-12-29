@@ -193,6 +193,9 @@ target_link_libraries(bolt_vulkan_operator_full PUBLIC bolt_vulkan_scene bolt_vu
 
 add_executable(vk_operator_full_check "${BOLT_ROOT}/apps/vulkan/vk_operator_full_check.cpp")
 bolt_vk_configure(vk_operator_full_check)
-target_link_libraries(vk_operator_full_check PRIVATE bolt_vulkan_operator_full bolt_vulkan_opsynth
+if(TARGET vk_read_scene)
+    target_link_libraries(vk_read_scene PRIVATE bolt_vulkan_operator_full bolt_vulkan_opsynth)
+endif()
+target_link_libraries(vk_operator_full_check PRIVATE bolt_vulkan_operator_full bolt_vulkan_opsynth bolt_vulkan_transport
                       bolt_vulkan_read bolt_backend_pencil_fp32 bolt_backend_lamp_fp32
                       bolt_frontend_empty_fp32 bolt_frontend_handmade_fp32 bolt_io_fp32)
