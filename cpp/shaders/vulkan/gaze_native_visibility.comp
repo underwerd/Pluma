@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_ray_query : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #include "gaze_native_state.glsl"
 layout(local_size_x=8,local_size_y=8) in;
 
@@ -18,5 +19,7 @@ void main() {
         if (rayQueryGetIntersectionTypeEXT(rq,true) != gl_RayQueryCommittedIntersectionNoneEXT)
             cell = rayQueryGetIntersectionInstanceCustomIndexEXT(rq,true);
     } else cell = imageLoad(vis,ivec2(p)).x;
-    insertCell(cell,0);
+    uint leader = subgroupBroadcastFirst(cell);
+    bool firstLane = subgroupElect();
+    if (cell!=leader || firstLane) insertCell(cell,0);
 }
