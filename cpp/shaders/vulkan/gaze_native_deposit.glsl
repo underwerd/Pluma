@@ -42,13 +42,37 @@ uint supportAt(uint id,vec3 x,vec3 n) {
     return best;
 }
 
+uint fragmentAt(Cell c, uint tri, vec3 position, bool back) {
+    Data a=c.data;
+    uint at=c.atlas.w;
+    uint lo=a.words[at];
+    if(tri<lo || tri>=a.words[at+1]) return BOLT_INVALID_ID;
+    vec3 p=position-uintBitsToFloat(uvec3(a.words[at+2],a.words[at+3],a.words[at+4]));
+    uint best=BOLT_INVALID_ID;
+    float margin=-3.402823e38;
+    for(uint j=a.words[at+5+tri-lo];j!=0;j=a.words[j]) {
+        float m=3.402823e38;
+        for(uint k=0;k<a.words[j+3];++k) {
+            uint t=j+4+4*k;
+            vec4 plane=uintBitsToFloat(uvec4(a.words[t],a.words[t+1],a.words[t+2],a.words[t+3]));
+            m=min(m,dot(plane,vec4(p,1)));
+        }
+        if(m>margin) {
+            margin=m;
+            best=a.words[j+1+uint(back)];
+        }
+    }
+    return best==BOLT_INVALID_ID?best:c.atlas.x+best;
+}
+
 bool land(uint tri,vec3 x,vec3 d,vec2 bary,vec3 flux) {
     GpuTriangleMeta hit=tris[tri];
     uint id=hit.ids0.y;
     vec3 normal=faceforward(hit.geo_n_v1.xyz,d,hit.geo_n_v1.xyz);
-    uint support=supportAt(id,x,normal);
-    if (support==BOLT_INVALID_ID) return false;
+    if(!demanded(id)) return false;
     Cell c=assets[slotOf(id)];
+    uint support=c.atlas.w!=0 ? fragmentAt(c,tri,x,dot(hit.geo_n_v1.xyz,d)>0) : supportAt(id,x,normal);
+    if (support==BOLT_INVALID_ID) return false;
     GpuPatchField p=patches[support];
     GpuMaterial m=materials[hit.ids0.x];
     vec2 uv=(1-bary.x-bary.y)*vec2(hit.p0_u0.w,hit.p1_v0.w)+

@@ -21,7 +21,7 @@ namespace bolt::vk {
     // reflected, through, private, then arrival. See gaze_native_asset.glsl.
     struct NativeOperator {
         GpuBuffer storage;
-        uint32_t entries, unknowns, squares, rows, terms, faces, pieces, planes, emission;
+        uint32_t entries, unknowns, squares, rows, terms, faces, pieces, planes, emission, landing;
         std::vector<GpuPatchField> patches;
         std::vector<int32_t> entry_faces;
         Real largest_column, largest_row;

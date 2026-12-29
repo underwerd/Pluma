@@ -226,6 +226,47 @@ namespace bolt::vk {
             data.insert(data.end(), planes.begin(), planes.end());
         }
 
+        // Link each triangle to its clipped P9 chart fragments. A face triangle
+        // can span many entry pieces, with a different support on each.
+        void landing_index(const full::Layout& layout, size_t j, NativeOperator& op, Words& data) {
+            const auto& info = layout.cells[j];
+            const uint32_t end = j + 1 < layout.cells.size() ? layout.cells[j + 1].pieces : layout.pieces.size();
+            uint32_t lo = UINT32_MAX, hi = 0;
+            for (uint32_t i = info.pieces; i < end; ++i) {
+                auto tri = layout.pieces[i].tri;
+                lo = std::min(tri, lo);
+                hi = std::max(tri + 1, hi);
+            }
+            if (!hi || op.patches.empty()) {
+                return;
+            }
+            const uint32_t offset = op.landing = data.size();
+            data.insert(data.end(), {lo, hi, std::bit_cast<uint32_t>(info.origin.x),
+                                     std::bit_cast<uint32_t>(info.origin.y), std::bit_cast<uint32_t>(info.origin.z)});
+            data.resize(data.size() + hi - lo);
+            for (uint32_t i = info.pieces; i < end; ++i) {
+                const auto& piece = layout.pieces[i];
+                uint32_t head = offset + 5 + piece.tri - lo;
+                for (uint32_t k = piece.first; k < piece.end; ++k) {
+                    auto& f = layout.fragments[k];
+                    auto local = [&](int patch) {
+                        if (patch < 0) {
+                            return UINT32_MAX;
+                        }
+                        int state = layout.patches[patch].first - info.entry_end;
+                        return uint32_t(layout.bindings[j].patches->patch_of_leaving(state));
+                    };
+                    uint32_t next = data[head];
+                    data[head] = data.size();
+                    data.insert(data.end(), {next, local(f.front), local(f.back), f.end - f.first});
+                    for (uint32_t l = f.first; l < f.end; ++l) {
+                        for (auto value : layout.planes[l]) {
+                            data.push_back(std::bit_cast<uint32_t>(value));
+                        }
+                    }
+                }
+            }
+        }
 
         class Accelerated final : public CellOperatorProvider {
         public:
@@ -298,6 +339,7 @@ namespace bolt::vk {
                     cell.callbacks.items.at("support").run(support);
                     pack(rows, op, data);
                     geometry(cell.geometry, e, op, data, batch.across[j]);
+                    landing_index(*batch.layout, j, op, data);
                 });
                 profile.pack = timer.ms();
                 batch.ptr = {};
