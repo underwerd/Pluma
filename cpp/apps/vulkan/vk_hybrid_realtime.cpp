@@ -163,7 +163,12 @@ int main(int argc, char** argv) try {
     ContextConfig cfg;
     cfg.device_index = cli.device;
     cfg.enable_validation = cli.validation;
+    cfg.request_async_compute = true;
     VkContext ctx(cfg);
+    const bool overlap = ctx.async_queue() && ctx.async_queue_family() != ctx.queue_family();
+    std::printf("[vk_hybrid_realtime] async_solve=%d graphics_family=%u compute_family=%u timestamp_ns=%g\n",
+                int(overlap), ctx.queue_family(), overlap ? ctx.async_queue_family() : ctx.queue_family(),
+                ctx.features().timestamp_period_ns);
     std::printf("[vk_hybrid_realtime] GPU=%s (device %d) validation=%d source=%s %dx%d frames=%d k=%d g=%d\n",
                 ctx.features().device_name.c_str(), cli.device, cli.validation ? 1 : 0,
                 cli.snapshot.empty() ? cli.scene.c_str() : "snapshot",
@@ -347,32 +352,34 @@ int main(int argc, char** argv) try {
         if (f >= cli.frames / 3 && f < (2 * cli.frames) / 3) gain = {0.28f, 0.58f, 0.92f};
         else if (f >= (2 * cli.frames) / 3) gain = {1.15f, 0.92f, 0.65f};
 
-        amortized.step_frame(static_cast<uint32_t>(cli.k_rounds), DynamicLightScale{{gain}, /*predict=*/false});
-        const FrameGpuTimes gi_ms = amortized.last_timing();
-
         const PixelJitter j = halton_jitter(static_cast<uint64_t>(f + 1));
         const GpuCamera cam = make_frame_camera(scene_name, live_view, default_cam, W, H, u);
         const GpuCamera clip_cam = jitter_visibility_camera(cam, j);
         const GpuCamera ray_cam = jitter_flight_camera(cam, j);
 
-        const double vis_ms = raster.render_camera_visibility(live_view, clip_cam, ro.vis);
-
-        double restir_ms = 0.0;
-        if (restir) {
-            HybridRestirOptions ropt;
-            ropt.candidates = 16;
-            ropt.adaptive_candidates = true;
-            ropt.neighbors = 3;
-            ropt.spatial_passes = 1;
-            ropt.seed = 11u + static_cast<uint32_t>(f);
-            ropt.reset_history = (step <= 0);
-            ropt.download_rgb = false;
-            restir_ms = restir->render(clip_cam, ropt).total_ms;
-        }
+        double vis_ms = 0.0, restir_ms = 0.0;
+        amortized.step_with_graphics(static_cast<uint32_t>(cli.k_rounds), DynamicLightScale{{gain}, false}, [&] {
+            // Room visibility reads static geometry. Standalone DI uses the
+            // fixed proposal table and material reflectance, independent of GI.
+            vis_ms = raster.render_camera_visibility(live_view, clip_cam, ro.vis);
+            if (restir) {
+                HybridRestirOptions ropt;
+                ropt.candidates = 16;
+                ropt.adaptive_candidates = true;
+                ropt.neighbors = 3;
+                ropt.spatial_passes = 1;
+                ropt.seed = 11u + static_cast<uint32_t>(f);
+                ropt.reset_history = (step <= 0);
+                ropt.download_rgb = false;
+                restir_ms = restir->render(clip_cam, ropt).total_ms;
+            }
+        });
 
         fopt.stream = 11ull + static_cast<uint64_t>(f) * 131ull;
         const auto fres = flight_reader.read(live_view, ray_cam, ro.vis, amortized.flight_field(), fopt);
 
+        // Flight already waits on the graphics queue after patch publication.
+        const FrameGpuTimes gi_ms = amortized.last_timing();
         double actor_ms = 0.0;
         if (use_actor) {
             const ActorPose pose = make_actor_pose(scene_name, u);
@@ -444,8 +451,8 @@ int main(int argc, char** argv) try {
     const double med_total = median(t_total);
     const double p95_total = p95(t_total);
 
-    std::printf("[vk_hybrid_realtime] === 1080p Real-Time Hybrid Engine Budget (%s, %d frames, solo GPU %d) ===\n",
-                scene_name.c_str(), cli.frames, cli.device);
+    std::printf("[vk_hybrid_realtime] === Hybrid pass timings (%s, %d frames, GPU %d) ===\n", scene_name.c_str(),
+                cli.frames, cli.device);
     std::printf("  Amortized U8 GI (k=%d + patch) : %7.3f ms\n", cli.k_rounds, med_gi);
     std::printf("  Classic VkRenderPass Room Vis  : %7.3f ms\n", med_vis);
     std::printf("  Flight Readout (g=%d)           : %7.3f ms\n", cli.g, med_flight);
@@ -454,8 +461,7 @@ int main(int argc, char** argv) try {
     if (restir) {
         std::printf("  [Standalone] ReSTIR DI (O(1))  : %7.3f ms\n", median(t_restir));
     }
-    std::printf("  TOTAL UNIFIED FRAME (median)   : %7.3f ms (%.1f FPS) | p95=%.3f ms | NaN/neg=%llu\n",
-                med_total, 1000.0 / std::max(med_total, static_cast<double>(1e-6)), p95_total,
+    std::printf("  TOTAL unified pass sum (no DI) : %7.3f ms | p95=%.3f ms | NaN/neg=%llu\n", med_total, p95_total,
                 static_cast<unsigned long long>(bad_pixels));
 
     if (bad_pixels != 0) throw std::runtime_error("non-finite or negative pixels detected");
