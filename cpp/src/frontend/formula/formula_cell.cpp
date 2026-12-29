@@ -409,6 +409,14 @@ namespace bolt {
                 auto set =
                     std::make_shared<detail::PatchSet>(*scene, pieces, world_origin, lines.geometry, *entries, medium,
                                                        counts.deposit == FormulaCounts::Deposit::WEIGHTS);
+                if (auto batch = counts.batch.lock()) {
+                    made = batch->bind(given, lines.geometry, world_origin, pieces, *set);
+                    patches = set;
+                    set->neighbour_table(&neighbours);
+                    fixable = set;
+                    locator = std::make_shared<const EntryLocator>(lines.geometry, *entries);
+                    return;
+                }
                 const detail::ClosedTau closed =
                     detail::closed_tau(lines, *scene, world_origin, *set, pieces, *entries, counts,
                                        lobe ? &lobe : nullptr, start ? &start : nullptr);
@@ -1959,10 +1967,13 @@ namespace bolt {
         // What this kind adds to the cell under it: its counts, and the medium, which that cell was made without.
         {
             const auto& [l_p, l_d, l_u, emitter_points, order, direction_tent, deposit, report, balance_sweeps,
-                         loss_share, loss_rounds, fine_reference, certify] = counts;
+                         loss_share, loss_rounds, fine_reference, certify, batch] = counts;
             for (std::uint64_t* id : {&cell.declaration.content, &cell.declaration.form}) {
                 const auto add = [id](std::uint64_t w) { *id = mix64(*id ^ w); };
                 add(0x666f726d756c61ULL);
+                if (!batch.expired()) {
+                    add(0x6261746368ULL);
+                }
                 for (const int i : {l_p, l_d, l_u, emitter_points, order, direction_tent ? 1 : 0,
                                     static_cast<int>(deposit), report ? 1 : 0, balance_sweeps, loss_rounds,
                                     fine_reference, certify ? 1 : 0, medium != nullptr ? 1 : 0}) {
