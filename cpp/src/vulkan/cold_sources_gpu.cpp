@@ -308,6 +308,9 @@ namespace bolt::vk {
     const GpuSolveBuffers& ColdSourcesGpu::buffers() const {
         return impl_->solution;
     }
+    const GpuBuffer& ColdSourcesGpu::source() const {
+        return impl_->b[48];
+    }
     void ColdSourcesGpu::build(const Carrier& carrier, const Operators& ops, const FieldBuildCounts& builder,
                                const TransportBuilderGpu& transport, GpuTransportLinks& links) {
         using Clock = std::chrono::steady_clock;

@@ -13,6 +13,7 @@ namespace bolt::vk {
                    GpuTransportLinks&);
         GpuSolveResult solve(const GpuCellAssetTable&, const GpuTransportLinks&, const GpuSolveOptions&);
         const GpuSolveBuffers& buffers() const;
+        const GpuBuffer& source() const;
         std::vector<Colour> incident();
 
     private:
