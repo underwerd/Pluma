@@ -301,12 +301,16 @@ namespace bolt::vk {
                 b.total_nnz = pc.terms;
                 b.b1_count = sizing.short_rows;
                 b.b1_nnz = sizing.short_terms;
-                b.b8_offset = b.b32_offset = b.b1_count;
-                b.b32_count = sizing.medium_rows + sizing.long_rows;
-                b.b32_nnz = uint64_t(sizing.medium_terms) + sizing.long_terms;
-                b.non_empty_rows = b.b1_count + b.b32_count;
+                b.b8_offset = b.b1_count;
+                b.b8_count = sizing.medium_rows;
+                b.b8_nnz = sizing.medium_terms;
+                b.b32_offset = b.b8_offset + b.b8_count;
+                b.b32_count = sizing.long_rows;
+                b.b32_nnz = sizing.long_terms;
+                b.non_empty_rows = b.b32_offset + b.b32_count;
                 b.empty_rows = pc.rows - b.non_empty_rows;
-                if (sizing.covered_rows != pc.rows || b.b1_nnz + b.b32_nnz != pc.terms || b.non_empty_rows > pc.rows) {
+                if (sizing.covered_rows != pc.rows || b.b1_nnz + b.b8_nnz + b.b32_nnz != pc.terms ||
+                    b.non_empty_rows > pc.rows) {
                     throw std::runtime_error("U8 bucket count mismatch");
                 }
                 buffers[9] = dst.col_idx = allocate(4ull * sizing.words);

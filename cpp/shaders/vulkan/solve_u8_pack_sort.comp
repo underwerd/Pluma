@@ -123,7 +123,7 @@ void main() {
     meta[r].xyz=uvec3(record,word,bin);
     atomicAdd(stat.words,count);
     atomicAdd(stat.escapes,wide);
-    if (n<=16) atomicAdd(stat.shortTerms,n);
-    else if (n<=128) atomicAdd(stat.mediumTerms,n);
+    if (n<=4) atomicAdd(stat.shortTerms,n);
+    else if (n<=16) atomicAdd(stat.mediumTerms,n);
     else atomicAdd(stat.longTerms,n);
 }
