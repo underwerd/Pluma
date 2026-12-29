@@ -1,5 +1,6 @@
 #include "operator_full_layout.hpp"
 #include "bolt/core/numerics.hpp"
+#include "bolt/core/for_all.hpp"
 #include <algorithm>
 #include <numeric>
 #include <span>
@@ -196,25 +197,54 @@ namespace bolt::vk::full {
                     jobs.push_back({id, j});
                 }
             };
+            // A face fragment already carries its clipped polygon and entry-piece id. Split
+            // the uncovered area in parallel and preserve those ids through triangulation.
+            struct Partition {
+                ConvexSet open;
+                std::vector<int> covered;
+            };
+            std::vector<Partition> cuts(e.pieces.size());
+            std::vector<U> split;
+            for (U f = 0; f < fr.size(); ++f) {
+                int j = fr[f].entry_piece;
+                if (j >= 0) {
+                    if (cuts[j].covered.empty()) {
+                        split.push_back(j);
+                    }
+                    cuts[j].covered.push_back(f);
+                }
+            }
+            if (!split.empty()) {
+                for_all(split.size(), 1, [&](size_t i) {
+                    U j = split[i];
+                    auto& cut = cuts[j];
+                    ConvexSet holes;
+                    for (int f : cut.covered) {
+                        holes.push_back(fr[f].st);
+                    }
+                    for (const auto& p : e.pieces[j].polygons) {
+                        for (auto& q : minus_polygons(p, holes)) {
+                            cut.open.push_back(std::move(q));
+                        }
+                    }
+                });
+            }
             for (U j = 0; j < e.pieces.size(); j++) {
                 const auto& piece = e.pieces[j];
                 const auto& face = g.faces[piece.face];
                 const auto& grid = faces[face_base + piece.face];
-                ConvexSet parts = piece.polygons;
-                std::vector<Polygon> holes;
-                set.in_face_polygons(j, &holes);
-                if (!holes.empty()) {
-                    parts.clear();
-                    for (const auto& p : piece.polygons) {
-                        for (auto& q : minus_polygons(p, holes)) {
-                            parts.push_back(std::move(q));
-                        }
-                    }
-                    parts.insert(parts.end(), holes.begin(), holes.end());
-                }
+                const auto& cut = cuts[j];
+                const auto& open = cut.covered.empty() ? piece.polygons : cut.open;
+                size_t count = open.size() + cut.covered.size();
+                auto polygon = [&](size_t part) -> const Polygon& {
+                    return part < open.size() ? open[part] : fr[cut.covered[part - open.size()]].st;
+                };
+                auto fragment = [&](size_t part) {
+                    return part < open.size() ? -1 : index[cut.covered[part - open.size()]];
+                };
                 Real total = 0;
-                std::vector<int> face_ids;
-                for (const auto& p : parts) {
+                for (size_t part = 0; part < count; ++part) {
+                    const auto& p = polygon(part);
                     total += area(p);
                     Vec2 centre{};
                     std::vector<Vec3> poly;
@@ -223,17 +253,7 @@ namespace bolt::vk::full {
                         poly.push_back({v.x, v.y, 0});
                     }
                     centre = (Real(1) / p.size()) * centre;
-                    int id = -1;
-                    int pc = holes.empty() ? -1 : set.in_face_piece(j, centre);
-                    if (pc >= 0) {
-                        for (int f : by_piece(pc)) {
-                            if (fr[f].entry_piece == int(j) && holds_half_open(fr[f].st, centre)) {
-                                id = index[f];
-                                break;
-                            }
-                        }
-                    }
-                    face_ids.push_back(id);
+                    int id = fragment(part);
                     U clip = size32(planes);
                     clip_planes(planes, poly, {0, 0, 1}, {centre.x, centre.y, 0});
                     groups[grid.grid - grid_base + piece.iu + piece.iv * grid.nu].push_back(
@@ -242,8 +262,8 @@ namespace bolt::vk::full {
                 U pos[3] = {};
                 for (int level = 0; level <= 1; level++) {
                     pos[level] = size32(points);
-                    for (size_t part = 0; part < parts.size(); part++) {
-                        const auto& p = parts[part];
+                    for (size_t part = 0; part < count; part++) {
+                        const auto& p = polygon(part);
                         for (size_t h = 1; h + 1 < p.size(); h++) {
                             Real area2 = Real(.5) * std::abs(cross(p[h] - p[0], p[h + 1] - p[0]));
                             if (area2 <= 0) {
@@ -257,7 +277,7 @@ namespace bolt::vk::full {
                                                                          (y + Real(.4142135623730951)) / side);
                                     points.push_back({face.point(st),
                                                       area2 * face.scale() / (side * side),
-                                                      face_ids[part],
+                                                      fragment(part),
                                                       face_base + piece.face,
                                                       {}});
                                 }
