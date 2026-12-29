@@ -18,13 +18,13 @@ namespace bolt::vk::cold {
         Colour weight;
         U flags;
     };
-    struct Exit {
+    struct alignas(16) Exit {
         Colour first;
         U begin;
         Real direct;
         U end;
     };
-    static_assert(sizeof(Ray) == 48 && sizeof(Exit) == 24);
+    static_assert(sizeof(Ray) == 48 && sizeof(Exit) == 32);
 
     // At l_p=l_d=1 the builder uses two strata. A rectangular
     // piece has one per triangle. Otherwise bisect the fan by area.
