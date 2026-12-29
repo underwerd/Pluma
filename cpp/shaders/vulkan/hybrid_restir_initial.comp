@@ -93,7 +93,8 @@ void main() {
         }
         if (r.target > 0.0) {
             r.W = sum / (float(r.M) * r.target);
-            r.visible_W = r.W * visibility(s, lights[r.light], r.uv);
+            Light winner = lights[r.light];
+            r.visible_W = r.W * visibility(s.p, s.tri, s.plane, light_position(winner, r.uv), winner.triangle);
         }
     }
     hits[i] = h;

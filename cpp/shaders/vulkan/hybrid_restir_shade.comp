@@ -8,9 +8,11 @@ vec3 estimate(Surface s, Reservoir r) {
     if (r.W <= 0.0 || r.visible_W == 0.0) return vec3(0);
     Light l = lights[r.light];
     float w = r.visible_W;
-    if (w < 0.0) w = r.W * visibility(s, l, r.uv);
     float b;
-    return w * contribution(s, l, r.uv, b);
+    vec3 value = contribution(s, l, r.uv, b);
+    if (w < 0.0 && any(greaterThan(value, vec3(0))))
+        w = r.W * visibility(s.p, s.tri, s.plane, light_position(l, r.uv), l.triangle);
+    return max(w, 0.0) * value;
 }
 
 vec3 sampled_lights(Surface s, uint i) {
@@ -37,7 +39,7 @@ vec3 shade(uvec2 pixel, uint i) {
         if (all(equal(l.energy, vec3(0)))) continue;
         float balance;
         vec3 value = contribution(s, l, vec2(0), balance);
-        if (any(greaterThan(value, vec3(0)))) sum += value * visibility(s, l, vec2(0));
+        if (any(greaterThan(value, vec3(0)))) sum += value * visibility(s.p, s.tri, s.plane, l.origin, l.triangle);
     }
     return sum;
 }

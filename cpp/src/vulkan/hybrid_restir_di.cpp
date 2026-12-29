@@ -36,10 +36,13 @@ namespace bolt::vk {
         }
 
         // Only executed during setup. The scene retains host triangle metadata but no lamp/material mirrors.
-        std::vector<Light> gather_lights(const VkContext& ctx, const GpuScene& scene) {
+        std::vector<Light> gather_lights(const VkContext& ctx, const GpuScene& scene, VkBool32& opaque) {
             const auto& info = scene.info;
-            const auto materials =
-                read_table<GpuMaterial>(ctx, scene.materials, info.area_light_count ? info.material_count : 0);
+            const auto materials = read_table<GpuMaterial>(ctx, scene.materials, info.material_count);
+            // Opacity modes are immutable under relighting. Include mask and blend,
+            // even if the current camera sees only opaque surfaces.
+            opaque = std::all_of(materials.begin(), materials.end(),
+                                 [](const GpuMaterial& m) { return m.opacity_mode == 0; });
             std::vector<Light> lights;
             for (const auto& a : read_table<GpuAreaLight>(ctx, scene.area_lights, info.area_light_count)) {
                 const auto& tri = scene.host_tri_meta.at(a.tri_idx);
@@ -192,7 +195,8 @@ namespace bolt::vk {
         if (pixels > props.limits.maxStorageBufferRange / 32)
             throw std::invalid_argument("ReSTIR image exceeds maxStorageBufferRange");
         try {
-            auto lights = gather_lights(ctx, scene);
+            VkBool32 opaque = VK_FALSE;
+            auto lights = gather_lights(ctx, scene, opaque);
             // A bright, occluded spot would otherwise win most samples below
             // a blocker. Keep the area proposal normalized on its own domain.
             // If it has no power, fall back to the original all-light proposal.
@@ -222,10 +226,12 @@ namespace bolt::vk {
                 hits_[i] = ctx.create_buffer(pixels * 16, storage, local);
                 history_res_[i] = ctx.create_buffer(pixels * 32, storage, local);
             }
+            const VkSpecializationMapEntry entry{0, 0, sizeof(opaque)};
+            const VkSpecializationInfo spec{1, &entry, sizeof(opaque), &opaque};
             const char* names[] = {"initial", "temporal", "spatial", "shade"};
             for (size_t i = 0; i < pipes_.size(); ++i) {
                 const auto path = ctx.shader_path(std::string("hybrid_restir_") + names[i] + ".comp.spv");
-                pipes_[i] = ctx.create_compute_pipeline(path, bindings(), sizeof(Push));
+                pipes_[i] = ctx.create_compute_pipeline(path, bindings(), sizeof(Push), &spec);
             }
             // Identical layouts allow every pipeline to share either parity's immutable set.
             for (int i = 0; i < 2; ++i) {
@@ -267,8 +273,10 @@ namespace bolt::vk {
         const VkDeviceSize offset = (light_count_ - point_pmf_.size() + index) * sizeof(Light);
         ctx_.immediate_submit([&](VkCommandBuffer cmd) {
             barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-            vkCmdUpdateBuffer(cmd, lights_.handle, offset + offsetof(Light, origin), sizeof(lamp.position), lamp.position);
-            vkCmdUpdateBuffer(cmd, lights_.handle, offset + offsetof(Light, energy), sizeof(lamp.intensity), lamp.intensity);
+            vkCmdUpdateBuffer(cmd, lights_.handle, offset + offsetof(Light, origin), sizeof(lamp.position),
+                              lamp.position);
+            vkCmdUpdateBuffer(cmd, lights_.handle, offset + offsetof(Light, energy), sizeof(lamp.intensity),
+                              lamp.intensity);
             barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         });
         history_ = false;
@@ -281,8 +289,8 @@ namespace bolt::vk {
             !(o.light_scale >= 0 && std::isfinite(o.light_scale)) || o.max_history > (1u << 24))
             throw std::invalid_argument("Invalid ReSTIR camera or options");
         const bool reuse = o.temporal && history_ && !o.reset_history && o.max_history > 0;
-        Push pc{camera,      frame_,           o.seed, sampled_count_, o.candidates,  reuse ? o.max_history : 0u,
-                o.neighbors, o.spatial_passes, 0,      o.radius,       o.light_scale, o.temporal,
+        Push pc{camera,          frame_,           o.seed, sampled_count_, o.candidates,  reuse ? o.max_history : 0u,
+                o.neighbors,     o.spatial_passes, 0,      o.radius,       o.light_scale, o.temporal,
                 o.test_neighbors};
         constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         constexpr auto all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
