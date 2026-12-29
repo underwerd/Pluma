@@ -138,7 +138,7 @@ namespace {
             const char* label = fmt == MatrixCompression::FP16 ? "fp16" : "u8";
             MatrixAudit audit;
             start = Clock::now();
-            v.cpu = pack_solver_matrix(ctx, raw, fmt, audit);
+            v.cpu = pack_solver_matrix(ctx, raw, fmt, audit, &light.relation);
             Real pack = ms(start);
             GpuSolveOptions config;
             config.keep_gpu_buffers = false;
@@ -169,13 +169,14 @@ namespace {
             std::printf(
                 "result scene=%s policy=%s fmt=%s k=%d/%d/%d n=%u nnz=%u h=%u g=%u build=%.4f pack=%.4f "
                 "builder=%llu matrix=%llu links=%llu payload=%llu escapes=%u sent=%.9g peak=%.9g peak_h=%.9g "
+                "peak_fg=%.9g "
                 "rounds=%d change=%.8g gpu=%.6f spmv=%.6f wall=%.6f bad=%zu l2=%.9g psnr=%.7g mean=%.8g ok=%d\n",
                 name, policy.c_str(), label, hist[1], hist[2], hist[4], raw.unknown_count, raw.total_nnz, v.links.h_nnz,
                 v.links.g_nnz, build, pack, static_cast<unsigned long long>(full.bytes()),
                 static_cast<unsigned long long>(v.cpu.vram_bytes), static_cast<unsigned long long>(v.links.vram_bytes),
                 static_cast<unsigned long long>(audit.payload_bytes), audit.escapes, s.max_column, audit.max_column,
-                peak_h, solved.rounds, solved.last_change, solved.total_gpu_ms, solved.cell_apply_gpu_ms,
-                solved.wall_ms, bad, m.l2, m.psnr, m.mean, m.pass());
+                peak_h, audit.max_with_relation, solved.rounds, solved.last_change, solved.total_gpu_ms,
+                solved.cell_apply_gpu_ms, solved.wall_ms, bad, m.l2, m.psnr, m.mean, m.pass());
             passed &= m.pass();
             destroy_flight_field(ctx, v.field);
             destroy_cell_assets(ctx, v.cpu);
